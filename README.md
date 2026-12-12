@@ -33,9 +33,11 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 | `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon (only built on request, see below) |
 | `Farplay-linux-x64` | Linux, 64 bit (built on Ubuntu 24.04) |
 
+GitHub hands out every artifact as a zip file (you have to be signed in to GitHub to download it): unpack it first to get at the app inside.
+
 ### Windows
 
-Unzip the download anywhere and run `Farplay.exe`. Windows may warn that the app is from an unknown publisher the first time (More info > Run anyway), and will ask whether to let it through the firewall: allow it on private networks, otherwise consoles can't be found.
+Unpack the download anywhere and run `Farplay.exe`. Windows may warn that the app is from an unknown publisher the first time (More info > Run anyway), and will ask whether to let it through the firewall: allow it on private networks, otherwise consoles can't be found.
 
 ### Android
 
