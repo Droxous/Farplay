@@ -166,6 +166,20 @@ void App::draw_touch_editor()
 		ImGui::EndDisabled();
 
 		float half = (ImGui::GetContentRegionAvail().x - gap) / 2;
+		// Everything within reach of one hand, as a starting point to adjust
+		if(ui::button("For the left hand", ImVec2(half, dp(44))))
+		{
+			touch.set_placements(touch.one_handed_placements(false));
+			editor_group_.clear();
+			changed = true;
+		}
+		ImGui::SameLine();
+		if(ui::button("For the right hand", ImVec2(half, dp(44))))
+		{
+			touch.set_placements(touch.one_handed_placements(true));
+			editor_group_.clear();
+			changed = true;
+		}
 		ImGui::BeginDisabled(touch.placements().empty());
 		if(ui::button("Reset everything", ImVec2(half, dp(44))))
 		{

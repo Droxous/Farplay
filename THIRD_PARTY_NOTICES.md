@@ -89,3 +89,7 @@ Jerasure: Copyright (c) 2013, James S. Plank and Kevin Greenan. GF-Complete: Cop
 json-c: Copyright (c) 2009-2012 Eric Haszlakiewicz, Copyright (c) 2004, 2005 Metaparadigm Pte Ltd. JSON for Modern C++: Copyright (c) 2013-2026 Niels Lohmann. These are distributed under the MIT licence, whose text is the one reproduced in the Dear ImGui section above.
 
 nanopb: Copyright (c) 2011 Petteri Aimonen. Distributed under the zlib licence, whose text is the one reproduced in the SDL section above.
+
+## The Linux AppImage
+
+The AppImage additionally carries the shared libraries the Linux build uses, unchanged, as packaged by Ubuntu 24.04: FFmpeg and the codec libraries it is built with there, Opus, OpenSSL, json-c, MiniUPnPc, libevent and their own dependencies. The copyright and licence file of each of those packages is inside the AppImage under `usr/share/doc/<package>/copyright` (run the AppImage with `--appimage-extract` to read them), and their source code is available from Ubuntu's archive under the same package names.

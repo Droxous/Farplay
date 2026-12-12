@@ -14,6 +14,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv)
 		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Farplay", "Farplay couldn't start. See the log for details.", nullptr);
 		return SDL_APP_FAILURE;
 	}
+	if(app->finished())
+		return SDL_APP_SUCCESS;
 	return SDL_APP_CONTINUE;
 }
 

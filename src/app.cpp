@@ -6,6 +6,7 @@
 #include "main_queue.h"
 #include "ui.h"
 #include "screenshot.h"
+#include "shortcuts.h"
 #include "util.h"
 
 #include <imgui_impl_sdl3.h>
@@ -16,8 +17,9 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <map>
+#include <cstdio>
 #include <cstring>
+#include <map>
 #include <thread>
 
 extern "C" {
@@ -351,6 +353,8 @@ bool App::init(int argc, char **argv)
 		}
 		else if(arg == "--connect")
 			auto_connect_ = next();
+		else if(arg == "--wake")
+			wake_target_ = next();
 		else if(arg == "--headless")
 			headless_ = true;
 		else if(arg == "--verbose")
@@ -365,6 +369,19 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 	SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+
+	if(!wake_target_.empty())
+	{
+		// Nothing but the wake-up signal: no window, and gone again right away
+		if(settings_path_.empty())
+			settings_path_ = pref_path() + "settings.json";
+		settings.load(settings_path_);
+		finished_ = true;
+		if(chiaki_lib_init() != CHIAKI_ERR_SUCCESS)
+			return false;
+		run_wake();
+		return true;
+	}
 
 	log_init(demo_mode_.empty() ? pref_path() + "farplay.log" : std::string());
 	LOGI("Farplay %s on %s", FARPLAY_VERSION, SDL_GetPlatform());
@@ -434,7 +451,24 @@ bool App::init(int argc, char **argv)
 #endif
 	}
 
-	renderer_ = SDL_CreateRenderer(window_, nullptr);
+#if defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_APPLE)
+	if(settings.hdr_output && demo_mode_.empty())
+	{
+		// A renderer that can show more than standard brightness, where the display does
+		SDL_PropertiesID props = SDL_CreateProperties();
+		SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window_);
+		SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB_LINEAR);
+		renderer_ = SDL_CreateRendererWithProperties(props);
+		SDL_DestroyProperties(props);
+		if(renderer_)
+			LOGI("HDR output: the display has HDR %s", SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer_),
+				SDL_PROP_RENDERER_HDR_ENABLED_BOOLEAN, false) ? "on" : "off");
+		else
+			LOGW("HDR output isn't available here (%s); showing the normal picture", SDL_GetError());
+	}
+#endif
+	if(!renderer_)
+		renderer_ = SDL_CreateRenderer(window_, nullptr);
 	if(!renderer_)
 	{
 		LOGE("Creating the renderer failed: %s", SDL_GetError());
@@ -460,6 +494,7 @@ bool App::init(int argc, char **argv)
 	ui::g_prefer_onscreen_keys = mobile;
 
 	video_ = std::make_unique<VideoRenderer>(renderer_);
+	video_->set_sharpen(settings.sharpen);
 
 	std::weak_ptr<bool> alive = alive_;
 	discovery_ = std::make_unique<Discovery>([this, alive] {
@@ -493,6 +528,8 @@ void App::shutdown()
 	alive_.reset();
 	if(session_ && settings.disconnect_action == DisconnectAction::Sleep && session_->connected())
 		session_->sleep_console();
+	title_probe_.reset();
+	test_.probe.reset();
 	session_.reset();
 	registration_.reset();
 	discovery_.reset();
@@ -552,6 +589,8 @@ void App::apply_settings()
 	if(renderer_)
 		SDL_SetRenderVSync(renderer_, settings.vsync ? 1 : 0);
 	log_set_verbose(settings.verbose_log);
+	if(video_)
+		video_->set_sharpen(settings.sharpen);
 	if(session_)
 		session_->apply_settings();
 	else
@@ -723,7 +762,7 @@ void App::wake_console(const ConsoleEntry &console)
 	Discovery::wakeup(console.address, reg->regist_key.data(), reg->is_ps5());
 }
 
-void App::connect_to(const ConsoleEntry &console, bool force_psn)
+void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only)
 {
 	if(session_ || flow_.phase != ConnectPhase::Idle)
 		return;
@@ -762,6 +801,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn)
 	flow_ = ConnectFlow();
 	flow_.console = console;
 	flow_.psn = !can_local;
+	flow_.controller_only = controller_only;
 	flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
 	flow_cancelled_ = false;
 	session_connected_once_ = false;
@@ -797,10 +837,10 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn)
 			flow_ = ConnectFlow();
 			screen_ = Screen::Home;
 			ConsoleEntry copy = console;
-			show_confirm(console.name + " is in rest mode", "Wake the console up and connect?", "Wake up", [this, copy] {
+			show_confirm(console.name + " is in rest mode", "Wake the console up and connect?", "Wake up", [this, copy, controller_only] {
 				bool saved = settings.wake_on_connect;
 				settings.wake_on_connect = true;
-				connect_to(copy);
+				connect_to(copy, false, controller_only);
 				settings.wake_on_connect = saved;
 			});
 			return;
@@ -829,7 +869,9 @@ void App::begin_local_session()
 	params.address = console.address;
 	params.regist_key = reg->regist_key;
 	params.morning = reg->rp_key;
-	params.video = is_local_address(console.address) ? settings.video_local : settings.video_remote;
+	stream_is_local_ = is_local_address(console.address);
+	params.video = stream_video(stream_is_local_);
+	params.controller_only = flow_.controller_only;
 	start_session(params);
 }
 
@@ -857,7 +899,9 @@ void App::begin_psn_session()
 	flow_.linking = params.auto_regist;
 	flow_.linked = false;
 	params.port_guessing = settings.port_guessing;
-	params.video = settings.video_remote;
+	stream_is_local_ = false;
+	params.video = stream_video(false);
+	params.controller_only = flow_.controller_only;
 	start_session(params);
 }
 
@@ -883,9 +927,31 @@ void App::start_session(const StreamSession::Params &params)
 		health_checked_ms_ = 0;
 		health_frames_lost_ = 0;
 		unstable_until_ms_ = 0;
+		health_seconds_ = 0;
+		health_unstable_seconds_ = 0;
 		SDL_DisableScreenSaver();
 		if(discovery_)
 			discovery_->set_active(false);
+		// At home the console can be asked which game it is running, for the profiles
+		running_title_id_.clear();
+		running_title_name_.clear();
+		title_switch_pending_ = false;
+		title_probe_.reset();
+		if(!flow_.psn && !flow_.console.address.empty())
+		{
+			if(flow_.console.discovered)
+				on_running_title(flow_.console.host.running_app_titleid, flow_.console.host.running_app_name);
+			std::weak_ptr<bool> alive = alive_;
+			title_probe_ = std::make_unique<HostProbe>(flow_.console.address, 0, 15000, [this, alive](const ProbeResult &result) {
+				if(!result.has_host)
+					return;
+				std::string id = result.host.running_app_titleid, name = result.host.running_app_name;
+				post_to_main([this, alive, id, name] {
+					if(!alive.expired() && session_ && session_->connected())
+						on_running_title(id, name);
+				});
+			});
+		}
 		was_fullscreen_before_stream_ = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
 		if(settings.fullscreen && !was_fullscreen_before_stream_)
 			set_fullscreen(true);
@@ -913,6 +979,7 @@ void App::start_session(const StreamSession::Params &params)
 		if(dialog_ == Dialog::ConsoleKeyboard)
 			close_dialog();
 	};
+	cbs.capture_finished = [this](const StreamRecorder::Finished &file) { on_capture_finished(file); };
 	cbs.login_pin_requested = [this](bool incorrect) {
 		const ConsoleEntry &console = flow_.console;
 		RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
@@ -976,8 +1043,14 @@ void App::fail_connect(const std::string &text)
 
 void App::end_session()
 {
+	title_probe_.reset();
 	if(session_)
+	{
+		// A recording is completed before the session goes, so that it can still be reported
+		if(!pending_session_delete_)
+			session_->finish_captures();
 		pending_session_delete_ = true;
+	}
 	flow_.phase = ConnectPhase::Idle;
 	stream_menu_open_ = false;
 	if(dialog_ == Dialog::LoginPin || dialog_ == Dialog::ConsoleKeyboard)
@@ -1005,6 +1078,9 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 {
 	bool was_connected = session_connected_once_;
 	bool psn = flow_.psn;
+	bool controller_only = flow_.controller_only;
+	if(was_connected && !controller_only)
+		settle_auto_quality();
 	// The session logs the reason itself; this adds which attempt it was
 	LOGI("Attempt %d ended (%s)", flow_.attempts, error ? "failed" : "finished");
 
@@ -1047,6 +1123,14 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	ConsoleEntry console = flow_.console;
 	bool cancelled = flow_cancelled_;
 	end_session();
+	if(pending_connect_.active)
+	{
+		// Ended on purpose to start again (another resolution): no detour over the home screen
+		flow_.console = console;
+		flow_.status = "Starting the stream again...";
+		screen_ = Screen::Connecting;
+		return;
+	}
 	if(!error || cancelled)
 		return;
 	std::string text = describe_quit_reason(reason, message, psn);
@@ -1058,18 +1142,21 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	{
 		last_auto_reconnect_ms_ = now;
 		LOGI("The stream was cut off, reconnecting");
-		ConsoleEntry *current = find_console(console.key());
-		connect_to(current ? *current : console, psn);
-		if(flow_.phase != ConnectPhase::Idle || session_)
-		{
-			toast("The connection was lost. Reconnecting...");
-			return;
-		}
+		// The session that just ended is still being taken down; the new one starts right after
+		pending_connect_.active = true;
+		pending_connect_.console = console;
+		pending_connect_.psn = psn;
+		pending_connect_.controller_only = controller_only;
+		flow_.console = console;
+		flow_.status = "Reconnecting...";
+		screen_ = Screen::Connecting;
+		toast("The connection was lost. Reconnecting...");
+		return;
 	}
 	if(was_connected)
-		show_confirm("Connection lost", text, "Reconnect", [this, console, psn] {
+		show_confirm("Connection lost", text, "Reconnect", [this, console, psn, controller_only] {
 			ConsoleEntry *current = find_console(console.key());
-			connect_to(current ? *current : console, psn);
+			connect_to(current ? *current : console, psn, controller_only);
 		});
 	else
 		show_message("Couldn't connect", text);
@@ -1077,6 +1164,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 
 void App::cancel_connect()
 {
+	pending_connect_ = PendingConnect();
 	if(flow_.phase == ConnectPhase::Idle && !session_)
 	{
 		go_home();
@@ -1542,11 +1630,16 @@ void App::handle_event(const SDL_Event &event)
 		if(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && streaming_input())
 		{
 			int source = pad_source_from_sdl(event.gbutton.button);
-			if(source >= 0 && settings.resolved_pad_map()[source] == kPadTargetMic && session_->mic_allowed())
+			int target = source >= 0 ? settings.resolved_pad_map()[source] : kPadTargetNone;
+			if(target == kPadTargetMic && session_->mic_allowed())
 			{
 				session_->toggle_mic();
 				toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
 			}
+			else if(target == kPadTargetReplay)
+				save_replay();
+			else if(target == kPadTargetScreenshot)
+				save_stream_screenshot();
 		}
 	}
 
@@ -1650,6 +1743,16 @@ bool App::iterate()
 		pending_session_delete_ = false;
 		session_.reset();
 	}
+	if(pending_connect_.active && !session_ && flow_.phase == ConnectPhase::Idle)
+	{
+		PendingConnect pending = pending_connect_;
+		pending_connect_ = PendingConnect();
+		// Whatever connect_to decides (connect, or a dialog because something changed), it starts from here
+		screen_ = Screen::Home;
+		ConsoleEntry *current = find_console(pending.console.key());
+		connect_to(current ? *current : pending.console, pending.psn, pending.controller_only);
+		request_redraw();
+	}
 	update_connect_flow();
 	if(consoles_dirty_)
 		refresh_consoles();
@@ -1745,7 +1848,10 @@ bool App::iterate()
 		request_redraw();
 	}
 	if(screen_ == Screen::Stream && session_ && session_->connected())
+	{
 		watch_stream_health(now);
+		apply_title_profile();
+	}
 
 	while(!toasts_.empty() && toasts_.front().until_ms <= now)
 	{
@@ -1755,7 +1861,9 @@ bool App::iterate()
 	if(!screenshot_path_.empty())
 		request_redraw();
 	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy
-		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats))
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
+			|| (session_ && session_->recording())))
+		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
 		|| (screen_ == Screen::Home && consoles_.empty());
 	// Animations don't need more than the display can show, with or without vsync
 	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
@@ -1904,8 +2012,10 @@ void App::watch_stream_health(Uint64 now)
 	// Pictures that never arrived, or a lot of lost packets: the network isn't keeping up
 	int newly_lost = s.frames_lost - health_frames_lost_;
 	health_frames_lost_ = s.frames_lost;
+	health_seconds_++;
 	if(!first && (newly_lost >= 3 || s.packet_loss > 0.05))
 	{
+		health_unstable_seconds_++;
 		if(unstable_until_ms_ <= now)
 			request_redraw();
 		unstable_until_ms_ = now + 4000;
@@ -1920,6 +2030,248 @@ void App::watch_stream_health(Uint64 now)
 	}
 	else if(s.controller_battery < 0 || s.controller_battery > 25)
 		low_battery_warned_ = false;
+}
+
+VideoSettings App::stream_video(bool local) const
+{
+	const VideoSettings &chosen = local ? settings.video_local : settings.video_remote;
+	if(!settings.auto_quality)
+		return chosen;
+	return chosen.stepped_down(local ? settings.auto_step_local : settings.auto_step_remote);
+}
+
+void App::settle_auto_quality()
+{
+	int seconds = health_seconds_, unstable = health_unstable_seconds_;
+	health_seconds_ = health_unstable_seconds_ = 0;
+	if(!settings.auto_quality || seconds <= 0)
+		return;
+	const VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
+	int &step = stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote;
+	int next = next_quality_step(step, (double)unstable / (double)seconds, (double)seconds);
+	int before = chosen.stepped_down(step).resolution, after = chosen.stepped_down(next).resolution;
+	// A step that changes nothing (already at the lowest resolution) isn't taken, so the
+	// way back up is never longer than the way down was
+	if(next == step || (next > step && after == before))
+		return;
+	step = next;
+	mark_settings_dirty();
+	LOGI("Automatic quality: %d of %d seconds were unstable, the next stream uses %dp", unstable, seconds, after);
+	if(after < before)
+		toast("The connection struggled, so the next stream starts at " + std::to_string(after) + "p");
+	else if(after > before)
+		toast("The connection was steady, so the next stream goes back up to " + std::to_string(after) + "p");
+}
+
+void App::reconnect_stream()
+{
+	if(!session_ || !session_->connected() || pending_session_delete_)
+		return;
+	pending_connect_.active = true;
+	pending_connect_.console = flow_.console;
+	pending_connect_.psn = flow_.psn;
+	pending_connect_.controller_only = flow_.controller_only;
+	flow_cancelled_ = true;
+	stream_menu_open_ = false;
+	session_->stop();
+}
+
+void App::set_stream_resolution(int resolution)
+{
+	VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
+	chosen.resolution = resolution;
+	// A choice made by hand is the new starting point for automatic quality
+	(stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote) = 0;
+	mark_settings_dirty();
+	reconnect_stream();
+}
+
+void App::use_profile(const std::string &name, bool announce)
+{
+	std::string before = settings.active_profile;
+	if(!settings.activate_profile(name) || settings.active_profile == before)
+		return;
+	rebinding_input_ = -1;
+	apply_settings();
+	LOGI("Controls in use: %s", settings.active_profile.empty() ? "standard" : settings.active_profile.c_str());
+	if(announce)
+		toast(settings.active_profile.empty() ? "Standard controls" : "Controls: " + settings.active_profile);
+}
+
+void App::on_running_title(const std::string &title_id, const std::string &title_name)
+{
+	if(title_id != running_title_id_)
+	{
+		running_title_id_ = title_id;
+		running_title_name_ = title_name;
+		title_switch_pending_ = true;
+		if(!title_id.empty())
+			LOGI("The console is running %s (%s)", title_name.c_str(), title_id.c_str());
+	}
+	else if(!title_name.empty())
+		running_title_name_ = title_name;
+	apply_title_profile();
+}
+
+void App::apply_title_profile()
+{
+	// Not while the controls may be open in the settings: wait until the game is back on screen
+	if(!title_switch_pending_ || screen_ != Screen::Stream || dialog_ != Dialog::None)
+		return;
+	title_switch_pending_ = false;
+	if(!settings.auto_profiles)
+		return;
+	std::string wanted;
+	if(const GameProfile *profile = settings.find_profile_for_title(running_title_id_))
+		wanted = profile->name;
+	else
+	{
+		// No profile for this game. One that belongs to another game makes way for the
+		// standard controls; one chosen by hand that belongs to no game stays.
+		const GameProfile *active = settings.find_profile(settings.active_profile);
+		if(!active || active->title_id.empty())
+			return;
+	}
+	use_profile(wanted, true);
+}
+
+void App::toggle_recording()
+{
+	if(!session_ || is_mobile_platform())
+		return;
+	if(session_->recording())
+	{
+		session_->stop_recording();
+		return; // the result is announced when the file is complete
+	}
+	std::string path = next_video_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->start_recording(path, error))
+	{
+		LOGI("Recording to %s", path.c_str());
+		toast("Recording. F10 stops it.");
+	}
+	else
+	{
+		LOGW("Recording failed: %s", error.c_str());
+		toast("The recording couldn't be started (" + error + ")");
+	}
+}
+
+void App::save_replay()
+{
+	if(!session_ || is_mobile_platform())
+		return;
+	if(!session_->replay_enabled())
+	{
+		toast("Instant replay is turned off. Turn it on in the settings, under Video.");
+		return;
+	}
+	std::string path = next_video_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->save_replay(path, error))
+		toast("Saving the last seconds...");
+	else
+	{
+		LOGW("Saving the replay failed: %s", error.c_str());
+		toast("Nothing was saved (" + error + ")");
+	}
+}
+
+void App::on_capture_finished(const StreamRecorder::Finished &file)
+{
+	const char *what = file.replay ? "Replay" : "Recording";
+	if(file.ok)
+	{
+		LOGI("%s saved: %s (%.0f seconds)", what, file.path.c_str(), file.seconds);
+		toast(std::string(what) + " saved to " + file.path);
+	}
+	else
+	{
+		LOGW("%s failed: %s", what, file.path.c_str());
+		toast(file.replay ? "The replay couldn't be saved" : "The recording couldn't be saved");
+	}
+}
+
+void App::begin_connection_test(const ConsoleEntry &console)
+{
+	if(console.address.empty())
+		return;
+	test_.probe.reset();
+	test_.console = console;
+	test_.result = ProbeResult();
+	std::weak_ptr<bool> alive = alive_;
+	// 25 questions, ten a second
+	test_.probe = std::make_unique<HostProbe>(console.address, 25, 100, [this, alive](const ProbeResult &result) {
+		post_to_main([this, alive, result] {
+			if(alive.expired() || !test_.probe)
+				return;
+			test_.result = result;
+			request_redraw();
+		});
+	});
+	open_dialog(Dialog::ConnectionTest);
+}
+
+void App::make_shortcuts(const ConsoleEntry &console)
+{
+	std::string created, error;
+	bool play = create_shortcut("Play on " + console.name, {"--connect", console.name},
+		"Connect to " + console.name + " with Farplay", created, error);
+	bool wake = play && create_shortcut("Wake " + console.name, {"--wake", console.name},
+		"Wake " + console.name + " from rest mode", created, error);
+	if(play && wake)
+		toast("Two shortcuts were made: \"Play on " + console.name + "\" and \"Wake " + console.name + "\"");
+	else
+	{
+		LOGW("Making a shortcut failed: %s", error.c_str());
+		show_message("No shortcut was made", "The shortcut couldn't be written (" + error + ").");
+	}
+}
+
+bool App::run_wake()
+{
+	std::string wanted = to_lower(wake_target_);
+	const RegisteredHost *host = nullptr;
+	for(const auto &h : settings.registered_hosts)
+		if(to_lower(h.nickname) == wanted || (!h.last_address.empty() && h.last_address == wake_target_))
+			host = &h;
+	std::string address;
+	if(host)
+	{
+		address = host->last_address;
+		std::string mac_hex = hex_encode(host->mac.data(), host->mac.size());
+		for(const auto &m : settings.manual_hosts)
+			if(address.empty() && m.mac_hex == mac_hex)
+				address = m.address;
+	}
+	if(!host || address.empty())
+	{
+		std::string text = !host ? "No paired console is called \"" + wake_target_ + "\"."
+			: "It isn't known where \"" + wake_target_ + "\" is on the network. Connect to it once from Farplay first.";
+		std::fprintf(stderr, "%s\n", text.c_str());
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Farplay", text.c_str(), nullptr);
+		return false;
+	}
+	// The signal is one small packet that can get lost: send it a few times
+	bool sent = false;
+	for(int i = 0; i < 3; i++)
+	{
+		if(i > 0)
+			SDL_Delay(250);
+		sent = Discovery::wakeup(address, host->regist_key.data(), host->is_ps5()) || sent;
+	}
+	std::printf("%s %s at %s\n", sent ? "Wake-up signal sent to" : "The wake-up signal couldn't be sent to", host->nickname.c_str(), address.c_str());
+	if(!sent)
+	{
+		std::string text = "The wake-up signal couldn't be sent to " + host->nickname + ". Is this device connected to the network?";
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Farplay", text.c_str(), nullptr);
+	}
+	return sent;
 }
 
 void App::save_stream_screenshot()
@@ -2016,7 +2368,51 @@ void App::setup_demo()
 	else if(demo_mode_ == "settings-general")
 	{
 		screen_ = Screen::Settings;
+		settings_tab_ = 5;
+	}
+	else if(demo_mode_ == "settings-profiles" || demo_mode_ == "settings-profiles-empty")
+	{
+		screen_ = Screen::Settings;
 		settings_tab_ = 4;
+		running_title_id_ = "PPSA01325";
+		running_title_name_ = "Astro Bot";
+		if(demo_mode_ == "settings-profiles")
+		{
+			settings.add_profile("Elden Ring", "PPSA04609", "ELDEN RING");
+			settings.swap_sticks = true;
+			settings.add_profile("Left-handed");
+			settings.activate_profile("Elden Ring");
+		}
+	}
+	else if(demo_mode_ == "settings-assist")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 2;
+		settings.gyro_aim = GyroAim::WhileL2;
+		settings.hold_buttons = {(int)PadInput::L2, (int)PadInput::L3};
+		settings.turbo_buttons = {(int)PadInput::Square};
+	}
+	else if(demo_mode_ == "connection-test" || demo_mode_ == "connection-test-fair")
+	{
+		test_.console = consoles_.front();
+		test_.result.sent = 25;
+		test_.result.answered = demo_mode_ == "connection-test" ? 25 : 24;
+		test_.result.average_ms = demo_mode_ == "connection-test" ? 3.2 : 34.0;
+		test_.result.worst_ms = demo_mode_ == "connection-test" ? 7.9 : 96.0;
+		test_.result.jitter_ms = demo_mode_ == "connection-test" ? 1.1 : 14.5;
+		test_.result.finished = true;
+		open_dialog(Dialog::ConnectionTest);
+	}
+	else if(demo_mode_ == "controller-only" || demo_mode_ == "controller-only-touch")
+	{
+		screen_ = Screen::Stream;
+		flow_.console = consoles_.front();
+		demo_controller_only_ = true;
+		if(demo_mode_ == "controller-only-touch")
+		{
+			demo_touch_ = std::make_unique<TouchControls>();
+			demo_touch_->set_visible(true);
+		}
 	}
 	else if(demo_mode_ == "console-keyboard")
 	{
@@ -2075,8 +2471,11 @@ void App::setup_demo()
 		flow_.status = "Waking up " + flow_.console.name + "...";
 		screen_ = Screen::Connecting;
 	}
-	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable")
+	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable"
+		|| demo_mode_ == "stream-recording" || demo_mode_ == "stream-sharp" || demo_mode_ == "stream-menu-full")
 	{
+		if(demo_mode_ == "stream-sharp")
+			video_->set_sharpen(100);
 		// A test picture in place of the console's video
 		AVFrame *frame = av_frame_alloc();
 		frame->format = AV_PIX_FMT_YUV420P;
@@ -2099,8 +2498,14 @@ void App::setup_demo()
 		}
 		av_frame_free(&frame);
 		screen_ = Screen::Stream;
-		settings.show_stats = demo_mode_ != "stream-unstable";
-		stream_menu_open_ = demo_mode_ == "stream-menu";
+		settings.show_stats = demo_mode_ == "stream" || demo_mode_ == "stream-touch";
+		stream_menu_open_ = demo_mode_ == "stream-menu" || demo_mode_ == "stream-menu-full";
+		demo_recording_ = demo_mode_ == "stream-recording";
+		if(demo_mode_ == "stream-menu-full")
+		{
+			settings.replay_seconds = 30;
+			settings.add_profile("Elden Ring", "PPSA04609", "ELDEN RING");
+		}
 		if(demo_mode_ == "stream-touch")
 		{
 			demo_touch_ = std::make_unique<TouchControls>();

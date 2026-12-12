@@ -13,5 +13,8 @@ bool save_frame_png(const AVFrame *frame, const std::string &path, std::string &
 // Where the next screenshot goes: the user's pictures folder where there is one,
 // otherwise the app's own folder. Creates the folder. Empty if that fails.
 std::string next_screenshot_path();
+// The same for recordings and saved replays: the user's videos folder
+std::string next_video_path();
+std::string video_folder();
 
 } // namespace fp

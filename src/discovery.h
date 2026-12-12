@@ -77,6 +77,48 @@ class Discovery
 		std::unique_ptr<Scan> scan_;
 };
 
+// How a console answered when it was asked directly, a number of times
+struct ProbeResult
+{
+	int sent = 0;
+	int answered = 0;
+	double average_ms = 0;
+	double worst_ms = 0;
+	// Average difference between the delay of one answer and the next
+	double jitter_ms = 0;
+	bool finished = false;
+	// What the latest answer said about the console (state, running game)
+	bool has_host = false;
+	DiscoveredHost host;
+
+	double loss() const { return sent > 0 ? 1.0 - (double)answered / (double)sent : 0.0; }
+};
+
+enum class ConnectionGrade { None, Poor, Fair, Good, Excellent };
+ConnectionGrade grade_connection(const ProbeResult &result);
+// Stream height a connection of that grade should carry without trouble
+int suggested_resolution(ConnectionGrade grade);
+
+// Asks one console directly, again and again: how quickly and how reliably it answers,
+// and what it is running. Works whether the console is on or in rest mode.
+class HostProbe
+{
+	public:
+		// Called from a background thread after every question that was answered or given up on
+		using Callback = std::function<void(const ProbeResult &)>;
+		// count: how often to ask (0 = until destroyed). interval_ms: time between questions.
+		HostProbe(const std::string &address, int count, int interval_ms, Callback callback);
+		~HostProbe();
+		HostProbe(const HostProbe &) = delete;
+		HostProbe &operator=(const HostProbe &) = delete;
+
+		ProbeResult result();
+
+	private:
+		struct Impl;
+		std::unique_ptr<Impl> impl_;
+};
+
 // Host addresses (network byte order) of an IPv4 network, without the network and
 // broadcast addresses and without own_address. Networks larger than max_hosts are
 // cut down to the /24 around own_address. Exposed for tests.

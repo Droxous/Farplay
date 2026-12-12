@@ -206,6 +206,12 @@ void run_codec(AVCodecID id, ChiakiCodec chiaki_codec, const char *name)
 
 } // namespace
 
+// For the recording tests
+std::vector<std::vector<uint8_t>> encode_test_stream(bool hevc, int count, bool separate_header)
+{
+	return encode_stream(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264, count, separate_header);
+}
+
 TEST(decode_and_draw_h264)
 {
 	run_codec(AV_CODEC_ID_H264, CHIAKI_CODEC_H264, "H.264");

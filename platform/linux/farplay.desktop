@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Farplay
+Comment=Play your PlayStation 5 or PlayStation 4 from this computer
+Exec=Farplay
+Icon=farplay
+Terminal=false
+Categories=Game;

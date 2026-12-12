@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "app.h"
 #include "log.h"
+#include "shortcuts.h"
 #include "ui.h"
 #include "util.h"
 
@@ -115,6 +116,9 @@ void App::draw_dialogs()
 			break;
 		case Dialog::ConsoleKeyboard:
 			draw_console_keyboard_dialog();
+			break;
+		case Dialog::ConnectionTest:
+			draw_connection_test_dialog();
 			break;
 		case Dialog::Message:
 			draw_message_dialog();
@@ -425,23 +429,75 @@ void App::draw_console_menu_dialog()
 		}
 		focus_first();
 	}
-	if(!console.address.empty())
-	{
-		if(ui::button(console.registered ? "Pair again" : "Pair", wide))
-			begin_pairing(console);
+	// The less common things side by side, so the list stays on one screen
+	float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+	ImVec2 half(half_w, dp(42));
+	int in_row = 0;
+	auto small_button = [&](const char *label, bool danger = false) {
+		if(in_row % 2 == 1)
+			ImGui::SameLine();
+		in_row++;
+		bool pressed = danger ? danger_button(label, half) : ui::button(label, half);
 		focus_first();
+		return pressed;
+	};
+	if(!console.address.empty() && small_button(console.registered ? "Pair again" : "Pair"))
+		begin_pairing(console);
+	if(console.registered && (!console.address.empty() || (console.psn && !console.duid.empty())))
+	{
+		ImGui::BeginDisabled(busy);
+		if(small_button("Controller only"))
+		{
+			close_dialog();
+			connect_to(console, console.address.empty(), true);
+		}
+		ImGui::EndDisabled();
+		if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+			ImGui::SetTooltip("No picture and no sound here: this device is a controller\nand a keyboard for the console, which keeps showing on the TV.");
+	}
+	if(!console.address.empty() && small_button("Test the connection"))
+		begin_connection_test(console);
+	if(console.registered && shortcuts_supported() && small_button("Desktop shortcuts"))
+		make_shortcuts(console);
+	if(console.manual && small_button("Remove this address"))
+	{
+		std::string address = console.manual_address;
+		settings.manual_hosts.erase(std::remove_if(settings.manual_hosts.begin(), settings.manual_hosts.end(),
+			[&](const ManualHost &m) { return m.address == address; }), settings.manual_hosts.end());
+		save_settings();
+		update_discovery_hosts();
+		consoles_dirty_ = true;
+		close_dialog();
+	}
+	if(console.registered && small_button("Forget this console", true))
+	{
+		std::array<uint8_t, 6> mac = console.mac;
+		std::string name = console.name;
+		show_confirm("Forget " + name + "?", "This device will have to be paired with the console again before it can connect.", "Forget", [this, mac, name] {
+			settings.remove_registered(mac.data());
+			if(to_lower(settings.connect_on_start) == to_lower(name))
+				settings.connect_on_start.clear();
+			std::string mac_hex = hex_encode(mac.data(), mac.size());
+			for(auto &m : settings.manual_hosts)
+				if(m.mac_hex == mac_hex)
+					m.mac_hex.clear();
+			save_settings();
+			update_discovery_hosts();
+			consoles_dirty_ = true;
+		});
 	}
 	if(reg)
 	{
 		ImGui::Dummy(ImVec2(0, dp(2)));
-		text_dim_wrapped("Login passcode, entered for you when the console asks (leave empty to be asked)");
 		ImGui::SetNextItemWidth(dp(140));
-		if(ImGui::InputText("##loginpin", menu_login_pin_, 5, ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_Password))
+		if(ImGui::InputTextWithHint("##loginpin", "Login passcode", menu_login_pin_, 5, ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_Password))
 		{
 			reg->login_pin = menu_login_pin_;
 			mark_settings_dirty();
 		}
-		ImGui::Dummy(ImVec2(0, dp(2)));
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(col::text_dim, "entered for you when the console asks");
 		bool on_start = !settings.connect_on_start.empty() && to_lower(settings.connect_on_start) == to_lower(console.name);
 		if(toggle("onstart", &on_start))
 		{
@@ -451,40 +507,6 @@ void App::draw_console_menu_dialog()
 		ImGui::SameLine();
 		ImGui::AlignTextToFramePadding();
 		ImGui::TextUnformatted("Connect when Farplay starts");
-	}
-	ImGui::Dummy(ImVec2(0, dp(2)));
-	if(console.manual)
-	{
-		if(ui::button("Remove the typed-in address", wide))
-		{
-			std::string address = console.manual_address;
-			settings.manual_hosts.erase(std::remove_if(settings.manual_hosts.begin(), settings.manual_hosts.end(),
-				[&](const ManualHost &m) { return m.address == address; }), settings.manual_hosts.end());
-			save_settings();
-			update_discovery_hosts();
-			consoles_dirty_ = true;
-			close_dialog();
-		}
-	}
-	if(console.registered)
-	{
-		if(danger_button("Forget this console", wide))
-		{
-			std::array<uint8_t, 6> mac = console.mac;
-			std::string name = console.name;
-			show_confirm("Forget " + name + "?", "This device will have to be paired with the console again before it can connect.", "Forget", [this, mac, name] {
-				settings.remove_registered(mac.data());
-				if(to_lower(settings.connect_on_start) == to_lower(name))
-					settings.connect_on_start.clear();
-				std::string mac_hex = hex_encode(mac.data(), mac.size());
-				for(auto &m : settings.manual_hosts)
-					if(m.mac_hex == mac_hex)
-						m.mac_hex.clear();
-				save_settings();
-				update_discovery_hosts();
-				consoles_dirty_ = true;
-			});
-		}
 	}
 	if(dialog_buttons("Close", nullptr) == 1 || dialog_cancel_pressed())
 	{
@@ -568,6 +590,100 @@ void App::draw_console_keyboard_dialog()
 		close_dialog();
 	}
 	end_dialog(Dialog::ConsoleKeyboard);
+}
+
+void App::draw_connection_test_dialog()
+{
+	std::string title_text = "Connection to " + test_.console.name + "###connectiontest";
+	if(!begin_dialog(title_text.c_str(), 500))
+		return;
+	const ProbeResult &r = test_.result;
+	bool done = r.finished || !test_.probe;
+	if(!done)
+	{
+		spinner(dp(10));
+		ImGui::SameLine();
+		char progress[64];
+		SDL_snprintf(progress, sizeof(progress), "Asking the console, %d of 25...", std::min(r.sent, 25));
+		text_dim(progress);
+	}
+	else
+	{
+		ConnectionGrade grade = grade_connection(r);
+		const char *verdict = "";
+		ImVec4 color = col::text;
+		switch(grade)
+		{
+			case ConnectionGrade::Excellent: verdict = "Excellent"; color = col::good; break;
+			case ConnectionGrade::Good: verdict = "Good"; color = col::good; break;
+			case ConnectionGrade::Fair: verdict = "Fair"; color = col::warn; break;
+			case ConnectionGrade::Poor: verdict = "Poor"; color = col::bad; break;
+			default: verdict = "No answer"; color = col::bad; break;
+		}
+		ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 1.3f);
+		ImGui::TextColored(color, "%s", verdict);
+		ImGui::PopFont();
+		if(grade == ConnectionGrade::None)
+			text_dim_wrapped("The console didn't answer at all. It may be off, or this network keeps devices apart (guest networks often do).");
+		else
+		{
+			char line[160];
+			if(ImGui::BeginTable("numbers", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
+			{
+				auto number = [](const char *label, const char *value) {
+					ImGui::TableNextRow();
+					ImGui::TableNextColumn();
+					text_dim(label);
+					ImGui::TableNextColumn();
+					ImGui::TextUnformatted(value);
+				};
+				SDL_snprintf(line, sizeof(line), "%d of %d", r.answered, r.sent);
+				number("Answers", line);
+				SDL_snprintf(line, sizeof(line), "%.0f ms on average, %.0f ms at worst", r.average_ms, r.worst_ms);
+				number("Delay", line);
+				SDL_snprintf(line, sizeof(line), "%.1f ms from one answer to the next", r.jitter_ms);
+				number("Unevenness", line);
+				ImGui::EndTable();
+			}
+			ImGui::Dummy(ImVec2(0, dp(2)));
+			const char *advice = grade == ConnectionGrade::Excellent ? "This connection should carry the highest quality."
+				: grade == ConnectionGrade::Good ? "This connection should carry 1080p. If the picture stutters, lower the bitrate first."
+				: grade == ConnectionGrade::Fair ? "Answers come late or unevenly. 720p will be steadier than 1080p; a network cable or the 5 GHz Wi-Fi band helps most."
+				: "Answers get lost or come very late. Expect stutter at any quality; a network cable for the console is the real fix.";
+			text_dim_wrapped(advice);
+			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+			text_dim_wrapped(test_.console.standby()
+				? "Measured while the console is in rest mode, when it answers more slowly than when it is on. This shows how quickly and reliably the console answers, not how much data the connection carries."
+				: "This shows how quickly and reliably the console answers, not how much data the connection carries.");
+			ImGui::PopFont();
+		}
+	}
+
+	bool local = is_local_address(test_.console.address);
+	VideoSettings &video = local ? settings.video_local : settings.video_remote;
+	int suggested = done ? suggested_resolution(grade_connection(r)) : 0;
+	bool offer = done && r.answered > 0 && suggested < video.resolution;
+	char apply_label[64];
+	SDL_snprintf(apply_label, sizeof(apply_label), "Use %dp", suggested);
+	int pressed = dialog_buttons(done ? "Test again" : nullptr, offer ? apply_label : "Close");
+	if(pressed == 1)
+		begin_connection_test(test_.console);
+	else if(pressed == 2 && offer)
+	{
+		video.resolution = suggested;
+		(local ? settings.auto_step_local : settings.auto_step_remote) = 0;
+		mark_settings_dirty();
+		toast(std::string(local ? "At home" : "Away from home") + ", streams now use " + std::to_string(suggested) + "p");
+		test_.probe.reset();
+		close_dialog();
+	}
+	else if(pressed == 2 || dialog_cancel_pressed())
+	{
+		test_.probe.reset();
+		if(dialog_ == Dialog::ConnectionTest)
+			close_dialog();
+	}
+	end_dialog(Dialog::ConnectionTest);
 }
 
 void App::draw_message_dialog()

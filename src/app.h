@@ -72,10 +72,12 @@ class App
 		// Returns false when the app should exit
 		bool iterate();
 		void shutdown();
+		// init() already did everything that was asked for on the command line (--wake)
+		bool finished() const { return finished_; }
 
 		// --- used by the screens ---
 		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, Message, Confirm, Log, About };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About };
 
 		Settings settings;
 		void save_settings();
@@ -98,6 +100,24 @@ class App
 		void take_screenshot();
 		void save_stream_screenshot();
 		void watch_stream_health(Uint64 now);
+		// Sends the wake-up signal to the console named on the command line
+		bool run_wake();
+		// Automatic quality: what the next stream uses, decided from how this one went
+		void settle_auto_quality();
+		VideoSettings stream_video(bool local) const;
+		// Ends the running stream and starts it again, with the settings as they are now
+		void reconnect_stream();
+		void set_stream_resolution(int resolution);
+		// Profiles
+		void use_profile(const std::string &name, bool announce);
+		void on_running_title(const std::string &title_id, const std::string &title_name);
+		void apply_title_profile();
+		// Recording
+		void toggle_recording();
+		void save_replay();
+		void on_capture_finished(const StreamRecorder::Finished &file);
+		void begin_connection_test(const ConsoleEntry &console);
+		void make_shortcuts(const ConsoleEntry &console);
 		void setup_demo();
 		ConsoleEntry *find_console(const std::string &key);
 		void toggle_stream_menu();
@@ -111,7 +131,7 @@ class App
 		void open_dialog(Dialog dialog);
 
 		// Connection flow
-		void connect_to(const ConsoleEntry &console, bool force_psn = false);
+		void connect_to(const ConsoleEntry &console, bool force_psn = false, bool controller_only = false);
 		void begin_local_session();
 		void begin_psn_session();
 		void start_session(const StreamSession::Params &params);
@@ -150,6 +170,7 @@ class App
 		void draw_console_menu_dialog();
 		void draw_login_pin_dialog();
 		void draw_console_keyboard_dialog();
+		void draw_connection_test_dialog();
 		void draw_message_dialog();
 		void draw_confirm_dialog();
 		void draw_log_dialog();
@@ -161,6 +182,7 @@ class App
 		// ui_settings.cpp
 		void draw_settings();
 		void draw_video_settings(const char *id, VideoSettings &video, bool &changed);
+		void draw_profile_settings();
 
 		// ui_touch_editor.cpp
 		void open_touch_editor();
@@ -172,6 +194,7 @@ class App
 		void draw_connecting();
 		void draw_stream();
 		void draw_stream_menu();
+		void draw_controller_only();
 		void draw_stats_overlay();
 		bool stream_handle_hotkey(const SDL_Event &event);
 		void draw_root_begin(const char *id, bool background = true);
@@ -184,6 +207,8 @@ class App
 		SDL_Window *window_ = nullptr;
 		SDL_Renderer *renderer_ = nullptr;
 		bool headless_ = false;
+		bool finished_ = false;
+		std::string wake_target_;
 		bool quit_ = false;
 		bool background_ = false;
 		bool initialized_ = false;
@@ -266,9 +291,20 @@ class App
 			// console is paired; the stream then needs a second one
 			bool linking = false;
 			bool linked = false;
+			// No picture and no sound: this device is a controller for the console
+			bool controller_only = false;
 			std::string status;
 		};
 		ConnectFlow flow_;
+		// A connection to make as soon as the session before it is gone
+		struct PendingConnect
+		{
+			bool active = false;
+			ConsoleEntry console;
+			bool psn = false;
+			bool controller_only = false;
+		};
+		PendingConnect pending_connect_;
 		bool session_connected_once_ = false;
 		bool flow_cancelled_ = false;
 		unsigned flow_generation_ = 0;
@@ -286,6 +322,18 @@ class App
 		Uint64 health_checked_ms_ = 0;
 		int health_frames_lost_ = 0;
 		Uint64 unstable_until_ms_ = 0;
+		// For automatic quality: how much of the stream was unstable
+		int health_seconds_ = 0;
+		int health_unstable_seconds_ = 0;
+		bool stream_is_local_ = true;
+		// What the console says it is running, asked now and then during a stream at home
+		std::unique_ptr<HostProbe> title_probe_;
+		std::string running_title_id_, running_title_name_;
+		bool title_switch_pending_ = false;
+		char new_profile_name_[64] = "";
+		bool new_profile_for_game_ = true;
+		bool demo_controller_only_ = false;
+		bool demo_recording_ = false;
 		bool low_battery_warned_ = false;
 		Uint64 menu_chord_since_ms_ = 0;
 
@@ -346,6 +394,15 @@ class App
 			std::string sent;
 		};
 		ConsoleKeyboardState console_keyboard_;
+
+		// Connection test dialog
+		struct ConnectionTestState
+		{
+			ConsoleEntry console;
+			std::unique_ptr<HostProbe> probe;
+			ProbeResult result;
+		};
+		ConnectionTestState test_;
 
 		// Settings screen
 		int settings_tab_ = 0;

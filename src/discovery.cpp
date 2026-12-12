@@ -5,8 +5,12 @@
 
 #include <chiaki/session.h>
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <thread>
@@ -610,6 +614,216 @@ bool regist_key_to_credential(const char *regist_key, uint64_t &credential)
 	}
 	credential = value;
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// HostProbe
+// ---------------------------------------------------------------------------
+
+ConnectionGrade grade_connection(const ProbeResult &r)
+{
+	if(r.answered <= 0)
+		return ConnectionGrade::None;
+	double loss = r.loss();
+	if(loss > 0.10 || r.average_ms > 80 || r.jitter_ms > 30)
+		return ConnectionGrade::Poor;
+	if(loss > 0.02 || r.average_ms > 30 || r.jitter_ms > 10)
+		return ConnectionGrade::Fair;
+	if(r.average_ms > 10 || r.jitter_ms > 4)
+		return ConnectionGrade::Good;
+	return ConnectionGrade::Excellent;
+}
+
+int suggested_resolution(ConnectionGrade grade)
+{
+	switch(grade)
+	{
+		case ConnectionGrade::Excellent:
+		case ConnectionGrade::Good:
+			return 1080;
+		case ConnectionGrade::Fair:
+			return 720;
+		default:
+			return 540;
+	}
+}
+
+struct HostProbe::Impl
+{
+	// An answer later than this counts as none
+	static constexpr int kAnswerTimeoutMs = 1000;
+
+	std::string address;
+	int count = 0;
+	int interval_ms = 100;
+	Callback callback;
+
+	ChiakiDiscovery discovery{};
+	ChiakiDiscoveryThread thread{};
+	bool discovery_ok = false;
+	bool thread_ok = false;
+	std::thread sender;
+
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool stop = false;
+	bool awaiting = false;
+	uint64_t sent_ns = 0;
+	double total_ms = 0;
+	double last_ms = -1;
+	double jitter_total_ms = 0;
+	int jitter_count = 0;
+	ProbeResult result;
+
+	~Impl()
+	{
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			stop = true;
+		}
+		cv.notify_all();
+		if(sender.joinable())
+			sender.join();
+		if(thread_ok)
+			chiaki_discovery_thread_stop(&thread);
+		if(discovery_ok)
+			chiaki_discovery_fini(&discovery);
+	}
+
+	static void host_cb(ChiakiDiscoveryHost *host, void *user)
+	{
+		Impl *self = (Impl *)user;
+		uint64_t now = SDL_GetTicksNS();
+		DiscoveredHost h = convert_host(host, true, self->address);
+		{
+			std::lock_guard<std::mutex> lock(self->mutex);
+			self->result.host = h;
+			self->result.has_host = true;
+			if(!self->awaiting)
+				return; // the second answer to one question, or one that came too late
+			self->awaiting = false;
+			double ms = (double)(now - self->sent_ns) / 1e6;
+			self->result.answered++;
+			self->total_ms += ms;
+			self->result.average_ms = self->total_ms / self->result.answered;
+			self->result.worst_ms = std::max(self->result.worst_ms, ms);
+			if(self->last_ms >= 0)
+			{
+				self->jitter_total_ms += std::fabs(ms - self->last_ms);
+				self->jitter_count++;
+				self->result.jitter_ms = self->jitter_total_ms / self->jitter_count;
+			}
+			self->last_ms = ms;
+		}
+		self->cv.notify_all();
+	}
+
+	void finish()
+	{
+		ProbeResult copy;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			result.finished = true;
+			copy = result;
+		}
+		if(callback)
+			callback(copy);
+	}
+
+	void run()
+	{
+		struct addrinfo hints = {};
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_DGRAM;
+		struct addrinfo *found = nullptr;
+		struct sockaddr_in to = {};
+		if(getaddrinfo(address.c_str(), nullptr, &hints, &found) != 0 || !found)
+		{
+			finish();
+			return;
+		}
+		std::memcpy(&to, found->ai_addr, std::min((size_t)found->ai_addrlen, sizeof(to)));
+		freeaddrinfo(found);
+
+		static const struct { uint16_t port; const char *version; } kinds[] = {
+			{CHIAKI_DISCOVERY_PORT_PS5, CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5},
+			{CHIAKI_DISCOVERY_PORT_PS4, CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS4},
+		};
+		for(int n = 0; count <= 0 || n < count; n++)
+		{
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				if(stop)
+					return;
+				awaiting = true;
+				sent_ns = SDL_GetTicksNS();
+				result.sent++;
+			}
+			for(const auto &kind : kinds)
+			{
+				ChiakiDiscoveryPacket packet = {};
+				packet.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+				packet.protocol_version = (char *)kind.version;
+				char buf[256];
+				int len = chiaki_discovery_packet_fmt(buf, sizeof(buf), &packet);
+				if(len <= 0 || (size_t)len >= sizeof(buf))
+					continue;
+				to.sin_port = htons(kind.port);
+				sendto(discovery.socket, buf, (size_t)len + 1, 0, (struct sockaddr *)&to, sizeof(to));
+			}
+			ProbeResult copy;
+			{
+				std::unique_lock<std::mutex> lock(mutex);
+				auto asked = std::chrono::steady_clock::now();
+				cv.wait_for(lock, std::chrono::milliseconds(kAnswerTimeoutMs), [this] { return stop || !awaiting; });
+				if(stop)
+					return;
+				awaiting = false;
+				copy = result;
+				lock.unlock();
+				if(callback)
+					callback(copy);
+				lock.lock();
+				// The rest of the interval, counted from the question
+				cv.wait_until(lock, asked + std::chrono::milliseconds(interval_ms), [this] { return stop; });
+				if(stop)
+					return;
+			}
+		}
+		finish();
+	}
+};
+
+HostProbe::HostProbe(const std::string &address, int count, int interval_ms, Callback callback)
+	: impl_(std::make_unique<Impl>())
+{
+	impl_->address = address;
+	impl_->count = count;
+	impl_->interval_ms = std::max(10, interval_ms);
+	impl_->callback = std::move(callback);
+	if(chiaki_discovery_init(&impl_->discovery, app_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
+	{
+		impl_->result.finished = true;
+		return;
+	}
+	impl_->discovery_ok = true;
+	ignore_unreachable_answers(impl_->discovery.socket);
+	if(chiaki_discovery_thread_start(&impl_->thread, &impl_->discovery, Impl::host_cb, impl_.get()) != CHIAKI_ERR_SUCCESS)
+	{
+		impl_->result.finished = true;
+		return;
+	}
+	impl_->thread_ok = true;
+	Impl *raw = impl_.get();
+	impl_->sender = std::thread([raw] { raw->run(); });
+}
+
+HostProbe::~HostProbe() = default;
+
+ProbeResult HostProbe::result()
+{
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	return impl_->result;
 }
 
 bool Discovery::wakeup(const std::string &host, const char *regist_key, bool ps5)

@@ -63,11 +63,29 @@ jobs:
           cp THIRD_PARTY_NOTICES.md dist/Farplay/ 2>/dev/null || true
           tar -C dist -czf Farplay-linux-x64.tar.gz Farplay
 
+      # One file that brings its libraries along, for other distributions and the Steam Deck.
+      # Allowed to fail: the plain build above is the package this job has to deliver.
+      - name: Package as an AppImage
+        continue-on-error: true
+        run: |
+          platform/linux/make-appdir.sh build/Farplay Farplay.AppDir
+          # It has to start from that folder, through its own start script
+          xvfb-run -a env SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
+            timeout 60 ./Farplay.AppDir/AppRun --demo home --size 1280x720 --screenshot appdir.png --frames 10
+          test -s appdir.png
+          tools=https://github.com/AppImage/appimagetool/releases/download
+          curl -fsSL -o appimagetool "$tools/1.9.0/appimagetool-x86_64.AppImage" \
+            || curl -fsSL -o appimagetool "$tools/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run Farplay.AppDir Farplay-linux-x86_64.AppImage
+          ls -l Farplay-linux-x86_64.AppImage
+
       - uses: actions/upload-artifact@v7
         with:
           name: Farplay-linux-x64
           path: |
             Farplay-linux-x64.tar.gz
+            Farplay-linux-x86_64.AppImage
             home.png
 
   windows:
@@ -522,6 +540,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --dir artifacts
           mkdir release
           cp artifacts/Farplay-linux-x64/Farplay-linux-x64.tar.gz release/
+          cp artifacts/Farplay-linux-x64/Farplay-linux-x86_64.AppImage release/ 2>/dev/null || true
           cp artifacts/Farplay-macos-arm64/Farplay-macos-arm64.zip release/
           cp artifacts/Farplay-ios/Farplay-ios.ipa release/
           cp artifacts/Farplay-android-arm64/Farplay-android-arm64.apk release/

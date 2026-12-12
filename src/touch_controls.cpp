@@ -174,6 +174,52 @@ bool TouchControls::group_hidden(const std::string &group) const
 	return it != placements_.end() && it->second.hidden;
 }
 
+// The width the standard layout needs, in layout units
+static const float kLayoutUnitsWide = 180.0f;
+
+std::map<std::string, TouchPlacement> TouchControls::one_handed_placements(bool right_hand) const
+{
+	std::map<std::string, TouchPlacement> out;
+	float w = width_ - inset_[0] - inset_[2];
+	float h = height_ - inset_[1] - inset_[3];
+	if(w <= 0 || h <= 0 || width_ <= 0 || height_ <= 0)
+		return out;
+	// A place on screen: a fraction of the width or height plus a number of layout units
+	struct Spot { float ax, ox, ay, oy; };
+	struct Move { const char *group; Spot from, to; };
+	// Written for the right hand; the left hand gets the mirror image
+	static const Move moves[] = {
+		{"l2", {0, 14, 0, 8}, {1, -14, 0, 20}},
+		{"l1", {0, 37, 0, 8}, {1, -37, 0, 20}},
+		{"dpad", {0, 20, 1, -56}, {1, -60, 1, -56}},
+		{"lstick", {0, 44, 1, -22}, {1, -74, 1, -22}},
+		// The stick clicks go under their sticks...
+		{"l3", {0.5f, -27, 1, -7}, {1, -74, 1, -4.5f}},
+		{"r3", {0.5f, 27, 1, -7}, {1, -44, 1, -4.5f}},
+		// ...and what was in their way moves to the corner the other hand holds
+		{"ps", {0.5f, -9, 1, -7}, {0, 11, 1, -7}},
+		{"touchpad", {0.5f, 9, 1, -7}, {0, 30, 1, -7}},
+	};
+	static const struct { const char *right, *left; } mirrored[] = {
+		{"l2", "r2"}, {"l1", "r1"}, {"dpad", "face"}, {"lstick", "rstick"}, {"l3", "r3"}, {"r3", "l3"},
+		{"ps", "ps"}, {"touchpad", "touchpad"},
+	};
+	for(size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); i++)
+	{
+		const Move &m = moves[i];
+		float from_x = m.from.ax * w + m.from.ox * unit_, to_x = m.to.ax * w + m.to.ox * unit_;
+		float from_y = m.from.ay * h + m.from.oy * unit_, to_y = m.to.ay * h + m.to.oy * unit_;
+		TouchPlacement p;
+		p.dx = (to_x - from_x) / width_;
+		p.dy = (to_y - from_y) / height_;
+		if(!right_hand)
+			p.dx = -p.dx;
+		if(!p.is_default())
+			out[right_hand ? mirrored[i].right : mirrored[i].left] = p;
+	}
+	return out;
+}
+
 void TouchControls::apply_placements()
 {
 	base_bounds_.clear();
@@ -219,8 +265,12 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 	float h = height - inset_top - inset_bottom;
 	if(w <= 0 || h <= 0)
 		return;
-	// One unit is a hundredth of the shorter side, so the layout fits any screen
-	float u = (w < h ? w : h) / 100.0f * scale_;
+	// One unit is a hundredth of the shorter side, so the layout fits any screen. The rows along the top and
+	// bottom need 180 units side by side, which a tablet's squarer screen doesn't have: smaller units there.
+	float u = (w < h ? w : h) / 100.0f;
+	if(u > w / kLayoutUnitsWide)
+		u = w / kLayoutUnitsWide;
+	u *= scale_;
 	unit_ = u;
 
 	auto round_button = [&](uint32_t button, float x, float y, float r, const char *label) {

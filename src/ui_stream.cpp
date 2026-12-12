@@ -94,6 +94,16 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			save_stream_screenshot();
 			return true;
 		}
+		if(sc == SDL_SCANCODE_F9 && !is_mobile_platform())
+		{
+			save_replay();
+			return true;
+		}
+		if(sc == SDL_SCANCODE_F10 && !is_mobile_platform())
+		{
+			toggle_recording();
+			return true;
+		}
 	}
 	if(event.type == SDL_EVENT_KEY_DOWN && (event.key.mod & SDL_KMOD_CTRL)
 		&& (event.key.scancode == SDL_SCANCODE_UP || event.key.scancode == SDL_SCANCODE_DOWN))
@@ -207,7 +217,10 @@ void App::draw_stream()
 			touch->draw(dl);
 	}
 
-	if(!video_ || !video_->has_frame())
+	bool controller_only = session_ ? session_->controller_only() : demo_controller_only_;
+	if(controller_only)
+		draw_controller_only();
+	else if(!video_ || !video_->has_frame())
 	{
 		const char *text = "Waiting for the picture...";
 		ImVec2 ts = ImGui::CalcTextSize(text);
@@ -226,7 +239,31 @@ void App::draw_stream()
 		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text), text);
 	}
 
-	if(settings.show_stats)
+	// A recording shows for as long as it runs, wherever the other signs are
+	bool recording = session_ ? session_->recording() : demo_recording_;
+	if(recording && !stream_menu_open_)
+	{
+		Uint64 seconds = session_ ? session_->recording_ms() / 1000 : 42;
+		char text[32];
+		SDL_snprintf(text, sizeof(text), "REC %d:%02d", (int)(seconds / 60), (int)(seconds % 60));
+		ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 0.85f);
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 pad(dp(12), dp(7));
+		float dot = dp(9);
+		float w = dot + dp(8) + ts.x + pad.x * 2;
+		ImVec2 a(safe_max_.x - dp(12) - w, safe_max_.y - dp(12) - ts.y - pad.y * 2);
+		ImVec2 b(a.x + w, a.y + ts.y + pad.y * 2);
+		dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 170), (b.y - a.y) * 0.5f);
+		dl->AddCircleFilled(ImVec2(a.x + pad.x + dot * 0.5f, (a.y + b.y) * 0.5f), dot * 0.5f, IM_COL32(235, 70, 70, 255));
+		dl->AddText(ImVec2(a.x + pad.x + dot + dp(8), a.y + pad.y), IM_COL32(235, 238, 242, 255), text);
+		ImGui::PopFont();
+	}
+
+	if(controller_only)
+	{
+		// Nothing about a picture to report
+	}
+	else if(settings.show_stats)
 		draw_stats_overlay();
 	else if((unstable_until_ms_ > now || demo_mode_ == "stream-unstable") && !stream_menu_open_)
 	{
@@ -264,7 +301,8 @@ void App::draw_stream()
 
 	if(stream_hint_until_ms_ > now && !stream_menu_open_)
 	{
-		const char *text = is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
+		const char *text = controller_only && !is_mobile_platform() ? "This device is the controller. F1 opens the menu"
+			: is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
 			: settings.mouse_mode == MouseMode::Camera ? "The mouse moves the camera. F1 opens the menu and frees the pointer"
 			: "Menu: F1, or L1 + R1 + L3 + R3 on the controller";
 		float alpha = std::min(1.0f, (float)(stream_hint_until_ms_ - now) / 600.0f);
@@ -282,6 +320,36 @@ void App::draw_stream()
 	else if(session_ && (mouse_captured_ || now - last_mouse_activity_ms_ > 2500) && dialog_ == Dialog::None)
 		ImGui::SetMouseCursor(ImGuiMouseCursor_None);
 	draw_root_end();
+}
+
+// The stream screen of a session without picture: this device is the console's controller
+void App::draw_controller_only()
+{
+	ImGuiIO &io = ImGui::GetIO();
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	const TouchControls *touch = session_ ? &session_->touch() : demo_touch_.get();
+	bool touch_shown = touch && touch->visible();
+	const std::string &name = session_ ? session_->params().nickname : flow_.console.name;
+	std::string title_text = "Controller for " + (name.empty() ? std::string("the console") : name);
+	const char *lines[2] = {"The picture and the sound stay on the TV.", nullptr};
+	if(!touch_shown)
+		lines[1] = is_mobile_platform() ? "Touch the screen for the buttons." : "Use the keyboard or a controller connected to this device. F1 opens the menu.";
+	ImVec2 centre(io.DisplaySize.x * 0.5f, io.DisplaySize.y * (touch_shown ? 0.34f : 0.45f));
+	if(!touch_shown)
+		draw_icon(dl, Icon::Controller, ImVec2(centre.x, centre.y - dp(54)), dp(48), u32(col::text_dim));
+	ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 1.25f);
+	ImVec2 ts = ImGui::CalcTextSize(title_text.c_str());
+	dl->AddText(ImVec2(centre.x - ts.x * 0.5f, centre.y - ts.y), u32(col::text, touch_shown ? 0.75f : 1.0f), title_text.c_str());
+	ImGui::PopFont();
+	float y = centre.y + dp(8);
+	for(const char *line : lines)
+	{
+		if(!line)
+			continue;
+		ImVec2 ls = ImGui::CalcTextSize(line);
+		dl->AddText(ImVec2(centre.x - ls.x * 0.5f, y), u32(col::text_dim, touch_shown ? 0.75f : 1.0f), line);
+		y += ls.y + dp(4);
+	}
 }
 
 void App::draw_stream_menu()
@@ -314,57 +382,129 @@ void App::draw_stream_menu()
 		if(ImGui::IsWindowAppearing())
 			ImGui::SetItemDefaultFocus();
 
-		if(session_)
+		bool controller_only = session_ ? session_->controller_only() : demo_controller_only_;
+		bool desktop = !is_mobile_platform();
+		float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+		ImVec2 half_size(half, dp(44));
+
+		if(!controller_only)
 		{
-			ImGui::BeginDisabled(!session_->mic_allowed());
-			if(ui::button(session_->mic_muted() ? "Turn the microphone on" : "Mute the microphone", wide))
+			ImGui::BeginDisabled(session_ && !session_->mic_allowed());
+			if(ui::button(!session_ || session_->mic_muted() ? "Turn the microphone on" : "Mute the microphone", wide) && session_)
 				session_->toggle_mic();
 			ImGui::EndDisabled();
-			if(ui::button("PlayStation home screen", wide))
-			{
-				session_->go_home();
-				stream_menu_open_ = false;
-			}
-			// Phones and tablets have their own screenshot button, and nowhere the user could
-			// reach to put a file
-			if(!is_mobile_platform() && ui::button("Take a screenshot", wide))
+		}
+		if(ui::button("PlayStation home screen", wide) && session_)
+		{
+			session_->go_home();
+			stream_menu_open_ = false;
+		}
+		// Phones and tablets have their own screenshot button, and nowhere the user could
+		// reach to put a file
+		if(desktop && !controller_only)
+		{
+			if(ui::button("Take a screenshot", half_size) && session_)
 			{
 				save_stream_screenshot();
 				stream_menu_open_ = false;
 			}
-		}
-		else
-		{
-			ui::button("Turn the microphone on", wide);
-			ui::button("PlayStation home screen", wide);
-			if(!is_mobile_platform())
-				ui::button("Take a screenshot", wide);
+			ImGui::SameLine();
+			bool recording = session_ ? session_->recording() : demo_recording_;
+			if(ui::button(recording ? "Stop recording" : "Record", half_size) && session_)
+			{
+				toggle_recording();
+				stream_menu_open_ = false;
+			}
+			if(settings.replay_seconds > 0)
+			{
+				char label[64];
+				SDL_snprintf(label, sizeof(label), "Save the last %d seconds", settings.replay_seconds);
+				if(ui::button(label, wide) && session_)
+				{
+					save_replay();
+					stream_menu_open_ = false;
+				}
+			}
 		}
 
-		float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-		if(ui::button(settings.show_stats ? "Hide statistics" : "Show statistics", ImVec2(half, dp(44))))
+		if(!controller_only)
 		{
-			settings.show_stats = !settings.show_stats;
-			mark_settings_dirty();
+			if(ui::button(settings.show_stats ? "Hide statistics" : "Show statistics", half_size))
+			{
+				settings.show_stats = !settings.show_stats;
+				mark_settings_dirty();
+			}
+			ImGui::SameLine();
+			const char *aspect = settings.aspect == AspectMode::Fit ? "Picture: fit" : settings.aspect == AspectMode::Zoom ? "Picture: zoom" : "Picture: stretch";
+			if(ui::button(aspect, half_size))
+			{
+				settings.aspect = (AspectMode)(((int)settings.aspect + 1) % 3);
+				mark_settings_dirty();
+			}
 		}
-		ImGui::SameLine();
-		const char *aspect = settings.aspect == AspectMode::Fit ? "Picture: fit" : settings.aspect == AspectMode::Zoom ? "Picture: zoom" : "Picture: stretch";
-		if(ui::button(aspect, ImVec2(half, dp(44))))
-		{
-			settings.aspect = (AspectMode)(((int)settings.aspect + 1) % 3);
-			mark_settings_dirty();
-		}
-		if(!is_mobile_platform())
+		if(desktop)
 		{
 			bool fullscreen = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
-			if(ui::button(fullscreen ? "Leave full screen" : "Full screen", ImVec2(half, dp(44))))
+			if(ui::button(fullscreen ? "Leave full screen" : "Full screen", half_size))
 				set_fullscreen(!fullscreen);
 			ImGui::SameLine();
 		}
-		if(ui::button("Settings", ImVec2(is_mobile_platform() ? -FLT_MIN : half, dp(44))))
+		if(ui::button("Settings", ImVec2(desktop ? half : -FLT_MIN, dp(44))))
 		{
 			settings_return_ = Screen::Stream;
 			screen_ = Screen::Settings;
+		}
+
+		// Things chosen from a list: the resolution (the stream starts again for it) and the controls
+		float label_w = dp(110);
+		if(!controller_only)
+		{
+			int in_use = session_ ? session_->params().video.resolution : settings.video_local.resolution;
+			char preview[32];
+			SDL_snprintf(preview, sizeof(preview), "%dp", in_use);
+			ImGui::AlignTextToFramePadding();
+			text_dim("Resolution");
+			ImGui::SameLine(label_w);
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			if(ImGui::BeginCombo("##resolution", preview))
+			{
+				for(int resolution : {1080, 720, 540, 360})
+				{
+					char item[48];
+					SDL_snprintf(item, sizeof(item), resolution == in_use ? "%dp" : "%dp (starts the stream again)", resolution);
+					if(ImGui::Selectable(item, resolution == in_use) && resolution != in_use && session_)
+						set_stream_resolution(resolution);
+				}
+				ImGui::EndCombo();
+			}
+		}
+		if(!settings.profiles.empty())
+		{
+			ImGui::AlignTextToFramePadding();
+			text_dim("Controls");
+			ImGui::SameLine(label_w);
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			std::string wanted = settings.active_profile;
+			bool picked = false;
+			if(ImGui::BeginCombo("##profile", settings.active_profile.empty() ? "Standard" : settings.active_profile.c_str()))
+			{
+				if(ImGui::Selectable("Standard", settings.active_profile.empty()))
+				{
+					wanted.clear();
+					picked = true;
+				}
+				for(const GameProfile &profile : settings.profiles)
+				{
+					if(ImGui::Selectable(profile.name.c_str(), profile.name == settings.active_profile))
+					{
+						wanted = profile.name;
+						picked = true;
+					}
+				}
+				ImGui::EndCombo();
+			}
+			if(picked)
+				use_profile(wanted, false);
 		}
 
 		ImGui::Separator();

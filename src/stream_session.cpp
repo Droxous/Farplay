@@ -99,7 +99,11 @@ void StreamSession::apply_settings()
 	touch_.set_scale((float)settings_.touch_scale / 100.0f);
 	touch_.set_placements(settings_.touch_layout);
 	touch_.set_ps5_touchpad(is_ps5());
-	if(settings_.touch_controls == TouchControlsMode::Always)
+	assist_.configure(settings_.controls());
+	renderer_.set_sharpen(settings_.sharpen);
+	// Phones and tablets have nowhere the user could reach to put a video file
+	recorder_.set_replay_seconds(is_mobile_platform() || params_.controller_only ? 0 : settings_.replay_seconds);
+	if(settings_.touch_controls == TouchControlsMode::Always || (params_.controller_only && is_mobile_platform()))
 		touch_.set_visible(true);
 	else if(settings_.touch_controls == TouchControlsMode::Never)
 		touch_.set_visible(false);
@@ -140,27 +144,47 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		profile.codec = CHIAKI_CODEC_H265;
 	}
 
-	VideoDecoder::Config decoder_config;
-	decoder_config.codec = profile.codec;
-	decoder_config.hardware = settings_.hardware_decoding;
-	decoder_config.width = (int)profile.width;
-	decoder_config.height = (int)profile.height;
-	decoder_config.fps = (int)profile.max_fps;
-	if(!decoder_.init(decoder_config, error))
+	if(params_.controller_only)
 	{
-		if(profile.codec == CHIAKI_CODEC_H264)
-			return false;
-		// No HEVC decoder on this device: H.264 always works
-		LOGW("%s. Falling back to H.264.", error.c_str());
-		profile.codec = CHIAKI_CODEC_H264;
-		decoder_config.codec = profile.codec;
-		if(!decoder_.init(decoder_config, error))
-			return false;
+		// The smallest stream there is: it is never looked at
+		VideoSettings smallest;
+		smallest.resolution = 360;
+		smallest.fps = 30;
+		smallest.codec = CHIAKI_CODEC_H264;
+		profile = smallest.to_profile(ps5);
 	}
-	decoder_.set_frame_callback([] { wake_main(); });
+	else
+	{
+		VideoDecoder::Config decoder_config;
+		decoder_config.codec = profile.codec;
+		decoder_config.hardware = settings_.hardware_decoding;
+		decoder_config.width = (int)profile.width;
+		decoder_config.height = (int)profile.height;
+		decoder_config.fps = (int)profile.max_fps;
+		if(!decoder_.init(decoder_config, error))
+		{
+			if(profile.codec == CHIAKI_CODEC_H264)
+				return false;
+			// No HEVC decoder on this device: H.264 always works
+			LOGW("%s. Falling back to H.264.", error.c_str());
+			profile.codec = CHIAKI_CODEC_H264;
+			decoder_config.codec = profile.codec;
+			if(!decoder_.init(decoder_config, error))
+				return false;
+		}
+		decoder_.set_frame_callback([] { wake_main(); });
 
-	// The console always sends 48 kHz stereo; this is corrected later if it ever doesn't
-	audio_.open(settings_.audio_out_device, 2, 48000);
+		// The console always sends 48 kHz stereo; this is corrected later if it ever doesn't
+		audio_.open(settings_.audio_out_device, 2, 48000);
+
+		StreamRecorder::Config recorder_config;
+		recorder_config.hevc = profile.codec != CHIAKI_CODEC_H264;
+		recorder_config.width = (int)profile.width;
+		recorder_config.height = (int)profile.height;
+		recorder_config.fps = (int)profile.max_fps;
+		recorder_config.audio = settings_.record_audio;
+		recorder_.configure(recorder_config);
+	}
 
 	ChiakiConnectInfo info = {};
 	info.ps5 = ps5;
@@ -169,7 +193,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	info.video_profile_auto_downgrade = true;
 	info.enable_keyboard = settings_.console_keyboard;
 	info.enable_dualsense = true;
-	info.audio_video_disabled = CHIAKI_NONE_DISABLED;
+	info.audio_video_disabled = params_.controller_only ? CHIAKI_AUDIO_VIDEO_DISABLED : CHIAKI_NONE_DISABLED;
 	info.auto_regist = params_.auto_regist;
 	info.packet_loss_max = 0.05;
 	info.enable_idr_on_fec_failure = true;
@@ -219,8 +243,12 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	chiaki_session_ctrl_set_display_sink(&session_, &display_sink);
 
 	chiaki_opus_decoder_set_cb(&opus_decoder_, audio_settings_cb, audio_frame_cb, this);
-	ChiakiAudioSink audio_sink;
-	chiaki_opus_decoder_get_sink(&opus_decoder_, &audio_sink);
+	// Sound arrives as Opus packets: the recorder keeps them as they are, the decoder plays them
+	chiaki_opus_decoder_get_sink(&opus_decoder_, &opus_sink_);
+	ChiakiAudioSink audio_sink = {};
+	audio_sink.user = this;
+	audio_sink.header_cb = opus_header_cb;
+	audio_sink.frame_cb = opus_frame_cb;
 	chiaki_session_set_audio_sink(&session_, &audio_sink);
 
 	ChiakiAudioHeader mic_header;
@@ -232,7 +260,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	haptics_sink.frame_cb = haptics_frame_cb;
 	chiaki_session_set_haptics_sink(&session_, &haptics_sink);
 
-	chiaki_session_set_video_sample_cb(&session_, VideoDecoder::sample_cb, &decoder_);
+	chiaki_session_set_video_sample_cb(&session_, video_sample_cb, this);
 	chiaki_session_set_event_cb(&session_, event_cb, this);
 
 	gamepads_.set_streaming(true);
@@ -433,6 +461,8 @@ void StreamSession::set_input_blocked(bool blocked)
 	{
 		keyboard_.reset();
 		touch_.reset();
+		// Nothing stays held behind the menu's back
+		assist_.reset();
 	}
 	input_dirty_ = true;
 }
@@ -509,6 +539,7 @@ void StreamSession::send_input(bool force)
 			state.orient_z = m.orient_z;
 			state.orient_w = m.orient_w;
 		}
+		assist_.apply(state, SDL_GetTicks());
 	}
 	if(!force && chiaki_controller_state_equals(&state, &last_sent_))
 		return;
@@ -529,8 +560,19 @@ bool StreamSession::update()
 			gamepads_.rumble(0, 0); // the rumble stand-in is no longer needed
 	}
 
+	if(connected_ && !quit_received_ && recorder_.wants_keyframe(now))
+		chiaki_session_request_idr(&session_);
+	StreamRecorder::Finished file;
+	while(recorder_.poll_finished(file))
+		if(callbacks_.capture_finished)
+			callbacks_.capture_finished(file);
+
 	bool new_picture = false;
-	if(AVFrame *frame = decoder_.take_frame())
+	if(params_.controller_only)
+	{
+		// Nothing to show
+	}
+	else if(AVFrame *frame = decoder_.take_frame())
 	{
 		new_picture = renderer_.upload(frame);
 		av_frame_free(&shown_frame_);
@@ -546,7 +588,7 @@ bool StreamSession::update()
 		fps_window_start_ = now;
 	}
 
-	if(!input_blocked_ && keyboard_.tick(now))
+	if(!input_blocked_ && (keyboard_.tick(now) || assist_.time_dependent()))
 		input_dirty_ = true;
 
 	if(input_dirty_)
@@ -584,6 +626,30 @@ StreamSession::Stats StreamSession::stats()
 bool StreamSession::save_screenshot(const std::string &path, std::string &error)
 {
 	return save_frame_png(shown_frame_, path, error);
+}
+
+bool StreamSession::start_recording(const std::string &path, std::string &error)
+{
+	if(!connected_ || quit_received_ || params_.controller_only)
+	{
+		error = "there is no picture to record";
+		return false;
+	}
+	return recorder_.start_recording(path, error);
+}
+
+bool StreamSession::save_replay(const std::string &path, std::string &error)
+{
+	return recorder_.save_replay(path, error);
+}
+
+void StreamSession::finish_captures()
+{
+	recorder_.finish_all();
+	StreamRecorder::Finished file;
+	while(recorder_.poll_finished(file))
+		if(callbacks_.capture_finished)
+			callbacks_.capture_finished(file);
 }
 
 void StreamSession::update_dualsense_intensity()
@@ -740,6 +806,30 @@ void StreamSession::audio_settings_cb(uint32_t channels, uint32_t rate, void *us
 		if(first && self->settings_.start_mic_unmuted)
 			self->toggle_mic();
 	});
+}
+
+bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	if(self->params_.controller_only)
+		return true;
+	self->recorder_.on_video(buf, buf_size, frames_lost);
+	return VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
+}
+
+void StreamSession::opus_header_cb(ChiakiAudioHeader *header, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	if(self->opus_sink_.header_cb)
+		self->opus_sink_.header_cb(header, self->opus_sink_.user);
+}
+
+void StreamSession::opus_frame_cb(uint8_t *buf, size_t buf_size, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	self->recorder_.on_audio(buf, buf_size);
+	if(self->opus_sink_.frame_cb)
+		self->opus_sink_.frame_cb(buf, buf_size, self->opus_sink_.user);
 }
 
 void StreamSession::audio_frame_cb(int16_t *buf, size_t samples_count, void *user)

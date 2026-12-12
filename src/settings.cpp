@@ -49,6 +49,34 @@ ChiakiConnectVideoProfile VideoSettings::to_profile(bool ps5) const
 	return profile;
 }
 
+VideoSettings VideoSettings::stepped_down(int steps) const
+{
+	static const int ladder[] = {1080, 720, 540, 360};
+	const int last = 3;
+	int index = 0;
+	while(index < last && ladder[index] > resolution)
+		index++;
+	index = std::min(last, index + std::max(0, steps));
+	VideoSettings out = *this;
+	if(ladder[index] >= resolution)
+		return out;
+	out.resolution = ladder[index];
+	// A bitrate chosen for the higher resolution would be wasted on the lower one
+	if(bitrate > 0)
+		out.bitrate = std::min(bitrate, out.default_bitrate());
+	return out;
+}
+
+int next_quality_step(int step, double unstable_fraction, double stream_seconds)
+{
+	step = std::clamp(step, 0, kQualityStepMax);
+	if(stream_seconds >= 60 && unstable_fraction > 0.05)
+		return std::min(step + 1, kQualityStepMax);
+	if(stream_seconds >= 300 && unstable_fraction < 0.005)
+		return std::max(step - 1, 0);
+	return step;
+}
+
 namespace {
 
 struct PadInputInfo
@@ -168,6 +196,235 @@ void video_from_json(const json &j, VideoSettings &v)
 		v.codec = (ChiakiCodec)codec;
 }
 
+const char *pad_target_id(int target)
+{
+	if(target >= 0 && target < kPadInputButtonCount)
+		return kPadInputs[target].id;
+	switch(target)
+	{
+		case kPadTargetMic: return "mic";
+		case kPadTargetReplay: return "replay";
+		case kPadTargetScreenshot: return "screenshot";
+		default: return "none";
+	}
+}
+
+bool pad_target_from_id(const std::string &id, int &target)
+{
+	static const struct { const char *id; int target; } special[] = {
+		{"none", kPadTargetNone}, {"mic", kPadTargetMic}, {"replay", kPadTargetReplay}, {"screenshot", kPadTargetScreenshot},
+	};
+	for(const auto &s : special)
+	{
+		if(id == s.id)
+		{
+			target = s.target;
+			return true;
+		}
+	}
+	for(int i = 0; i < kPadInputButtonCount; i++)
+	{
+		if(id == kPadInputs[i].id)
+		{
+			target = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+json buttons_to_json(const std::set<int> &buttons)
+{
+	json out = json::array();
+	for(int b : buttons)
+		if(b >= 0 && b < kPadInputButtonCount)
+			out.push_back(kPadInputs[b].id);
+	return out;
+}
+
+void buttons_from_json(const json &j, const char *key, std::set<int> &buttons)
+{
+	auto it = j.find(key);
+	if(it == j.end() || !it->is_array())
+		return;
+	std::set<int> loaded;
+	for(const auto &e : *it)
+	{
+		if(!e.is_string())
+			continue;
+		std::string id = e.get<std::string>();
+		for(int i = 0; i < kPadInputButtonCount; i++)
+			if(id == kPadInputs[i].id)
+				loaded.insert(i);
+	}
+	buttons = loaded;
+}
+
+// The part of a control set kept under "controller"
+void controller_to_json(json &j, const ControlSet &c)
+{
+	json keys = json::object();
+	for(const auto &[scancode, input] : c.key_map)
+		keys[std::to_string(scancode)] = pad_input_id(input);
+	json pads = json::object();
+	for(const auto &[source, target] : c.pad_map)
+	{
+		if(source < 0 || source >= (int)PadSource::Count)
+			continue;
+		pads[kPadSources[source].id] = pad_target_id(target);
+	}
+	j["mouse_mode"] = (int)c.mouse_mode;
+	j["mouse_sensitivity"] = c.mouse_sensitivity;
+	j["swap_cross_circle"] = c.swap_cross_circle;
+	j["swap_sticks"] = c.swap_sticks;
+	j["stick_deadzone"] = c.stick_deadzone;
+	j["key_map"] = keys;
+	j["pad_map"] = pads;
+	j["gyro_aim"] = (int)c.gyro_aim;
+	j["gyro_sensitivity"] = c.gyro_sensitivity;
+	j["gyro_invert_x"] = c.gyro_invert_x;
+	j["gyro_invert_y"] = c.gyro_invert_y;
+	j["hold_buttons"] = buttons_to_json(c.hold_buttons);
+	j["turbo_buttons"] = buttons_to_json(c.turbo_buttons);
+	j["turbo_rate"] = c.turbo_rate;
+}
+
+void controller_from_json(const json &j, ControlSet &c)
+{
+	if(!j.is_object())
+		return;
+	// Older versions only knew "mouse as touchpad" on or off
+	bool mouse_touchpad = true;
+	get(j, "mouse_touchpad", mouse_touchpad);
+	if(!mouse_touchpad)
+		c.mouse_mode = MouseMode::Off;
+	get_enum(j, "mouse_mode", c.mouse_mode, 2);
+	get(j, "mouse_sensitivity", c.mouse_sensitivity);
+	c.mouse_sensitivity = std::clamp(c.mouse_sensitivity, 10, 400);
+	get(j, "swap_cross_circle", c.swap_cross_circle);
+	get(j, "swap_sticks", c.swap_sticks);
+	get(j, "stick_deadzone", c.stick_deadzone);
+	c.stick_deadzone = std::clamp(c.stick_deadzone, 0, 50);
+	if(auto keys = j.find("key_map"); keys != j.end() && keys->is_object())
+	{
+		std::map<int, PadInput> loaded;
+		for(auto k = keys->begin(); k != keys->end(); ++k)
+		{
+			if(!k.value().is_string())
+				continue;
+			int scancode = SDL_atoi(k.key().c_str());
+			if(scancode <= 0 || scancode >= SDL_SCANCODE_COUNT)
+				continue;
+			std::string id = k.value().get<std::string>();
+			for(int i = 0; i < (int)PadInput::Count; i++)
+			{
+				if(id == kPadInputs[i].id)
+				{
+					loaded[scancode] = (PadInput)i;
+					break;
+				}
+			}
+		}
+		c.key_map = loaded;
+	}
+	if(auto pads = j.find("pad_map"); pads != j.end() && pads->is_object())
+	{
+		std::map<int, int> loaded;
+		for(auto k = pads->begin(); k != pads->end(); ++k)
+		{
+			if(!k.value().is_string())
+				continue;
+			int source = -1;
+			for(int i = 0; i < (int)PadSource::Count; i++)
+				if(k.key() == kPadSources[i].id)
+					source = i;
+			int target = 0;
+			if(source >= 0 && pad_target_from_id(k.value().get<std::string>(), target))
+				loaded[source] = target;
+		}
+		c.pad_map = loaded;
+	}
+	get_enum(j, "gyro_aim", c.gyro_aim, 2);
+	get(j, "gyro_sensitivity", c.gyro_sensitivity);
+	c.gyro_sensitivity = std::clamp(c.gyro_sensitivity, 10, 400);
+	get(j, "gyro_invert_x", c.gyro_invert_x);
+	get(j, "gyro_invert_y", c.gyro_invert_y);
+	buttons_from_json(j, "hold_buttons", c.hold_buttons);
+	buttons_from_json(j, "turbo_buttons", c.turbo_buttons);
+	get(j, "turbo_rate", c.turbo_rate);
+	c.turbo_rate = std::clamp(c.turbo_rate, 2, 20);
+}
+
+// The part of a control set kept under "touch"
+void touch_to_json(json &j, const ControlSet &c)
+{
+	json layout = json::object();
+	for(const auto &[group, placement] : c.touch_layout)
+	{
+		if(placement.is_default())
+			continue;
+		layout[group] = {{"dx", placement.dx}, {"dy", placement.dy}, {"scale", placement.scale}, {"hidden", placement.hidden}};
+	}
+	j["opacity"] = c.touch_opacity;
+	j["scale"] = c.touch_scale;
+	j["layout"] = layout;
+}
+
+void touch_from_json(const json &j, ControlSet &c)
+{
+	if(!j.is_object())
+		return;
+	get(j, "opacity", c.touch_opacity);
+	c.touch_opacity = std::clamp(c.touch_opacity, 10, 100);
+	get(j, "scale", c.touch_scale);
+	c.touch_scale = std::clamp(c.touch_scale, 60, 160);
+	if(auto layout = j.find("layout"); layout != j.end() && layout->is_object())
+	{
+		std::map<std::string, TouchPlacement> loaded;
+		for(auto g = layout->begin(); g != layout->end(); ++g)
+		{
+			if(!g.value().is_object() || g.key().empty() || g.key().size() > 32)
+				continue;
+			TouchPlacement placement;
+			get(g.value(), "dx", placement.dx);
+			get(g.value(), "dy", placement.dy);
+			get(g.value(), "scale", placement.scale);
+			get(g.value(), "hidden", placement.hidden);
+			// Anything a damaged file could hold still has to give a usable screen
+			if(!(placement.dx >= -1.0f && placement.dx <= 1.0f))
+				placement.dx = 0;
+			if(!(placement.dy >= -1.0f && placement.dy <= 1.0f))
+				placement.dy = 0;
+			if(!(placement.scale >= kTouchScaleMin && placement.scale <= kTouchScaleMax))
+				placement.scale = 1.0f;
+			if(!placement.is_default())
+				loaded[g.key()] = placement;
+		}
+		c.touch_layout = loaded;
+	}
+}
+
+json controls_to_json(const ControlSet &c)
+{
+	json controller = json::object(), touch = json::object();
+	controller_to_json(controller, c);
+	touch_to_json(touch, c);
+	return json{{"controller", controller}, {"touch", touch}};
+}
+
+ControlSet controls_from_json(const json &j)
+{
+	ControlSet c;
+	c.key_map = Settings::default_key_map();
+	if(!j.is_object())
+		return c;
+	if(auto it = j.find("controller"); it != j.end())
+		controller_from_json(*it, c);
+	if(auto it = j.find("touch"); it != j.end())
+		touch_from_json(*it, c);
+	return c;
+}
+
 template<size_t N>
 bool hex_to_array(const std::string &hex, std::array<uint8_t, N> &out)
 {
@@ -210,6 +467,150 @@ int default_pad_target(PadSource source)
 	return i >= 0 && i < (int)PadSource::Count ? kPadSources[i].target : kPadTargetNone;
 }
 
+bool pad_target_valid(int target)
+{
+	return target >= kPadTargetLowest && target < kPadInputButtonCount;
+}
+
+static bool placements_equal(const TouchPlacement &a, const TouchPlacement &b)
+{
+	return a.dx == b.dx && a.dy == b.dy && a.scale == b.scale && a.hidden == b.hidden;
+}
+
+bool ControlSet::operator==(const ControlSet &o) const
+{
+	if(touch_layout.size() != o.touch_layout.size())
+		return false;
+	for(const auto &[group, placement] : touch_layout)
+	{
+		auto it = o.touch_layout.find(group);
+		if(it == o.touch_layout.end() || !placements_equal(placement, it->second))
+			return false;
+	}
+	return pad_map == o.pad_map && swap_cross_circle == o.swap_cross_circle && swap_sticks == o.swap_sticks
+		&& stick_deadzone == o.stick_deadzone && key_map == o.key_map && mouse_mode == o.mouse_mode
+		&& mouse_sensitivity == o.mouse_sensitivity && touch_opacity == o.touch_opacity && touch_scale == o.touch_scale
+		&& gyro_aim == o.gyro_aim && gyro_sensitivity == o.gyro_sensitivity && gyro_invert_x == o.gyro_invert_x
+		&& gyro_invert_y == o.gyro_invert_y && hold_buttons == o.hold_buttons && turbo_buttons == o.turbo_buttons
+		&& turbo_rate == o.turbo_rate;
+}
+
+ControlSet Settings::controls() const
+{
+	ControlSet c;
+	c.pad_map = pad_map;
+	c.swap_cross_circle = swap_cross_circle;
+	c.swap_sticks = swap_sticks;
+	c.stick_deadzone = stick_deadzone;
+	c.key_map = key_map;
+	c.mouse_mode = mouse_mode;
+	c.mouse_sensitivity = mouse_sensitivity;
+	c.touch_layout = touch_layout;
+	c.touch_opacity = touch_opacity;
+	c.touch_scale = touch_scale;
+	c.gyro_aim = gyro_aim;
+	c.gyro_sensitivity = gyro_sensitivity;
+	c.gyro_invert_x = gyro_invert_x;
+	c.gyro_invert_y = gyro_invert_y;
+	c.hold_buttons = hold_buttons;
+	c.turbo_buttons = turbo_buttons;
+	c.turbo_rate = turbo_rate;
+	return c;
+}
+
+void Settings::set_controls(const ControlSet &c)
+{
+	pad_map = c.pad_map;
+	swap_cross_circle = c.swap_cross_circle;
+	swap_sticks = c.swap_sticks;
+	stick_deadzone = c.stick_deadzone;
+	key_map = c.key_map;
+	mouse_mode = c.mouse_mode;
+	mouse_sensitivity = c.mouse_sensitivity;
+	touch_layout = c.touch_layout;
+	touch_opacity = c.touch_opacity;
+	touch_scale = c.touch_scale;
+	gyro_aim = c.gyro_aim;
+	gyro_sensitivity = c.gyro_sensitivity;
+	gyro_invert_x = c.gyro_invert_x;
+	gyro_invert_y = c.gyro_invert_y;
+	hold_buttons = c.hold_buttons;
+	turbo_buttons = c.turbo_buttons;
+	turbo_rate = c.turbo_rate;
+}
+
+GameProfile *Settings::find_profile(const std::string &name)
+{
+	if(name.empty())
+		return nullptr;
+	std::string wanted = to_lower(name);
+	for(auto &p : profiles)
+		if(to_lower(p.name) == wanted)
+			return &p;
+	return nullptr;
+}
+
+const GameProfile *Settings::find_profile_for_title(const std::string &title_id) const
+{
+	if(title_id.empty())
+		return nullptr;
+	for(const auto &p : profiles)
+		if(p.title_id == title_id)
+			return &p;
+	return nullptr;
+}
+
+bool Settings::activate_profile(const std::string &name)
+{
+	GameProfile *incoming = find_profile(name);
+	if(!name.empty() && !incoming)
+		return false;
+	std::string incoming_name = incoming ? incoming->name : std::string();
+	if(incoming_name == active_profile)
+		return true;
+	ControlSet current = controls();
+	ControlSet next = incoming ? incoming->controls : standard_controls;
+	if(active_profile.empty())
+		standard_controls = current;
+	else if(GameProfile *outgoing = find_profile(active_profile))
+		outgoing->controls = current;
+	set_controls(next);
+	active_profile = incoming_name;
+	return true;
+}
+
+bool Settings::add_profile(const std::string &name, const std::string &title_id, const std::string &title_name)
+{
+	std::string clean = trim(name);
+	if(clean.empty() || clean.size() > 64 || find_profile(clean))
+		return false;
+	ControlSet current = controls();
+	if(active_profile.empty())
+		standard_controls = current;
+	else if(GameProfile *outgoing = find_profile(active_profile))
+		outgoing->controls = current;
+	GameProfile profile;
+	profile.name = clean;
+	profile.title_id = title_id;
+	profile.title_name = title_name;
+	profile.controls = current;
+	profiles.push_back(profile);
+	active_profile = clean;
+	return true;
+}
+
+void Settings::remove_profile(const std::string &name)
+{
+	GameProfile *profile = find_profile(name);
+	if(!profile)
+		return;
+	std::string exact = profile->name;
+	if(exact == active_profile)
+		activate_profile(std::string());
+	profiles.erase(std::remove_if(profiles.begin(), profiles.end(),
+		[&](const GameProfile &p) { return p.name == exact; }), profiles.end());
+}
+
 std::array<int, (int)PadSource::Count> Settings::resolved_pad_map() const
 {
 	std::array<int, (int)PadSource::Count> out{};
@@ -224,7 +625,7 @@ std::array<int, (int)PadSource::Count> Settings::resolved_pad_map() const
 	{
 		if(source < 0 || source >= (int)PadSource::Count)
 			continue;
-		if(target == kPadTargetNone || target == kPadTargetMic || (target >= 0 && target < kPadInputButtonCount))
+		if(pad_target_valid(target))
 			out[source] = target;
 	}
 	return out;
@@ -334,6 +735,11 @@ std::string Settings::to_json() const
 		{"fullscreen", fullscreen},
 		{"aspect", (int)aspect},
 		{"show_stats", show_stats},
+		{"sharpen", sharpen},
+		{"hdr_output", hdr_output},
+		{"auto_quality", auto_quality},
+		{"auto_step_local", auto_step_local},
+		{"auto_step_remote", auto_step_remote},
 	};
 	j["audio"] = {
 		{"volume", volume},
@@ -341,42 +747,39 @@ std::string Settings::to_json() const
 		{"out_device", audio_out_device},
 		{"in_device", audio_in_device},
 	};
-	json keys = json::object();
-	for(const auto &[scancode, input] : key_map)
-		keys[std::to_string(scancode)] = pad_input_id(input);
-	json pads = json::object();
-	for(const auto &[source, target] : pad_map)
-	{
-		if(source < 0 || source >= (int)PadSource::Count)
-			continue;
-		pads[kPadSources[source].id] = target >= 0 && target < kPadInputButtonCount ? kPadInputs[target].id : target == kPadTargetMic ? "mic" : "none";
-	}
-	json layout = json::object();
-	for(const auto &[group, placement] : touch_layout)
-	{
-		if(placement.is_default())
-			continue;
-		layout[group] = {{"dx", placement.dx}, {"dy", placement.dy}, {"scale", placement.scale}, {"hidden", placement.hidden}};
-	}
-	j["controller"] = {
+	ControlSet in_use = controls();
+	json controller = {
 		{"haptics", (int)haptics},
 		{"rumble_strength", rumble_strength},
 		{"adaptive_triggers", adaptive_triggers},
 		{"device_motion", device_motion},
-		{"mouse_mode", (int)mouse_mode},
-		{"mouse_sensitivity", mouse_sensitivity},
-		{"swap_cross_circle", swap_cross_circle},
-		{"swap_sticks", swap_sticks},
-		{"stick_deadzone", stick_deadzone},
-		{"key_map", keys},
-		{"pad_map", pads},
 	};
-	j["touch"] = {
-		{"mode", (int)touch_controls},
-		{"opacity", touch_opacity},
-		{"scale", touch_scale},
-		{"layout", layout},
+	controller_to_json(controller, in_use);
+	j["controller"] = controller;
+	json touch = {{"mode", (int)touch_controls}};
+	touch_to_json(touch, in_use);
+	j["touch"] = touch;
+	j["recording"] = {
+		{"replay_seconds", replay_seconds},
+		{"audio", record_audio},
 	};
+	json profile_list = json::array();
+	for(const auto &p : profiles)
+	{
+		json entry = controls_to_json(p.name == active_profile ? in_use : p.controls);
+		entry["name"] = p.name;
+		entry["title_id"] = p.title_id;
+		entry["title_name"] = p.title_name;
+		profile_list.push_back(entry);
+	}
+	json profile_section = {
+		{"active", active_profile},
+		{"auto", auto_profiles},
+		{"list", profile_list},
+	};
+	if(!active_profile.empty())
+		profile_section["standard"] = controls_to_json(standard_controls);
+	j["profiles"] = profile_section;
 	j["behaviour"] = {
 		{"disconnect_action", (int)disconnect_action},
 		{"wake_on_connect", wake_on_connect},
@@ -437,6 +840,21 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "fullscreen", fullscreen);
 		get_enum(*it, "aspect", aspect, 2);
 		get(*it, "show_stats", show_stats);
+		get(*it, "sharpen", sharpen);
+		sharpen = std::clamp(sharpen, 0, 100);
+		get(*it, "hdr_output", hdr_output);
+		get(*it, "auto_quality", auto_quality);
+		get(*it, "auto_step_local", auto_step_local);
+		get(*it, "auto_step_remote", auto_step_remote);
+		auto_step_local = std::clamp(auto_step_local, 0, kQualityStepMax);
+		auto_step_remote = std::clamp(auto_step_remote, 0, kQualityStepMax);
+	}
+	if(auto it = j.find("recording"); it != j.end() && it->is_object())
+	{
+		get(*it, "replay_seconds", replay_seconds);
+		if(replay_seconds != 15 && replay_seconds != 30 && replay_seconds != 60)
+			replay_seconds = 0;
+		get(*it, "audio", record_audio);
 	}
 	if(auto it = j.find("audio"); it != j.end() && it->is_object())
 	{
@@ -446,6 +864,7 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "out_device", audio_out_device);
 		get(*it, "in_device", audio_in_device);
 	}
+	const json *in_use_controller = nullptr, *in_use_touch = nullptr;
 	if(auto it = j.find("controller"); it != j.end() && it->is_object())
 	{
 		get_enum(*it, "haptics", haptics, 2);
@@ -453,95 +872,51 @@ bool Settings::from_json(const std::string &text)
 		rumble_strength = std::clamp(rumble_strength, 0, 100);
 		get(*it, "adaptive_triggers", adaptive_triggers);
 		get(*it, "device_motion", device_motion);
-		// Older versions only knew "mouse as touchpad" on or off
-		bool mouse_touchpad = true;
-		get(*it, "mouse_touchpad", mouse_touchpad);
-		if(!mouse_touchpad)
-			mouse_mode = MouseMode::Off;
-		get_enum(*it, "mouse_mode", mouse_mode, 2);
-		get(*it, "mouse_sensitivity", mouse_sensitivity);
-		mouse_sensitivity = std::clamp(mouse_sensitivity, 10, 400);
-		get(*it, "swap_cross_circle", swap_cross_circle);
-		get(*it, "stick_deadzone", stick_deadzone);
-		stick_deadzone = std::clamp(stick_deadzone, 0, 50);
-		if(auto keys = it->find("key_map"); keys != it->end() && keys->is_object())
-		{
-			std::map<int, PadInput> loaded;
-			for(auto k = keys->begin(); k != keys->end(); ++k)
-			{
-				if(!k.value().is_string())
-					continue;
-				int scancode = SDL_atoi(k.key().c_str());
-				if(scancode <= 0 || scancode >= SDL_SCANCODE_COUNT)
-					continue;
-				std::string id = k.value().get<std::string>();
-				for(int i = 0; i < (int)PadInput::Count; i++)
-				{
-					if(id == kPadInputs[i].id)
-					{
-						loaded[scancode] = (PadInput)i;
-						break;
-					}
-				}
-			}
-			key_map = loaded;
-		}
-		get(*it, "swap_sticks", swap_sticks);
-		if(auto pads = it->find("pad_map"); pads != it->end() && pads->is_object())
-		{
-			std::map<int, int> loaded;
-			for(auto k = pads->begin(); k != pads->end(); ++k)
-			{
-				if(!k.value().is_string())
-					continue;
-				int source = -1;
-				for(int i = 0; i < (int)PadSource::Count; i++)
-					if(k.key() == kPadSources[i].id)
-						source = i;
-				if(source < 0)
-					continue;
-				std::string id = k.value().get<std::string>();
-				if(id == "none")
-					loaded[source] = kPadTargetNone;
-				if(id == "mic")
-					loaded[source] = kPadTargetMic;
-				for(int i = 0; i < kPadInputButtonCount; i++)
-					if(id == kPadInputs[i].id)
-						loaded[source] = i;
-			}
-			pad_map = loaded;
-		}
+		in_use_controller = &*it;
 	}
 	if(auto it = j.find("touch"); it != j.end() && it->is_object())
 	{
 		get_enum(*it, "mode", touch_controls, 2);
-		get(*it, "opacity", touch_opacity);
-		touch_opacity = std::clamp(touch_opacity, 10, 100);
-		get(*it, "scale", touch_scale);
-		touch_scale = std::clamp(touch_scale, 60, 160);
-		if(auto layout = it->find("layout"); layout != it->end() && layout->is_object())
+		in_use_touch = &*it;
+	}
+	{
+		ControlSet in_use = controls();
+		if(in_use_controller)
+			controller_from_json(*in_use_controller, in_use);
+		if(in_use_touch)
+			touch_from_json(*in_use_touch, in_use);
+		set_controls(in_use);
+	}
+	if(auto it = j.find("profiles"); it != j.end() && it->is_object())
+	{
+		get(*it, "auto", auto_profiles);
+		profiles.clear();
+		active_profile.clear();
+		if(auto list = it->find("list"); list != it->end() && list->is_array())
 		{
-			std::map<std::string, TouchPlacement> loaded;
-			for(auto g = layout->begin(); g != layout->end(); ++g)
+			for(const auto &e : *list)
 			{
-				if(!g.value().is_object() || g.key().empty() || g.key().size() > 32)
+				if(!e.is_object())
 					continue;
-				TouchPlacement placement;
-				get(g.value(), "dx", placement.dx);
-				get(g.value(), "dy", placement.dy);
-				get(g.value(), "scale", placement.scale);
-				get(g.value(), "hidden", placement.hidden);
-				// Anything a damaged file could hold still has to give a usable screen
-				if(!(placement.dx >= -1.0f && placement.dx <= 1.0f))
-					placement.dx = 0;
-				if(!(placement.dy >= -1.0f && placement.dy <= 1.0f))
-					placement.dy = 0;
-				if(!(placement.scale >= kTouchScaleMin && placement.scale <= kTouchScaleMax))
-					placement.scale = 1.0f;
-				if(!placement.is_default())
-					loaded[g.key()] = placement;
+				GameProfile profile;
+				get(e, "name", profile.name);
+				get(e, "title_id", profile.title_id);
+				get(e, "title_name", profile.title_name);
+				profile.name = trim(profile.name);
+				if(profile.name.empty() || profile.name.size() > 64 || find_profile(profile.name))
+					continue;
+				profile.controls = controls_from_json(e);
+				profiles.push_back(profile);
 			}
-			touch_layout = loaded;
+		}
+		std::string active;
+		get(*it, "active", active);
+		if(GameProfile *profile = find_profile(active))
+		{
+			// The controls in use are the profile's, and the newer copy of them
+			active_profile = profile->name;
+			profile->controls = controls();
+			standard_controls = controls_from_json(it->contains("standard") ? (*it)["standard"] : json());
 		}
 	}
 	if(auto it = j.find("behaviour"); it != j.end() && it->is_object())

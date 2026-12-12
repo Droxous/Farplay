@@ -2,6 +2,7 @@
 #include "app.h"
 #include "audio.h"
 #include "log.h"
+#include "screenshot.h"
 #include "ui.h"
 #include "util.h"
 
@@ -83,6 +84,37 @@ void section(const char *text)
 	heading(text);
 }
 
+// A list of controller buttons to tick, shown as a drop-down. Returns true when it changed.
+bool button_set(const char *id, std::set<int> &buttons)
+{
+	std::string preview;
+	for(int b : buttons)
+		preview += (preview.empty() ? "" : ", ") + std::string(pad_input_name((PadInput)b));
+	if(preview.empty())
+		preview = "None";
+	bool changed = false;
+	if(ImGui::BeginCombo(id, preview.c_str(), ImGuiComboFlags_HeightLarge))
+	{
+		for(int i = 0; i < kPadInputButtonCount; i++)
+		{
+			// The PS button and the menu's own buttons are better left alone
+			if(i == (int)PadInput::PS || i == (int)PadInput::Options || i == (int)PadInput::Create)
+				continue;
+			bool on = buttons.count(i) != 0;
+			if(ImGui::Selectable(pad_input_name((PadInput)i), on, ImGuiSelectableFlags_NoAutoClosePopups))
+			{
+				if(on)
+					buttons.erase(i);
+				else
+					buttons.insert(i);
+				changed = true;
+			}
+		}
+		ImGui::EndCombo();
+	}
+	return changed;
+}
+
 } // namespace
 
 void App::draw_video_settings(const char *id, VideoSettings &video, bool &changed)
@@ -122,8 +154,8 @@ void App::draw_settings()
 		screen_ = settings_return_;
 	}
 
-	static const char *tabs[] = {"Video", "Audio", "Controller", "Touch controls", "General"};
-	const int tab_count = 5;
+	static const char *tabs[] = {"Video", "Audio", "Controller", "Touch controls", "Profiles", "General"};
+	const int tab_count = 6;
 	float h = top_bar_height();
 	float margin = dp(20);
 	ImVec2 area_pos(safe_min_.x, safe_min_.y + h + 1);
@@ -182,10 +214,16 @@ void App::draw_settings()
 		{
 			heading("At home");
 			text_dim_wrapped("Used when the console is on the same network as this device.");
+			int resolution_local = settings.video_local.resolution, resolution_remote = settings.video_remote.resolution;
 			draw_video_settings("local", settings.video_local, changed);
 			section("Away from home");
 			text_dim_wrapped("Used over the internet, where less bandwidth is usually available.");
 			draw_video_settings("remote", settings.video_remote, changed);
+			// A resolution chosen by hand is where automatic quality starts from again
+			if(settings.video_local.resolution != resolution_local)
+				settings.auto_step_local = 0;
+			if(settings.video_remote.resolution != resolution_remote)
+				settings.auto_step_remote = 0;
 			section("Display");
 			if(begin_rows("display"))
 			{
@@ -196,9 +234,54 @@ void App::draw_settings()
 				row("Picture size", "Fit shows everything; Zoom fills the screen and crops; Stretch fills it and distorts.");
 				changed |= choice<AspectMode>("##aspect", settings.aspect, {{AspectMode::Fit, "Fit"}, {AspectMode::Zoom, "Zoom"}, {AspectMode::Stretch, "Stretch"}});
 				changed |= toggle_row("Show statistics", "Bitrate, frame rate and losses in a corner of the stream.", &settings.show_stats);
+				row("Sharpening", "Makes a soft picture crisper, most visibly below 1080p. Uses some processor time for every picture.");
+				changed |= ImGui::SliderInt("##sharpen", &settings.sharpen, 0, 100, settings.sharpen == 0 ? "Off" : "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				{
+					std::string detail = "After a stream that kept stuttering, the next one starts one resolution lower; after a long steady one it goes back up.";
+					int local = settings.video_local.stepped_down(settings.auto_step_local).resolution;
+					int remote = settings.video_remote.stepped_down(settings.auto_step_remote).resolution;
+					if(settings.auto_quality && (local != settings.video_local.resolution || remote != settings.video_remote.resolution))
+						detail += " Right now: " + std::to_string(local) + "p at home, " + std::to_string(remote) + "p away.";
+					changed |= toggle_row("Adjust the resolution by itself", detail.c_str(), &settings.auto_quality);
+				}
+#if defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_APPLE)
+				changed |= toggle_row("HDR output", "Experimental. Shows HDR video with its full brightness on an HDR display instead of toning it down. "
+					"Needs \"H.265 with HDR\" as the video format and HDR turned on for the display. Applies the next time Farplay starts.", &settings.hdr_output);
+#endif
 				end_rows();
 			}
 			text_dim_wrapped("Resolution, frame rate, format, bitrate and hardware decoding apply from the next connection.");
+			if(!is_mobile_platform())
+			{
+				section("Recording");
+				text_dim_wrapped("Videos are saved exactly as the console sends them, so recording costs no picture quality and hardly any processor time. "
+					"F10 starts and stops a recording; F9 saves the last seconds when instant replay is on.");
+				if(begin_rows("recording"))
+				{
+					row("Instant replay", "Keeps the last seconds of the stream in memory, ready to be saved after something worth keeping has happened. "
+						"For this the console is asked for a complete picture every ten seconds, which can cost a little quality on a slow connection.");
+					changed |= choice<int>("##replay", settings.replay_seconds, {{0, "Off"}, {15, "The last 15 seconds"}, {30, "The last 30 seconds"}, {60, "The last minute"}});
+					changed |= toggle_row("Record the sound", "Applies from the next connection.", &settings.record_audio);
+					std::string folder = video_folder();
+					row("Saved to", folder.empty() ? "No folder could be made for videos." : folder.c_str());
+					ImGui::BeginDisabled(folder.empty());
+					if(ui::button("Open the folder", ImVec2(-FLT_MIN, 0)))
+					{
+						std::string url = "file:///" + folder;
+						// file:///C:/... on Windows, file:///home/... elsewhere
+						if(!folder.empty() && folder[0] == '/')
+							url = "file://" + folder;
+						for(char &c : url)
+							if(c == '\\')
+								c = '/';
+						if(!SDL_OpenURL(url.c_str()))
+							toast("The folder couldn't be opened");
+					}
+					ImGui::EndDisabled();
+					end_rows();
+				}
+				text_dim_wrapped("The files are Matroska videos (.mkv). VLC and mpv play them everywhere; Windows' own player needs its HEVC extension for H.265 streams.");
+			}
 			break;
 		}
 		case 1: // Audio
@@ -219,6 +302,12 @@ void App::draw_settings()
 		}
 		case 2: // Controller
 		{
+			if(!settings.active_profile.empty())
+			{
+				std::string note = "These are the controls of the profile \"" + settings.active_profile + "\".";
+				text_colored_wrapped(col::accent_hi, note.c_str());
+				ImGui::Dummy(ImVec2(0, dp(2)));
+			}
 			heading("Controller");
 			if(begin_rows("controller"))
 			{
@@ -242,6 +331,40 @@ void App::draw_settings()
 						row("Mouse speed", "How far the stick tilts for a given mouse movement. Also adjust the camera speed in the game itself.");
 						changed |= ImGui::SliderInt("##mousespeed", &settings.mouse_sensitivity, 10, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp);
 					}
+				}
+				end_rows();
+			}
+
+			section("Aiming with motion");
+			text_dim_wrapped(is_mobile_platform()
+				? "Turn this device, or a controller with motion sensors, to move the camera: fine aim with your hands, large turns with the stick."
+				: "Turn a controller that has motion sensors (DualSense, DualShock 4, Switch Pro) to move the camera: fine aim with your hands, large turns with the stick.");
+			if(begin_rows("gyro"))
+			{
+				row("Motion moves the camera", "The motion is added to the right stick, so it works in every game. Turn it off for games that have motion aiming of their own.");
+				changed |= choice<GyroAim>("##gyro", settings.gyro_aim, {{GyroAim::Off, "Never"}, {GyroAim::WhileL2, "While L2 is held (aiming)"}, {GyroAim::Always, "Always"}});
+				if(settings.gyro_aim != GyroAim::Off)
+				{
+					row("Motion speed", "How far the camera moves for a given turn. Also depends on the camera speed set in the game.");
+					changed |= ImGui::SliderInt("##gyrospeed", &settings.gyro_sensitivity, 10, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+					changed |= toggle_row("Reverse left and right", nullptr, &settings.gyro_invert_x);
+					changed |= toggle_row("Reverse up and down", nullptr, &settings.gyro_invert_y);
+				}
+				end_rows();
+			}
+
+			section("Button help");
+			text_dim_wrapped("For buttons that are tiring or impossible to hold down or to press quickly. Works with controllers, the keyboard and the touch controls.");
+			if(begin_rows("assist"))
+			{
+				row("Press once to hold", "These buttons stay held after one press, until they are pressed again.");
+				changed |= button_set("##hold", settings.hold_buttons);
+				row("Rapid fire", "These buttons press themselves again and again while held.");
+				changed |= button_set("##turbo", settings.turbo_buttons);
+				if(!settings.turbo_buttons.empty())
+				{
+					row("Rapid fire speed");
+					changed |= ImGui::SliderInt("##turborate", &settings.turbo_rate, 2, 20, "%d presses a second", ImGuiSliderFlags_AlwaysClamp);
 				}
 				end_rows();
 			}
@@ -272,6 +395,11 @@ void App::draw_settings()
 				std::vector<std::pair<int, const char *>> targets;
 				targets.push_back({kPadTargetNone, "Nothing"});
 				targets.push_back({kPadTargetMic, "Microphone on and off"});
+				if(!is_mobile_platform())
+				{
+					targets.push_back({kPadTargetScreenshot, "Take a screenshot"});
+					targets.push_back({kPadTargetReplay, "Save the last seconds (instant replay)"});
+				}
 				for(int i = 0; i < kPadInputButtonCount; i++)
 					targets.push_back({i, pad_input_name((PadInput)i)});
 				// What every button does when nothing was changed here
@@ -359,6 +487,12 @@ void App::draw_settings()
 		}
 		case 3: // Touch
 		{
+			if(!settings.active_profile.empty())
+			{
+				std::string note = "Opacity, size and layout belong to the profile \"" + settings.active_profile + "\".";
+				text_colored_wrapped(col::accent_hi, note.c_str());
+				ImGui::Dummy(ImVec2(0, dp(2)));
+			}
 			heading("Touch controls");
 			text_dim_wrapped("An on-screen controller for touch screens. Touching the picture anywhere else works the console's touchpad.");
 			if(begin_rows("touch"))
@@ -378,6 +512,9 @@ void App::draw_settings()
 			}
 			break;
 		}
+		case 4: // Profiles
+			draw_profile_settings();
+			break;
 		default: // General
 		{
 			heading("PlayStation Network");
@@ -437,6 +574,149 @@ void App::draw_settings()
 	touch_scroll();
 	ImGui::EndChild();
 	draw_root_end();
+}
+
+void App::draw_profile_settings()
+{
+	heading("Profiles");
+	text_dim_wrapped("A profile is another set of controls, for a game that needs different ones: controller buttons, keyboard keys, the mouse, "
+		"the touch layout, motion aiming and button help. Picture and sound settings are the same for every profile.");
+
+	std::string wanted = settings.active_profile;
+	bool picked = false;
+	bool auto_changed = false;
+	if(begin_rows("profiles"))
+	{
+		row("Controls in use", "What you change under Controller and Touch controls goes to these.");
+		if(ImGui::BeginCombo("##active", settings.active_profile.empty() ? "Standard" : settings.active_profile.c_str()))
+		{
+			if(ImGui::Selectable("Standard", settings.active_profile.empty()))
+			{
+				wanted.clear();
+				picked = true;
+			}
+			for(const GameProfile &profile : settings.profiles)
+			{
+				if(ImGui::Selectable(profile.name.c_str(), profile.name == settings.active_profile))
+				{
+					wanted = profile.name;
+					picked = true;
+				}
+			}
+			ImGui::EndCombo();
+		}
+		row("Switch by itself", "On your home network the console says which game is running. A profile made for that game is then used while it runs, "
+			"and the standard controls otherwise. Over the internet, pick the profile in the stream menu.");
+		float w = dp(46);
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - w));
+		auto_changed = toggle("##auto", &settings.auto_profiles);
+		end_rows();
+	}
+	if(auto_changed)
+		mark_settings_dirty();
+
+	std::string remove;
+	if(!settings.profiles.empty())
+	{
+		ImGui::Dummy(ImVec2(0, dp(6)));
+		heading("Your profiles");
+		if(begin_rows("list"))
+		{
+			for(size_t i = 0; i < settings.profiles.size(); i++)
+			{
+				GameProfile &profile = settings.profiles[i];
+				ImGui::PushID((int)i);
+				std::string game = profile.title_id.empty() ? "Not tied to a game: used when you pick it."
+					: "For " + (profile.title_name.empty() ? profile.title_id : profile.title_name) + ".";
+				row(profile.name.c_str(), game.c_str());
+				float gap = ImGui::GetStyle().ItemSpacing.x;
+				float third = (ImGui::GetContentRegionAvail().x - gap) / 2;
+				bool in_use = profile.name == settings.active_profile;
+				ImGui::BeginDisabled(in_use);
+				if(ui::button(in_use ? "In use" : "Use", ImVec2(third, 0)))
+				{
+					wanted = profile.name;
+					picked = true;
+				}
+				ImGui::EndDisabled();
+				ImGui::SameLine();
+				if(ui::button("Delete", ImVec2(third, 0)))
+					remove = profile.name;
+				// A game that is running now can be given to a profile that has none, and taken away again
+				if(profile.title_id.empty() && !running_title_id_.empty() && !settings.find_profile_for_title(running_title_id_))
+				{
+					std::string label = "Use for " + (running_title_name_.empty() ? running_title_id_ : running_title_name_);
+					if(ui::button(label.c_str(), ImVec2(-FLT_MIN, 0)))
+					{
+						profile.title_id = running_title_id_;
+						profile.title_name = running_title_name_;
+						mark_settings_dirty();
+					}
+				}
+				else if(!profile.title_id.empty())
+				{
+					if(ui::button("No longer tie it to the game", ImVec2(-FLT_MIN, 0)))
+					{
+						profile.title_id.clear();
+						profile.title_name.clear();
+						mark_settings_dirty();
+					}
+				}
+				ImGui::PopID();
+			}
+			end_rows();
+		}
+	}
+
+	ImGui::Dummy(ImVec2(0, dp(6)));
+	heading("New profile");
+	bool game_known = !running_title_id_.empty() && !settings.find_profile_for_title(running_title_id_);
+	std::string game_name = running_title_name_.empty() ? running_title_id_ : running_title_name_;
+	text_dim_wrapped(game_known
+		? ("The console is running " + game_name + ". A new profile starts as a copy of the controls in use now.").c_str()
+		: "Starts as a copy of the controls in use now. Make it while the game is running on a console at home and it can be tied to that game.");
+	ImGui::Dummy(ImVec2(0, dp(2)));
+	float button_w = dp(120);
+	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - button_w - ImGui::GetStyle().ItemSpacing.x);
+	bool enter = ImGui::InputTextWithHint("##newprofile", game_known ? game_name.c_str() : "Name, for example the game's", new_profile_name_, sizeof(new_profile_name_),
+		ImGuiInputTextFlags_EnterReturnsTrue);
+	ImGui::SameLine();
+	std::string name = trim(new_profile_name_);
+	if(name.empty() && game_known)
+		name = game_name;
+	bool taken = !name.empty() && settings.find_profile(name) != nullptr;
+	ImGui::BeginDisabled(name.empty() || taken);
+	bool create = primary_button("Create", ImVec2(button_w, 0));
+	ImGui::EndDisabled();
+	if(game_known)
+	{
+		toggle("##forgame", &new_profile_for_game_);
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(("Use it whenever " + game_name + " runs").c_str());
+	}
+	if(taken)
+		text_colored_wrapped(col::warn, "There is already a profile with this name.");
+
+	if((create || enter) && !name.empty() && !taken)
+	{
+		bool tie = game_known && new_profile_for_game_;
+		if(settings.add_profile(name, tie ? running_title_id_ : std::string(), tie ? running_title_name_ : std::string()))
+		{
+			new_profile_name_[0] = 0;
+			apply_settings();
+			toast("Profile \"" + name + "\" made and in use. Change its controls under Controller and Touch controls.");
+		}
+	}
+	if(!remove.empty())
+	{
+		show_confirm("Delete \"" + remove + "\"?", "The profile's controls are gone for good. The standard controls stay as they are.", "Delete", [this, remove] {
+			settings.remove_profile(remove);
+			apply_settings();
+		});
+	}
+	else if(picked)
+		use_profile(wanted, false);
 }
 
 } // namespace fp

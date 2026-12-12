@@ -1,0 +1,15 @@
+#!/bin/sh
+# Starts Farplay from its folder (or from inside an AppImage) with the libraries that came with it.
+HERE=$(dirname "$(readlink -f "$0")")
+LIBS="$HERE/usr/lib"
+
+# Hardware video decoding: the system's own libraries fit its drivers. Ours only where it has none.
+if ! ldconfig -p 2>/dev/null | grep -q 'libva\.so\.2'; then
+	LIBS="$LIBS:$HERE/usr/lib-fallback"
+	# ...and then the drivers are looked for where distributions keep them
+	if [ -z "$LIBVA_DRIVERS_PATH" ]; then
+		export LIBVA_DRIVERS_PATH="/usr/lib/dri:/usr/lib64/dri:/usr/lib/x86_64-linux-gnu/dri"
+	fi
+fi
+export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$HERE/usr/bin/Farplay" "$@"

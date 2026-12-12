@@ -228,3 +228,121 @@ TEST(discovery_reports_standby_and_wakes)
 	CHECK(!Discovery::wakeup("127.0.0.1", bad, true));
 	discovery.set_active(false);
 }
+
+TEST(connection_grades)
+{
+	ProbeResult r;
+	CHECK(grade_connection(r) == ConnectionGrade::None);
+	r.sent = 20;
+	CHECK(grade_connection(r) == ConnectionGrade::None); // nothing came back
+	r.answered = 20;
+	r.average_ms = 3;
+	r.jitter_ms = 1;
+	CHECK(grade_connection(r) == ConnectionGrade::Excellent);
+	r.average_ms = 18;
+	CHECK(grade_connection(r) == ConnectionGrade::Good);
+	r.average_ms = 3;
+	r.jitter_ms = 6;
+	CHECK(grade_connection(r) == ConnectionGrade::Good);
+	r.jitter_ms = 15;
+	CHECK(grade_connection(r) == ConnectionGrade::Fair);
+	r.jitter_ms = 1;
+	r.average_ms = 45;
+	CHECK(grade_connection(r) == ConnectionGrade::Fair);
+	r.average_ms = 3;
+	r.answered = 19; // one in twenty lost
+	CHECK_NEAR(r.loss(), 0.05, 1e-9);
+	CHECK(grade_connection(r) == ConnectionGrade::Fair);
+	r.answered = 15;
+	CHECK(grade_connection(r) == ConnectionGrade::Poor);
+	r.answered = 20;
+	r.average_ms = 120;
+	CHECK(grade_connection(r) == ConnectionGrade::Poor);
+	r.average_ms = 3;
+	r.jitter_ms = 40;
+	CHECK(grade_connection(r) == ConnectionGrade::Poor);
+
+	CHECK_EQ(suggested_resolution(ConnectionGrade::Excellent), 1080);
+	CHECK_EQ(suggested_resolution(ConnectionGrade::Good), 1080);
+	CHECK_EQ(suggested_resolution(ConnectionGrade::Fair), 720);
+	CHECK_EQ(suggested_resolution(ConnectionGrade::Poor), 540);
+	CHECK_EQ(suggested_resolution(ConnectionGrade::None), 540);
+}
+
+TEST(probe_measures_a_console)
+{
+	FakeConsole console(false);
+	CHECK(console.ok());
+	if(!console.ok())
+		return;
+	std::atomic<int> calls{0};
+	std::atomic<bool> finished{false};
+	{
+		HostProbe probe("127.0.0.1", 8, 20, [&](const ProbeResult &r) {
+			calls++;
+			if(r.finished)
+				finished = true;
+		});
+		CHECK(wait_for(10000, [&] { return finished.load(); }));
+		ProbeResult r = probe.result();
+		CHECK(r.finished);
+		CHECK_EQ(r.sent, 8);
+		CHECK_EQ(r.answered, 8);
+		CHECK_NEAR(r.loss(), 0.0, 1e-9);
+		CHECK(r.average_ms > 0 && r.average_ms < 200);
+		CHECK(r.worst_ms >= r.average_ms);
+		CHECK(r.jitter_ms >= 0 && r.jitter_ms < 200);
+		CHECK(grade_connection(r) != ConnectionGrade::None);
+		// What the console said about itself came along
+		CHECK(r.has_host);
+		CHECK(r.host.ps5);
+		CHECK(r.host.state == CHIAKI_DISCOVERY_HOST_STATE_READY);
+		CHECK_EQ(r.host.name, std::string("Test PS5"));
+		CHECK_EQ(r.host.running_app_titleid, std::string("PPSA00000"));
+		CHECK_EQ(r.host.running_app_name, std::string("Some Game"));
+	}
+	CHECK(calls >= 8);
+	CHECK(console.searches() >= 8);
+}
+
+TEST(probe_with_nothing_there)
+{
+	// Nobody answers on this machine's discovery ports
+	std::atomic<bool> finished{false};
+	uint64_t start = SDL_GetTicks();
+	{
+		HostProbe probe("127.0.0.1", 2, 10, [&](const ProbeResult &r) {
+			if(r.finished)
+				finished = true;
+		});
+		CHECK(wait_for(10000, [&] { return finished.load(); }));
+		ProbeResult r = probe.result();
+		CHECK_EQ(r.sent, 2);
+		CHECK_EQ(r.answered, 0);
+		CHECK_NEAR(r.loss(), 1.0, 1e-9);
+		CHECK(!r.has_host);
+		CHECK(grade_connection(r) == ConnectionGrade::None);
+	}
+	CHECK(SDL_GetTicks() - start < 6000);
+
+	// A name that doesn't resolve: finished at once, nothing sent
+	finished = false;
+	{
+		HostProbe probe("no such host.invalid", 5, 10, [&](const ProbeResult &r) {
+			if(r.finished)
+				finished = true;
+		});
+		CHECK(wait_for(10000, [&] { return finished.load(); }));
+		CHECK_EQ(probe.result().sent, 0);
+	}
+
+	// One that runs until it is told to stop, stopped in the middle of waiting
+	start = SDL_GetTicks();
+	{
+		HostProbe probe("127.0.0.1", 0, 15000, nullptr);
+		SDL_Delay(50);
+		CHECK(probe.result().sent >= 1);
+		CHECK(!probe.result().finished);
+	}
+	CHECK(SDL_GetTicks() - start < 3000);
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "video_renderer.h"
 #include "log.h"
+#include "sharpen.h"
 
 extern "C" {
 #include <libavutil/pixdesc.h>
@@ -130,19 +131,39 @@ bool VideoRenderer::upload(const AVFrame *frame)
 	SDL_Colorspace cs = frame_colorspace(frame);
 	bool ok = false;
 
-	switch((enum AVPixelFormat)frame->format)
+	// The brightness plane as it is uploaded: the decoder's own, or a sharpened copy of it
+	// (the decoder still predicts later pictures from its own, so that one is left alone)
+	const uint8_t *luma = frame->data[0];
+	int luma_stride = frame->linesize[0];
+	const enum AVPixelFormat format = (enum AVPixelFormat)frame->format;
+	const bool luma8 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P || (format == AV_PIX_FMT_NV12 && supports_nv12_);
+	const bool luma16 = (format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_YUV420P10LE) && supports_p010_;
+	if(sharpen_ > 0 && (luma8 || luma16))
+	{
+		int stride = luma8 ? w : w * 2;
+		sharp_.resize((size_t)stride * h);
+		if(luma8)
+			sharpen_plane8(luma, luma_stride, sharp_.data(), stride, w, h, sharpen_);
+		else
+			sharpen_plane16((const uint16_t *)luma, luma_stride, (uint16_t *)sharp_.data(), stride, w, h, sharpen_,
+				format == AV_PIX_FMT_P010LE ? 65535 : 1023);
+		luma = sharp_.data();
+		luma_stride = stride;
+	}
+
+	switch(format)
 	{
 		case AV_PIX_FMT_YUV420P:
 		case AV_PIX_FMT_YUVJ420P:
 			if(ensure_texture(SDL_PIXELFORMAT_IYUV, w, h, cs))
-				ok = SDL_UpdateYUVTexture(texture_, nullptr, frame->data[0], frame->linesize[0],
+				ok = SDL_UpdateYUVTexture(texture_, nullptr, luma, luma_stride,
 					frame->data[1], frame->linesize[1], frame->data[2], frame->linesize[2]);
 			break;
 		case AV_PIX_FMT_NV12:
 			if(supports_nv12_)
 			{
 				if(ensure_texture(SDL_PIXELFORMAT_NV12, w, h, cs))
-					ok = SDL_UpdateNVTexture(texture_, nullptr, frame->data[0], frame->linesize[0],
+					ok = SDL_UpdateNVTexture(texture_, nullptr, luma, luma_stride,
 						frame->data[1], frame->linesize[1]);
 			}
 			else
@@ -152,7 +173,7 @@ bool VideoRenderer::upload(const AVFrame *frame)
 			if(supports_p010_)
 			{
 				if(ensure_texture(SDL_PIXELFORMAT_P010, w, h, cs))
-					ok = SDL_UpdateNVTexture(texture_, nullptr, frame->data[0], frame->linesize[0],
+					ok = SDL_UpdateNVTexture(texture_, nullptr, luma, luma_stride,
 						frame->data[1], frame->linesize[1]);
 			}
 			else
@@ -170,7 +191,7 @@ bool VideoRenderer::upload(const AVFrame *frame)
 				uint8_t *dst_uv = scratch_.data() + y_pitch * h;
 				for(int y = 0; y < h; y++)
 				{
-					const uint16_t *src = (const uint16_t *)(frame->data[0] + (ptrdiff_t)y * frame->linesize[0]);
+					const uint16_t *src = (const uint16_t *)(luma + (ptrdiff_t)y * luma_stride);
 					uint16_t *dst = (uint16_t *)(dst_y + y * y_pitch);
 					for(int x = 0; x < w; x++)
 						dst[x] = (uint16_t)(src[x] << 6);

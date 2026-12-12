@@ -52,6 +52,9 @@ class TouchControls
 		// The menu button can't be hidden
 		void set_group_hidden(const std::string &group, bool hidden);
 		bool group_hidden(const std::string &group) const;
+		// An arrangement for playing with one hand: sticks, D-pad, face buttons and shoulder
+		// buttons all on one side of the screen. Needs a layout() before it.
+		std::map<std::string, TouchPlacement> one_handed_placements(bool right_hand) const;
 
 		// Positions the controls for a window of the given size (in the units touches are reported in),
 		// keeping clear of the given margins (notch, rounded corners, home indicator)

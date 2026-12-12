@@ -24,6 +24,14 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Reconnects by itself when the connection drops for a moment, and shows a small sign when the network can't keep up
 - Screenshots of the game as PNG files, and a warning when the controller's battery runs low
 - Can connect to your console as soon as the app starts
+- Recording and instant replay on computers: record the stream, or save the last 15, 30 or 60 seconds after something worth keeping has happened. The video is stored exactly as the console sent it, so it costs no quality
+- Profiles: a set of controls per game (buttons, keys, mouse, touch layout, motion aiming, button help), switched by itself at home when the console starts that game
+- Aiming with motion: turn a DualSense, DualShock 4 or Switch Pro controller (or the phone) to move the camera in any game
+- Button help: buttons that stay held after one press, and rapid fire; one-handed layouts for the on-screen controls
+- Connection test that measures how quickly and evenly the console answers and suggests a resolution; optionally the resolution adjusts itself from one stream to the next
+- Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
+- Sharpening for a crisper picture at lower resolutions
+- Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
 
 ## Getting the app
@@ -36,7 +44,7 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 | `Farplay-android-arm64` | Android 9 or newer (phones, tablets, Android TV) |
 | `Farplay-ios` | iPhone and iPad, iOS/iPadOS 15 or newer (unsigned, see below) |
 | `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon (only built on request, see below) |
-| `Farplay-linux-x64` | Linux, 64 bit (built on Ubuntu 24.04) |
+| `Farplay-linux-x64` | Linux, 64 bit: a plain build for Ubuntu 24.04 and an AppImage for other distributions and the Steam Deck |
 
 GitHub hands out every artifact as a zip file (you have to be signed in to GitHub to download it): unpack it first to get at the app inside.
 
@@ -73,7 +81,12 @@ Unzip and move `Farplay.app` to Applications. The app isn't notarised: the first
 
 ### Linux
 
-Unpack and run `./Farplay`. It needs FFmpeg 6 (libavcodec 60), Opus, OpenSSL 3, json-c, miniupnpc and libevent from your distribution, as on Ubuntu 24.04. On other distributions, build from source.
+The artifact holds two things:
+
+- `Farplay-linux-x86_64.AppImage`: one file that brings its libraries along. Make it executable (`chmod +x`) and run it. This is the one for the **Steam Deck** and for distributions other than Ubuntu 24.04.
+- `Farplay-linux-x64.tar.gz`: the plain build. Unpack and run `./Farplay`. It needs FFmpeg 6 (libavcodec 60), Opus, OpenSSL 3, json-c, miniupnpc and libevent from your distribution, as on Ubuntu 24.04.
+
+**Steam Deck.** In desktop mode, copy the AppImage to the Deck, make it executable (right-click > Properties > Permissions), start it once and pair with your console. Then, in Steam, Games > "Add a Non-Steam Game to My Library" and pick the AppImage, so it can be started from gaming mode with the Deck's controls. To go straight into the stream, set the shortcut's launch options to `--connect "Name of your console"`. The AppImage is built and started by the automated build but has not been tried on a Deck yet; if it doesn't start there, please report what it prints when run from a terminal.
 
 ## First steps
 
@@ -114,10 +127,26 @@ The mouse moves a finger on the touchpad while its left button is held; the othe
 | F11 or Alt+Enter | Fullscreen |
 | Ctrl+S | Statistics |
 | F12 or Ctrl+P | Screenshot (saved to Pictures/Farplay) |
+| F10 | Start or stop a recording (saved to Videos/Farplay) |
+| F9 | Save the last seconds (with instant replay turned on) |
 | Ctrl+Up / Ctrl+Down | Volume |
 | Ctrl+Q | Disconnect |
 
 To connect as soon as Farplay starts, open a paired console's menu (the three dots on its card) and turn on "Connect when Farplay starts".
+
+**Recording and instant replay** (Windows, Linux, macOS). F10, or "Record" in the stream menu, records until you stop it. For instant replay, choose a length in Settings > Video > Recording; F9 or "Save the last ... seconds" then writes what just happened to a file. A controller button can be given either job in Settings > Controller. The files are Matroska videos (.mkv) holding the console's own video and sound, not re-encoded; VLC and mpv play them everywhere, Windows' own player needs its HEVC extension for H.265 streams. Two things to know: a recording starts at the next complete picture, which Farplay asks the console for, so the first moment after pressing the key may be missing; and with instant replay on, Farplay asks for such a picture every ten seconds, which can cost a little quality on a slow connection.
+
+**Profiles.** Settings > Profiles holds extra sets of controls. Make one while the console is running a game and it is tied to that game: at home, where the console says what it is running, Farplay switches to it when the game starts and back to the standard controls afterwards. Over the internet, or for profiles not tied to a game, pick the profile in the stream menu. Picture and sound settings are shared by all profiles.
+
+**Aiming with motion and button help.** Settings > Controller > "Aiming with motion" adds the controller's turning to the right stick, always or only while L2 is held, so it works in games that have no motion aiming of their own. "Button help" lets chosen buttons stay held after one press (press again to let go) or fire rapidly while held. For playing with one hand on a touch screen, the layout editor has "For the left hand" and "For the right hand".
+
+**Connection test.** In a console's menu, "Test the connection" asks the console 25 times and shows how many answers came back, how long they took and how evenly. It says how reliable the path is, not how much data it carries, and it works for consoles reachable on your network (not over the internet). With Settings > Video > "Adjust the resolution by itself", a stream that kept stuttering makes the next one start one resolution lower, and a long steady one moves it back up.
+
+**Controller only.** "Controller only" in a console's menu connects without picture or sound: the game stays on the TV and this device is its controller and keyboard, handy for typing or when the real controller is charging. The console still sends a small stream, which Farplay throws away, so a little bandwidth is used.
+
+**Shortcuts and the command line.** "Desktop shortcuts" in a console's menu (Windows, Linux) makes two shortcuts: one that connects to that console and one that wakes it from rest mode. They use `Farplay --connect "Name"` and `Farplay --wake "Name"`, which also work from scripts. Waking needs the console on your own network.
+
+**Sharpening and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
 
 **Typing (experimental).** With Settings > General > "Type for the console on this device" turned on, a text field opens in Farplay whenever the console asks for text, so you can use your keyboard, or your phone's, instead of picking letters with the controller. This part of the Remote Play protocol is not used by other open clients on PS5 and has not been tested on a console yet: if text entry misbehaves with it, turn it off again.
 

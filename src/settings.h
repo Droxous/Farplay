@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,8 @@ enum class TouchControlsMode { Auto = 0, Always = 1, Never = 2 };
 enum class HapticsMode { Auto = 0, RumbleOnly = 1, Off = 2 };
 // What the mouse does during a stream: a finger on the touchpad, or the right stick (camera)
 enum class MouseMode { Touchpad = 0, Camera = 1, Off = 2 };
+// Turning the controller (or the phone) moves the camera: never, always, or while L2 is held
+enum class GyroAim { Off = 0, Always = 1, WhileL2 = 2 };
 
 struct VideoSettings
 {
@@ -59,7 +62,16 @@ struct VideoSettings
 
 	ChiakiConnectVideoProfile to_profile(bool ps5) const;
 	int default_bitrate() const;
+	// The same settings some steps of resolution lower (1080 > 720 > 540 > 360), with a
+	// bitrate that fits. 0 steps returns them unchanged.
+	VideoSettings stepped_down(int steps) const;
 };
+
+// How far automatic quality can go below the resolution that was chosen
+constexpr int kQualityStepMax = 3;
+// Where automatic quality goes after a stream: one step lower when a noticeable part of
+// it was unstable, one step back up after a long clean one, otherwise it stays.
+int next_quality_step(int step, double unstable_fraction, double stream_seconds);
 
 // Actions a key can be bound to
 enum class PadInput
@@ -93,8 +105,14 @@ const char *pad_source_id(PadSource source);
 constexpr int kPadTargetNone = -1;
 // Not a controller button: turns the microphone on and off
 constexpr int kPadTargetMic = -2;
-// What a controller button does unless it was changed: a PadInput, kPadTargetNone or kPadTargetMic
+// Saves the last seconds of the stream as a video (instant replay)
+constexpr int kPadTargetReplay = -3;
+constexpr int kPadTargetScreenshot = -4;
+constexpr int kPadTargetLowest = kPadTargetScreenshot;
+// What a controller button does unless it was changed: a PadInput or one of the kPadTarget values
 int default_pad_target(PadSource source);
+// Whether a value is something a controller button can be given to do
+bool pad_target_valid(int target);
 
 // Where the user moved a group of on-screen controls
 struct TouchPlacement
@@ -106,6 +124,42 @@ struct TouchPlacement
 };
 constexpr float kTouchScaleMin = 0.5f;
 constexpr float kTouchScaleMax = 2.0f;
+
+// Everything about how the game is controlled. One set is in use at a time; profiles
+// keep others, for games that want different buttons.
+struct ControlSet
+{
+	std::map<int, int> pad_map;
+	bool swap_cross_circle = false;
+	bool swap_sticks = false;
+	int stick_deadzone = 0;
+	std::map<int, PadInput> key_map;
+	MouseMode mouse_mode = MouseMode::Touchpad;
+	int mouse_sensitivity = 100;
+	std::map<std::string, TouchPlacement> touch_layout;
+	int touch_opacity = 55;
+	int touch_scale = 100;
+	GyroAim gyro_aim = GyroAim::Off;
+	int gyro_sensitivity = 100;
+	bool gyro_invert_x = false;
+	bool gyro_invert_y = false;
+	std::set<int> hold_buttons;
+	std::set<int> turbo_buttons;
+	int turbo_rate = 10;
+
+	bool operator==(const ControlSet &o) const;
+	bool operator!=(const ControlSet &o) const { return !(*this == o); }
+};
+
+struct GameProfile
+{
+	std::string name;
+	// The game it is switched to by itself for (e.g. "PPSA01234"), or empty
+	std::string title_id;
+	// The game's name as the console reported it, for display
+	std::string title_name;
+	ControlSet controls;
+};
 
 struct Settings
 {
@@ -124,6 +178,20 @@ struct Settings
 	bool fullscreen = false;
 	AspectMode aspect = AspectMode::Fit;
 	bool show_stats = false;
+	int sharpen = 0; // percent, 0 = off
+	// Ask the graphics system for an HDR picture instead of flattening HDR video to SDR.
+	// Experimental; read when the app starts.
+	bool hdr_output = false;
+	// Start lower than the chosen resolution after an unstable stream, and go back up
+	// after a clean one
+	bool auto_quality = false;
+	int auto_step_local = 0;  // steps below video_local.resolution, 0..kQualityStepMax
+	int auto_step_remote = 0;
+
+	// --- Recording ---
+	// Seconds of the stream kept in memory so they can be saved afterwards (0 = off)
+	int replay_seconds = 0;
+	bool record_audio = true;
 
 	// --- Audio ---
 	int volume = 100; // percent
@@ -145,6 +213,16 @@ struct Settings
 	// only), kPadTargetNone or kPadTargetMic
 	std::map<int, int> pad_map;
 	std::map<int, PadInput> key_map = default_key_map(); // SDL scancode -> input
+	// Motion of the controller (or of the phone) moves the right stick
+	GyroAim gyro_aim = GyroAim::Off;
+	int gyro_sensitivity = 100; // percent
+	bool gyro_invert_x = false;
+	bool gyro_invert_y = false;
+	// Buttons (PadInput, buttons only) that stay held after one press until pressed again
+	std::set<int> hold_buttons;
+	// Buttons that press themselves over and over while held
+	std::set<int> turbo_buttons;
+	int turbo_rate = 10; // presses per second
 
 	// --- Touch controls ---
 	TouchControlsMode touch_controls = TouchControlsMode::Auto;
@@ -165,6 +243,16 @@ struct Settings
 	// Name of the console to connect to when the app starts ("" = none)
 	std::string connect_on_start;
 
+	// --- Profiles ---
+	// The fields above always hold the controls in use. While a profile is in use, the
+	// standard controls wait in standard_controls and the profile's entry in the list is
+	// brought up to date whenever the settings are written.
+	std::vector<GameProfile> profiles;
+	std::string active_profile; // name, "" = the standard controls
+	ControlSet standard_controls;
+	// Switch to a game's profile when the console reports that the game is running
+	bool auto_profiles = true;
+
 	// --- Window ---
 	int window_width = 1280;
 	int window_height = 720;
@@ -174,6 +262,17 @@ struct Settings
 	std::vector<ManualHost> manual_hosts;
 
 	static std::map<int, PadInput> default_key_map();
+	// The controls in use, as one value
+	ControlSet controls() const;
+	void set_controls(const ControlSet &set);
+	GameProfile *find_profile(const std::string &name);
+	const GameProfile *find_profile_for_title(const std::string &title_id) const;
+	// Puts another set of controls in use ("" = the standard ones). False if there is no such profile.
+	bool activate_profile(const std::string &name);
+	// A new profile holding the controls in use now; it becomes the one in use. Empty
+	// names and names already taken are refused.
+	bool add_profile(const std::string &name, const std::string &title_id = std::string(), const std::string &title_name = std::string());
+	void remove_profile(const std::string &name);
 	// pad_map and swap_cross_circle put together: the target of every PadSource
 	std::array<int, (int)PadSource::Count> resolved_pad_map() const;
 

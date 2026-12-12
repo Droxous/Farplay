@@ -219,6 +219,11 @@ add_library(farplay_core STATIC
 	src/psn.cpp
 	src/video_decoder.cpp
 	src/video_renderer.cpp
+	src/sharpen.cpp
+	src/input_assist.cpp
+	src/mkv_writer.cpp
+	src/recorder.cpp
+	src/shortcuts.cpp
 	src/screenshot.cpp
 	src/audio.cpp
 	src/gamepads.cpp
@@ -247,6 +252,10 @@ target_link_libraries(farplay_core PUBLIC
 	farplay_ffmpeg
 	nlohmann_json::nlohmann_json
 	CURL::libcurl)
+if(WIN32)
+	# Desktop shortcuts are made through the shell's COM interfaces
+	target_link_libraries(farplay_core PUBLIC ole32 uuid shell32)
+endif()
 if(MSVC)
 	# Also true for clang-cl, which takes the same options
 	target_compile_definitions(farplay_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)

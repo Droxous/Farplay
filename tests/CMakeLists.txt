@@ -1,6 +1,9 @@
 add_executable(farplay_tests
 	test_main.cpp
 	test_core.cpp
+	test_features.cpp
+	test_recording.cpp
+	test_app.cpp
 	test_discovery.cpp
 	test_video.cpp)
 target_link_libraries(farplay_tests PRIVATE farplay_core)

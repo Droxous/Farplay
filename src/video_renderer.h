@@ -32,6 +32,8 @@ class VideoRenderer
 		// Draws the last uploaded picture into the given area of the window
 		void draw(const SDL_FRect &area, AspectMode mode);
 		void reset();
+		// Crisper picture, 0 (off) to 100. Costs processor time for every picture.
+		void set_sharpen(int strength) { sharpen_ = strength; }
 
 		bool has_frame() const { return texture_ != nullptr && has_picture_; }
 		int width() const { return width_; }
@@ -58,6 +60,8 @@ class VideoRenderer
 		bool supports_nv12_ = false;
 		SDL_FRect dest_{};
 		std::vector<uint8_t> scratch_;
+		int sharpen_ = 0;
+		std::vector<uint8_t> sharp_;
 		SwsContext *sws_ = nullptr;
 		int sws_format_ = -1;
 		int sws_width_ = 0;

@@ -3,7 +3,9 @@
 
 #include "audio.h"
 #include "gamepads.h"
+#include "input_assist.h"
 #include "keyboard.h"
+#include "recorder.h"
 #include "settings.h"
 #include "touch_controls.h"
 #include "video_decoder.h"
@@ -43,6 +45,9 @@ class StreamSession
 			bool auto_regist = false;   // console isn't paired yet: pair through PSN first
 			bool port_guessing = false; // try many ports when the router rewrites them
 			VideoSettings video;
+			// This device is only a controller (and keyboard): no picture, no sound.
+			// The console keeps sending a small stream, which is thrown away on arrival.
+			bool controller_only = false;
 		};
 
 		struct Callbacks
@@ -58,6 +63,8 @@ class StreamSession
 			std::function<void(const std::string &text)> keyboard_opened;
 			// The console closed its text field by itself
 			std::function<void()> keyboard_closed;
+			// A recording or a saved replay was completed, or failed
+			std::function<void(const StreamRecorder::Finished &file)> capture_finished;
 		};
 
 		struct Stats
@@ -97,6 +104,7 @@ class StreamSession
 		bool quit_received() const { return quit_received_; }
 		bool is_psn() const { return params_.psn; }
 		bool is_ps5() const { return chiaki_target_is_ps5(params_.target); }
+		bool controller_only() const { return params_.controller_only; }
 		const Params &params() const { return params_; }
 		// What is going on while not connected yet, for the connecting screen
 		const std::string &status() const { return status_; }
@@ -121,11 +129,23 @@ class StreamSession
 		Stats stats();
 		// Saves the picture currently shown as a PNG file
 		bool save_screenshot(const std::string &path, std::string &error);
+		// Recording to a video file, and saving the last seconds kept in memory
+		bool start_recording(const std::string &path, std::string &error);
+		void stop_recording() { recorder_.stop_recording(); }
+		bool recording() const { return recorder_.recording(); }
+		uint64_t recording_ms() const { return recorder_.recording_ms(); }
+		bool replay_enabled() const { return recorder_.replay_seconds() > 0; }
+		bool save_replay(const std::string &path, std::string &error);
+		// Completes files that are still being written and reports them
+		void finish_captures();
 
 	private:
 		static void event_cb(ChiakiEvent *event, void *user);
 		static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user);
 		static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user);
+		static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
+		static void opus_header_cb(ChiakiAudioHeader *header, void *user);
+		static void opus_frame_cb(uint8_t *buf, size_t buf_size, void *user);
 		static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user);
 		static void cant_display_cb(void *user, bool cant_display);
 
@@ -155,6 +175,10 @@ class StreamSession
 		HapticsOutput haptics_;
 		MicInput mic_;
 		KeyboardInput keyboard_;
+		InputAssist assist_;
+		StreamRecorder recorder_;
+		// Where sound goes after the recorder has had a look at it
+		ChiakiAudioSink opus_sink_{};
 		DeviceMotion device_motion_;
 		TouchControls touch_;
 

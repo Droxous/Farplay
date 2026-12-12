@@ -52,30 +52,57 @@ bool save_frame_png(const AVFrame *frame, const std::string &path, std::string &
 	return ok;
 }
 
-std::string next_screenshot_path()
+namespace {
+
+std::string capture_folder(SDL_Folder folder, const char *fallback)
 {
 	std::string dir;
-	if(const char *pictures = SDL_GetUserFolder(SDL_FOLDER_PICTURES))
-		dir = std::string(pictures) + "Farplay/";
+	if(const char *base = SDL_GetUserFolder(folder))
+		dir = std::string(base) + "Farplay/";
 	else
-		dir = pref_path() + "screenshots/";
+		dir = pref_path() + fallback + "/";
 	if(!SDL_CreateDirectory(dir.c_str()))
 	{
-		dir = pref_path() + "screenshots/";
+		dir = pref_path() + fallback + "/";
 		if(!SDL_CreateDirectory(dir.c_str()))
 			return std::string();
 	}
+	return dir;
+}
+
+std::string next_capture_path(SDL_Folder folder, const char *fallback, const char *extension)
+{
+	std::string dir = capture_folder(folder, fallback);
+	if(dir.empty())
+		return dir;
 	SDL_Time now = 0;
 	SDL_DateTime dt = {};
 	SDL_GetCurrentTime(&now);
 	SDL_TimeToDateTime(now, &dt, true);
 	char name[96];
 	SDL_snprintf(name, sizeof(name), "Farplay %04d-%02d-%02d %02d.%02d.%02d", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
-	std::string path = dir + name + ".png";
+	std::string path = dir + name + extension;
 	// More than one in the same second
 	for(int n = 2; n < 100 && SDL_GetPathInfo(path.c_str(), nullptr); n++)
-		path = dir + name + " (" + std::to_string(n) + ").png";
+		path = dir + name + " (" + std::to_string(n) + ")" + extension;
 	return path;
+}
+
+} // namespace
+
+std::string next_screenshot_path()
+{
+	return next_capture_path(SDL_FOLDER_PICTURES, "screenshots", ".png");
+}
+
+std::string next_video_path()
+{
+	return next_capture_path(SDL_FOLDER_VIDEOS, "videos", ".mkv");
+}
+
+std::string video_folder()
+{
+	return capture_folder(SDL_FOLDER_VIDEOS, "videos");
 }
 
 } // namespace fp
