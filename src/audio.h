@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#pragma once
+
+#include <SDL3/SDL.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace fp {
+
+std::vector<std::string> audio_playback_device_names();
+std::vector<std::string> audio_recording_device_names();
+
+// Game audio playback. push() may be called from any thread.
+class AudioOutput
+{
+	public:
+		~AudioOutput();
+		// device_name "" = system default. Falls back to the default if the named one is gone.
+		bool open(const std::string &device_name, int channels, int rate);
+		void close();
+		bool is_open() const { return stream_ != nullptr; }
+		void push(const int16_t *samples, size_t frames);
+		void set_volume(float gain);
+		// How much sound is waiting to be played
+		int queued_ms();
+		int channels() const { return channels_; }
+		int rate() const { return rate_; }
+
+	private:
+		SDL_AudioStream *stream_ = nullptr;
+		int channels_ = 0;
+		int rate_ = 0;
+		std::mutex mutex_;
+};
+
+// Microphone capture in fixed size blocks, delivered on SDL's audio thread.
+class MicInput
+{
+	public:
+		using FrameCallback = std::function<void(int16_t *samples, size_t frames)>;
+		~MicInput();
+		bool open(const std::string &device_name, int channels, int rate, size_t frames_per_block, FrameCallback cb);
+		void close();
+		bool is_open() const { return stream_ != nullptr; }
+		void set_paused(bool paused);
+
+	private:
+		static void SDLCALL stream_cb(void *userdata, SDL_AudioStream *stream, int additional, int total);
+		SDL_AudioStream *stream_ = nullptr;
+		FrameCallback cb_;
+		size_t block_bytes_ = 0;
+		std::vector<int16_t> block_;
+};
+
+// DualSense haptics: the controller's actuators are the rear channels of the
+// 4 channel audio device it exposes over USB.
+class HapticsOutput
+{
+	public:
+		~HapticsOutput();
+		// Looks for a DualSense audio device and opens it; false if there is none
+		bool open();
+		void close();
+		bool is_open() const { return open_; }
+		// buf: interleaved stereo 16 bit samples at 3 kHz, as sent by the console
+		void push(const uint8_t *buf, size_t size, float gain);
+
+	private:
+		SDL_AudioStream *stream_ = nullptr;
+		std::atomic<bool> open_{false};
+		std::vector<int16_t> scratch_;
+		std::mutex mutex_;
+};
+
+// Mean absolute amplitude (0..1) of each channel of a stereo 16 bit haptics block
+void haptics_amplitude(const uint8_t *buf, size_t size, float &left, float &right);
+
+} // namespace fp

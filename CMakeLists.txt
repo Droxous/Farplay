@@ -1,0 +1,214 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(Farplay VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+	set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+option(FARPLAY_BUILD_TESTS "Build the unit tests" ON)
+option(FARPLAY_FETCH_SDL "Download and build SDL3 instead of using an installed copy" ON)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(FetchContent)
+set(FETCHCONTENT_QUIET OFF)
+
+# ---------------------------------------------------------------------------
+# Streaming core: the chiaki-ng protocol library (AGPL-3.0), built as-is
+# ---------------------------------------------------------------------------
+set(CHIAKI_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_CLI OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_GUI OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_ANDROID OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_BOREALIS OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_SETSU OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_STEAMDECK_NATIVE OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_STEAM_SHORTCUT OFF CACHE BOOL "" FORCE)
+set(CHIAKI_ENABLE_SPEEX OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_FFMPEG_DECODER OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_PI_DECODER OFF CACHE STRING "" FORCE)
+set(CHIAKI_USE_SYSTEM_JERASURE OFF CACHE STRING "" FORCE)
+set(CHIAKI_USE_SYSTEM_NANOPB OFF CACHE STRING "" FORCE)
+set(CHIAKI_USE_SYSTEM_CURL OFF CACHE STRING "" FORCE)
+add_subdirectory(third_party/chiaki-ng EXCLUDE_FROM_ALL)
+
+# ---------------------------------------------------------------------------
+# SDL3: window, input, gamepads, audio and rendering on every platform
+# ---------------------------------------------------------------------------
+if(FARPLAY_FETCH_SDL)
+	set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+	set(SDL_STATIC ON CACHE BOOL "" FORCE)
+	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+	set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+	set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+	set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+	FetchContent_Declare(SDL3
+		GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+		GIT_TAG release-3.4.22
+		GIT_SHALLOW TRUE
+		EXCLUDE_FROM_ALL)
+	FetchContent_MakeAvailable(SDL3)
+else()
+	find_package(SDL3 REQUIRED CONFIG)
+endif()
+
+# ---------------------------------------------------------------------------
+# Dear ImGui: the user interface
+# ---------------------------------------------------------------------------
+FetchContent_Declare(imgui
+	GIT_REPOSITORY https://github.com/ocornut/imgui.git
+	GIT_TAG v1.93.1
+	GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(imgui)
+
+add_library(imgui STATIC
+	${imgui_SOURCE_DIR}/imgui.cpp
+	${imgui_SOURCE_DIR}/imgui_draw.cpp
+	${imgui_SOURCE_DIR}/imgui_tables.cpp
+	${imgui_SOURCE_DIR}/imgui_widgets.cpp
+	${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+	${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
+target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui PUBLIC SDL3::SDL3)
+
+# ---------------------------------------------------------------------------
+# JSON for settings
+# ---------------------------------------------------------------------------
+find_package(nlohmann_json CONFIG QUIET)
+if(NOT nlohmann_json_FOUND)
+	FetchContent_Declare(nlohmann_json
+		URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+		URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d)
+	FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+# ---------------------------------------------------------------------------
+# FFmpeg: video decoding (hardware accelerated where the platform offers it)
+# ---------------------------------------------------------------------------
+add_library(farplay_ffmpeg INTERFACE)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+	pkg_check_modules(FFMPEG_PC IMPORTED_TARGET libavcodec libavutil libswscale)
+endif()
+if(FFMPEG_PC_FOUND)
+	target_link_libraries(farplay_ffmpeg INTERFACE PkgConfig::FFMPEG_PC)
+else()
+	# vcpkg ships a find module for FFmpeg
+	find_package(FFMPEG REQUIRED)
+	target_include_directories(farplay_ffmpeg INTERFACE ${FFMPEG_INCLUDE_DIRS})
+	target_link_directories(farplay_ffmpeg INTERFACE ${FFMPEG_LIBRARY_DIRS})
+	target_link_libraries(farplay_ffmpeg INTERFACE ${FFMPEG_LIBRARIES})
+endif()
+
+# ---------------------------------------------------------------------------
+# Embedded assets
+# ---------------------------------------------------------------------------
+function(farplay_embed out_var symbol input)
+	set(output "${CMAKE_CURRENT_BINARY_DIR}/embedded/${symbol}.c")
+	add_custom_command(OUTPUT "${output}"
+		COMMAND ${CMAKE_COMMAND} -DINPUT=${input} -DOUTPUT=${output} -DSYMBOL=${symbol}
+			-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+		MAIN_DEPENDENCY "${input}"
+		DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake")
+	set(${out_var} ${${out_var}} "${output}" PARENT_SCOPE)
+endfunction()
+
+set(EMBEDDED_SOURCES)
+farplay_embed(EMBEDDED_SOURCES font_inter_regular "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Regular.otf")
+farplay_embed(EMBEDDED_SOURCES font_inter_semibold "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.otf")
+
+# ---------------------------------------------------------------------------
+# The app, as a static library (shared by the executable and the tests)
+# ---------------------------------------------------------------------------
+add_library(farplay_core STATIC
+	src/log.cpp
+	src/main_queue.cpp
+	src/util.cpp
+	src/settings.cpp
+	src/discovery.cpp
+	src/registration.cpp
+	src/http.cpp
+	src/psn.cpp
+	src/video_decoder.cpp
+	src/video_renderer.cpp
+	src/audio.cpp
+	src/gamepads.cpp
+	src/keyboard.cpp
+	src/touch_controls.cpp
+	src/stream_session.cpp
+	src/ui_theme.cpp
+	src/ui_widgets.cpp
+	src/ui_home.cpp
+	src/ui_dialogs.cpp
+	src/ui_settings.cpp
+	src/ui_stream.cpp
+	src/app.cpp
+	${EMBEDDED_SOURCES})
+target_include_directories(farplay_core PUBLIC src)
+target_compile_definitions(farplay_core PUBLIC
+	FARPLAY_VERSION="${PROJECT_VERSION}")
+target_link_libraries(farplay_core PUBLIC
+	chiaki-lib
+	SDL3::SDL3
+	imgui
+	farplay_ffmpeg
+	nlohmann_json::nlohmann_json
+	CURL::libcurl)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+	target_compile_options(farplay_core PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+endif()
+if(MSVC)
+	target_compile_definitions(farplay_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+	target_compile_options(farplay_core PRIVATE /utf-8)
+endif()
+
+# ---------------------------------------------------------------------------
+# Executable / app bundle / Android shared library
+# ---------------------------------------------------------------------------
+if(ANDROID)
+	add_library(farplay SHARED src/main.cpp)
+	set_target_properties(farplay PROPERTIES OUTPUT_NAME main)
+	target_link_libraries(farplay PRIVATE farplay_core android log mediandk)
+elseif(APPLE)
+	set(FARPLAY_BUNDLE_ID "io.github.farplay" CACHE STRING "Bundle identifier")
+	add_executable(farplay MACOSX_BUNDLE src/main.cpp)
+	if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+		set(FARPLAY_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/Info.plist.in")
+		target_sources(farplay PRIVATE platform/ios/LaunchScreen.storyboard)
+		set_source_files_properties(platform/ios/LaunchScreen.storyboard PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+	else()
+		set(FARPLAY_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/Info.plist.in")
+	endif()
+	set_target_properties(farplay PROPERTIES
+		OUTPUT_NAME Farplay
+		MACOSX_BUNDLE_INFO_PLIST "${FARPLAY_PLIST}"
+		MACOSX_BUNDLE_GUI_IDENTIFIER "${FARPLAY_BUNDLE_ID}"
+		MACOSX_BUNDLE_BUNDLE_NAME "Farplay"
+		MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+		MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+		XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${FARPLAY_BUNDLE_ID}"
+		XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
+		XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+		XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
+		XCODE_ATTRIBUTE_ENABLE_BITCODE "NO")
+	target_link_libraries(farplay PRIVATE farplay_core)
+else()
+	if(WIN32)
+		add_executable(farplay WIN32 src/main.cpp platform/windows/farplay.rc)
+	else()
+		add_executable(farplay src/main.cpp)
+	endif()
+	set_target_properties(farplay PROPERTIES OUTPUT_NAME Farplay)
+	target_link_libraries(farplay PRIVATE farplay_core)
+	install(TARGETS farplay RUNTIME DESTINATION bin)
+endif()
+
+if(FARPLAY_BUILD_TESTS AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+	enable_testing()
+	add_subdirectory(tests)
+endif()

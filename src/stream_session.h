@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#pragma once
+
+#include "audio.h"
+#include "gamepads.h"
+#include "keyboard.h"
+#include "settings.h"
+#include "touch_controls.h"
+#include "video_decoder.h"
+#include "video_renderer.h"
+
+#include <chiaki/opusdecoder.h>
+#include <chiaki/opusencoder.h>
+#include <chiaki/session.h>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace fp {
+
+// One Remote Play connection: the protocol session plus everything that
+// presents it (video, sound, haptics) and feeds it (controllers, mic).
+// All methods are for the main thread; callbacks arrive on the main thread.
+class StreamSession
+{
+	public:
+		struct Params
+		{
+			std::string nickname;
+			ChiakiTarget target = CHIAKI_TARGET_PS5_1;
+			// Local network / direct address
+			std::string address;
+			std::array<char, CHIAKI_SESSION_AUTH_SIZE> regist_key{};
+			std::array<uint8_t, 0x10> morning{};
+			// Over the internet through PSN
+			bool psn = false;
+			std::string duid;           // console device id, hex
+			std::string psn_token;      // access token
+			std::string account_id_b64;
+			bool auto_regist = false;   // console isn't paired yet: pair through PSN first
+			VideoSettings video;
+		};
+
+		struct Callbacks
+		{
+			std::function<void()> connected;
+			// The session ended. error tells whether that was unexpected.
+			std::function<void(ChiakiQuitReason reason, const std::string &message, bool error)> quit;
+			std::function<void(bool incorrect)> login_pin_requested;
+			std::function<void(const RegisteredHost &host)> auto_registered;
+			std::function<void(const std::string &nickname)> nickname_received;
+		};
+
+		struct Stats
+		{
+			double bitrate_mbps = 0;
+			double packet_loss = 0; // 0..1
+			double fps = 0;
+			int frames_lost = 0;
+			VideoDecoder::Stats decoder;
+			std::string decoder_name;
+			int width = 0, height = 0;
+			int audio_queue_ms = 0;
+			double rtt_ms = 0;
+		};
+
+		StreamSession(const Settings &settings, Gamepads &gamepads, VideoRenderer &renderer);
+		~StreamSession();
+		StreamSession(const StreamSession &) = delete;
+		StreamSession &operator=(const StreamSession &) = delete;
+
+		bool start(const Params &params, Callbacks callbacks, std::string &error);
+		// Asks the session to end; the quit callback follows
+		void stop();
+		// Puts the console into rest mode, which also ends the session
+		void sleep_console();
+		void go_home();
+		void set_login_pin(const std::string &pin);
+		void toggle_mic();
+		bool mic_muted() const { return mic_muted_; }
+		bool mic_allowed() const { return audio_ready_; }
+
+		bool connected() const { return connected_; }
+		bool quit_received() const { return quit_received_; }
+		bool is_psn() const { return params_.psn; }
+		bool is_ps5() const { return chiaki_target_is_ps5(params_.target); }
+		const Params &params() const { return params_; }
+		// What is going on while not connected yet, for the connecting screen
+		const std::string &status() const { return status_; }
+		// The console is showing something that may not be streamed (e.g. a protected video)
+		bool cant_display() const { return cant_display_; }
+
+		// Feeds keyboard, mouse, touch and device sensors. Returns true if input changed.
+		bool handle_event(const SDL_Event &event);
+		// Call when a gamepad event changed the shared Gamepads state
+		void gamepads_changed() { input_dirty_ = true; }
+		// While set, the console sees an untouched controller (the app's menu has the input)
+		void set_input_blocked(bool blocked);
+		// Per loop iteration: uploads a new picture if there is one, sends input.
+		// Returns true if a new picture was uploaded.
+		bool update();
+		// Re-reads volume, key map and similar from the settings
+		void apply_settings();
+		// Where the picture is on screen, in the coordinates mouse events use
+		void set_video_rect(const SDL_FRect &rect) { video_rect_ = rect; }
+
+		TouchControls &touch() { return touch_; }
+		Stats stats();
+
+	private:
+		static void event_cb(ChiakiEvent *event, void *user);
+		static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user);
+		static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user);
+		static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user);
+		static void cant_display_cb(void *user, bool cant_display);
+
+		void handle_event_main(const ChiakiEvent &event, const std::string &quit_message);
+		void psn_connect_thread(std::string duid, bool ps5);
+		void send_input(bool force);
+		void post(std::function<void()> fn);
+		void update_dualsense_intensity();
+
+		const Settings &settings_;
+		Gamepads &gamepads_;
+		VideoRenderer &renderer_;
+		Params params_;
+		Callbacks callbacks_;
+
+		ChiakiSession session_{};
+		bool session_initialized_ = false;
+		bool session_started_ = false;
+		ChiakiOpusDecoder opus_decoder_{};
+		ChiakiOpusEncoder opus_encoder_{};
+		bool opus_initialized_ = false;
+		ChiakiHolepunchSession holepunch_ = nullptr;
+		std::thread psn_thread_;
+		std::atomic<bool> psn_cancelled_{false};
+
+		VideoDecoder decoder_;
+		AudioOutput audio_;
+		HapticsOutput haptics_;
+		MicInput mic_;
+		KeyboardInput keyboard_;
+		DeviceMotion device_motion_;
+		TouchControls touch_;
+
+		// Lets queued main thread work notice that the session is gone
+		std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+
+		bool connected_ = false;
+		bool quit_received_ = false;
+		bool stop_requested_ = false;
+		bool cant_display_ = false;
+		std::string status_;
+
+		bool audio_ready_ = false;
+		bool mic_connected_ = false;
+		bool mic_muted_ = true;
+
+		SDL_FRect video_rect_{};
+		std::atomic<int> haptics_mode_{0};
+		std::atomic<int> rumble_strength_{100};
+
+		bool input_dirty_ = true;
+		bool input_blocked_ = false;
+		ChiakiControllerState last_sent_{};
+		Uint64 last_send_ms_ = 0;
+
+		// Console side DualSense settings
+		std::atomic<int> rumble_intensity_{0x00}; // negative = turned off on the console
+		int trigger_intensity_ = 0x00;
+		Uint64 last_haptics_probe_ms_ = 0;
+
+		// Haptics -> rumble for controllers without audio haptics (streaming thread)
+		float rumble_accum_left_ = 0, rumble_accum_right_ = 0;
+		int rumble_accum_count_ = 0;
+		std::atomic<bool> rumble_active_{false};
+
+		// Frame rate measurement
+		Uint64 fps_window_start_ = 0;
+		int fps_window_frames_ = 0;
+		double fps_ = 0;
+		int frames_lost_seen_ = 0;
+};
+
+} // namespace fp

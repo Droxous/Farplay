@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#pragma once
+
+#include <chiaki/discoveryservice.h>
+
+#include <array>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace fp {
+
+struct DiscoveredHost
+{
+	ChiakiDiscoveryHostState state = CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN;
+	bool ps5 = false;
+	ChiakiTarget target = CHIAKI_TARGET_PS4_UNKNOWN;
+	uint16_t request_port = 0;
+	std::string addr;
+	std::string name;
+	std::string type;
+	std::string id; // MAC as 12 hex digits
+	std::string system_version;
+	std::string protocol_version;
+	std::string running_app_name;
+	std::string running_app_titleid;
+	std::array<uint8_t, 6> mac{};
+	bool mac_valid = false;
+	// Found by pinging an address the user entered rather than by broadcast
+	bool manual = false;
+	// The address as it was entered, when manual
+	std::string manual_host;
+};
+
+// Finds consoles on the local network and at manually entered addresses.
+class Discovery
+{
+	public:
+		// Called from a background thread whenever the list of hosts changes
+		using ChangedCallback = std::function<void()>;
+
+		explicit Discovery(ChangedCallback changed);
+		~Discovery();
+		Discovery(const Discovery &) = delete;
+		Discovery &operator=(const Discovery &) = delete;
+
+		void set_active(bool active);
+		bool active() const { return active_; }
+		// Addresses to ping directly, besides the broadcast
+		void set_manual_hosts(const std::vector<std::string> &hosts);
+		std::vector<DiscoveredHost> hosts();
+
+		// Sends a wake-up packet. regist_key is the 16 byte zero padded key from pairing.
+		static bool wakeup(const std::string &host, const char *regist_key, bool ps5);
+
+	private:
+		struct Service;
+		static void hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
+		std::unique_ptr<Service> make_broadcast_service(bool ipv6);
+		std::unique_ptr<Service> make_manual_service(const std::string &host);
+		void rebuild_manual_services();
+
+		ChangedCallback changed_;
+		bool active_ = false;
+		std::mutex mutex_; // guards the hosts stored in the services
+		std::unique_ptr<Service> service_v4_;
+		std::unique_ptr<Service> service_v6_;
+		std::vector<std::string> manual_hosts_;
+		std::vector<std::unique_ptr<Service>> manual_services_;
+};
+
+// Regist key (ASCII hex, zero padded) as the number the wake-up packet carries. False if malformed.
+bool regist_key_to_credential(const char *regist_key, uint64_t &credential);
+
+} // namespace fp

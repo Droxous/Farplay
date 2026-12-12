@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#pragma once
+
+#include "settings.h"
+
+#include <SDL3/SDL.h>
+
+extern "C" {
+#include <libavutil/frame.h>
+}
+
+#include <vector>
+
+struct SwsContext;
+
+namespace fp {
+
+// Uploads decoded pictures into a texture and draws it scaled to the window.
+class VideoRenderer
+{
+	public:
+		explicit VideoRenderer(SDL_Renderer *renderer);
+		~VideoRenderer();
+		VideoRenderer(const VideoRenderer &) = delete;
+		VideoRenderer &operator=(const VideoRenderer &) = delete;
+
+		// Whether 10 bit HDR pictures can be shown without flattening them to 8 bit
+		bool supports_hdr() const { return supports_p010_; }
+
+		// Copies the picture into the texture. The frame stays owned by the caller.
+		bool upload(const AVFrame *frame);
+		// Draws the last uploaded picture into the given area of the window
+		void draw(const SDL_FRect &area, AspectMode mode);
+		void reset();
+
+		bool has_frame() const { return texture_ != nullptr && has_picture_; }
+		int width() const { return width_; }
+		int height() const { return height_; }
+		// Where the picture landed on screen in the last draw
+		const SDL_FRect &dest() const { return dest_; }
+
+		// Source and destination rectangles for a picture of the given size (exposed for tests)
+		static void layout(int video_w, int video_h, const SDL_FRect &area, AspectMode mode,
+			SDL_FRect &src, SDL_FRect &dst);
+
+	private:
+		bool ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace);
+		bool upload_converted(const AVFrame *frame);
+
+		SDL_Renderer *renderer_;
+		SDL_Texture *texture_ = nullptr;
+		SDL_PixelFormat format_ = SDL_PIXELFORMAT_UNKNOWN;
+		SDL_Colorspace colorspace_ = SDL_COLORSPACE_UNKNOWN;
+		int width_ = 0;
+		int height_ = 0;
+		bool has_picture_ = false;
+		bool supports_p010_ = false;
+		bool supports_nv12_ = false;
+		SDL_FRect dest_{};
+		std::vector<uint8_t> scratch_;
+		SwsContext *sws_ = nullptr;
+		int sws_format_ = -1;
+		int sws_width_ = 0;
+		int sws_height_ = 0;
+};
+
+} // namespace fp

@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "stream_session.h"
+#include "log.h"
+#include "main_queue.h"
+#include "util.h"
+
+#include <chiaki/videoreceiver.h>
+
+#include <cstring>
+
+namespace fp {
+
+namespace {
+
+constexpr int kMicFrameSamples = 480; // 10 ms at 48 kHz
+constexpr int kMicRate = 48000;
+constexpr int kMicChannels = 2;
+constexpr int kHapticsPacketsPerRumble = 3;
+constexpr float kHapticsRumbleThreshold = 0.004f;
+constexpr Uint64 kHapticsProbeIntervalMs = 3000;
+// Resend the state now and then even when idle, so the console never works from a lost update
+constexpr Uint64 kInputKeepaliveMs = 200;
+
+RegisteredHost convert_registered_host(const ChiakiRegisteredHost &r)
+{
+	RegisteredHost host;
+	host.target = r.target;
+	host.nickname = std::string(r.server_nickname, strnlen(r.server_nickname, sizeof(r.server_nickname)));
+	memcpy(host.mac.data(), r.server_mac, 6);
+	memcpy(host.regist_key.data(), r.rp_regist_key, host.regist_key.size());
+	memcpy(host.rp_key.data(), r.rp_key, host.rp_key.size());
+	host.rp_key_type = r.rp_key_type;
+	return host;
+}
+
+} // namespace
+
+StreamSession::StreamSession(const Settings &settings, Gamepads &gamepads, VideoRenderer &renderer)
+	: settings_(settings), gamepads_(gamepads), renderer_(renderer)
+{
+	chiaki_controller_state_set_idle(&last_sent_);
+}
+
+StreamSession::~StreamSession()
+{
+	if(psn_thread_.joinable())
+	{
+		psn_cancelled_ = true;
+		if(session_initialized_ && session_.holepunch_session)
+			chiaki_holepunch_main_thread_cancel(session_.holepunch_session, true);
+		psn_thread_.join();
+	}
+	if(session_started_)
+	{
+		chiaki_session_stop(&session_);
+		chiaki_session_join(&session_);
+	}
+	// The microphone feeds the encoder, which sends through the session: close it first
+	mic_.close();
+	// No other thread is left to queue work now. What is already queued for the main
+	// thread must not touch this object any more.
+	alive_.reset();
+	if(session_initialized_)
+		chiaki_session_fini(&session_);
+	if(opus_initialized_)
+	{
+		chiaki_opus_decoder_fini(&opus_decoder_);
+		chiaki_opus_encoder_fini(&opus_encoder_);
+	}
+	decoder_.shutdown();
+	audio_.close();
+	haptics_.close();
+	device_motion_.set_enabled(false);
+	gamepads_.set_streaming(false);
+	renderer_.reset();
+}
+
+void StreamSession::post(std::function<void()> fn)
+{
+	std::weak_ptr<bool> alive = alive_;
+	post_to_main([alive, fn = std::move(fn)] {
+		if(alive.lock())
+			fn();
+	});
+}
+
+void StreamSession::apply_settings()
+{
+	audio_.set_volume((float)settings_.volume / 100.0f);
+	keyboard_.set_key_map(settings_.key_map);
+	keyboard_.set_mouse_touchpad(settings_.mouse_touchpad);
+	keyboard_.set_ps5_touchpad(is_ps5());
+	touch_.set_opacity((float)settings_.touch_opacity / 100.0f);
+	touch_.set_scale((float)settings_.touch_scale / 100.0f);
+	touch_.set_ps5_touchpad(is_ps5());
+	if(settings_.touch_controls == TouchControlsMode::Always)
+		touch_.set_visible(true);
+	else if(settings_.touch_controls == TouchControlsMode::Never)
+		touch_.set_visible(false);
+	else if(is_mobile_platform() && gamepads_.count() == 0)
+		touch_.set_visible(true);
+	device_motion_.set_enabled(settings_.device_motion && is_mobile_platform());
+	haptics_mode_ = (int)settings_.haptics;
+	rumble_strength_ = settings_.rumble_strength;
+	if(settings_.haptics != HapticsMode::Auto)
+		haptics_.close();
+
+	Gamepads::Options options;
+	options.swap_cross_circle = settings_.swap_cross_circle;
+	options.stick_deadzone = settings_.stick_deadzone;
+	options.rumble_strength = settings_.rumble_strength;
+	options.adaptive_triggers = settings_.adaptive_triggers;
+	options.ps5_touchpad = is_ps5();
+	gamepads_.set_options(options);
+	input_dirty_ = true;
+}
+
+bool StreamSession::start(const Params &params, Callbacks callbacks, std::string &error)
+{
+	if(session_initialized_)
+	{
+		error = "This session was already started";
+		return false;
+	}
+	params_ = params;
+	callbacks_ = std::move(callbacks);
+	bool ps5 = chiaki_target_is_ps5(params_.target);
+
+	ChiakiConnectVideoProfile profile = params_.video.to_profile(ps5);
+	if(profile.codec == CHIAKI_CODEC_H265_HDR && !renderer_.supports_hdr())
+	{
+		LOGW("This device's graphics backend can't show HDR video, streaming in SDR instead");
+		profile.codec = CHIAKI_CODEC_H265;
+	}
+
+	VideoDecoder::Config decoder_config;
+	decoder_config.codec = profile.codec;
+	decoder_config.hardware = settings_.hardware_decoding;
+	decoder_config.width = (int)profile.width;
+	decoder_config.height = (int)profile.height;
+	decoder_config.fps = (int)profile.max_fps;
+	if(!decoder_.init(decoder_config, error))
+	{
+		if(profile.codec == CHIAKI_CODEC_H264)
+			return false;
+		// No HEVC decoder on this device: H.264 always works
+		LOGW("%s. Falling back to H.264.", error.c_str());
+		profile.codec = CHIAKI_CODEC_H264;
+		decoder_config.codec = profile.codec;
+		if(!decoder_.init(decoder_config, error))
+			return false;
+	}
+	decoder_.set_frame_callback([] { wake_main(); });
+
+	// The console always sends 48 kHz stereo; this is corrected later if it ever doesn't
+	audio_.open(settings_.audio_out_device, 2, 48000);
+
+	ChiakiConnectInfo info = {};
+	info.ps5 = ps5;
+	info.host = params_.address.c_str();
+	info.video_profile = profile;
+	info.video_profile_auto_downgrade = true;
+	info.enable_keyboard = false;
+	info.enable_dualsense = true;
+	info.audio_video_disabled = CHIAKI_NONE_DISABLED;
+	info.auto_regist = params_.auto_regist;
+	info.packet_loss_max = 0.05;
+	info.enable_idr_on_fec_failure = true;
+	info.holepunch_session = nullptr;
+
+	ChiakiHolepunchSession holepunch = nullptr;
+	if(params_.psn)
+	{
+		std::vector<uint8_t> account_id;
+		if(!base64_decode(params_.account_id_b64, account_id) || account_id.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE)
+		{
+			error = "The PSN account ID is not valid. Sign in to PSN again.";
+			return false;
+		}
+		memcpy(info.psn_account_id, account_id.data(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
+		holepunch = chiaki_holepunch_session_init(params_.psn_token.c_str(), app_log());
+		if(!holepunch)
+		{
+			error = "Could not set up the connection through PlayStation Network";
+			return false;
+		}
+		chiaki_holepunch_session_force_port_guessing(holepunch, false);
+		info.holepunch_session = holepunch;
+	}
+	if(!params_.psn || !params_.auto_regist)
+	{
+		memcpy(info.regist_key, params_.regist_key.data(), sizeof(info.regist_key));
+		memcpy(info.morning, params_.morning.data(), sizeof(info.morning));
+	}
+
+	ChiakiErrorCode err = chiaki_session_init(&session_, &info, app_log());
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		// On failure the session has already released the holepunch session it was given
+		error = std::string("Could not set up the session: ") + chiaki_error_string(err);
+		return false;
+	}
+	session_initialized_ = true;
+
+	chiaki_opus_decoder_init(&opus_decoder_, app_log());
+	chiaki_opus_encoder_init(&opus_encoder_, app_log());
+	opus_initialized_ = true;
+
+	ChiakiCtrlDisplaySink display_sink;
+	display_sink.user = this;
+	display_sink.cantdisplay_cb = cant_display_cb;
+	chiaki_session_ctrl_set_display_sink(&session_, &display_sink);
+
+	chiaki_opus_decoder_set_cb(&opus_decoder_, audio_settings_cb, audio_frame_cb, this);
+	ChiakiAudioSink audio_sink;
+	chiaki_opus_decoder_get_sink(&opus_decoder_, &audio_sink);
+	chiaki_session_set_audio_sink(&session_, &audio_sink);
+
+	ChiakiAudioHeader mic_header;
+	chiaki_audio_header_set(&mic_header, kMicChannels, 16, kMicRate, kMicFrameSamples);
+	chiaki_opus_encoder_header(&mic_header, &opus_encoder_, &session_);
+
+	ChiakiAudioSink haptics_sink = {};
+	haptics_sink.user = this;
+	haptics_sink.frame_cb = haptics_frame_cb;
+	chiaki_session_set_haptics_sink(&session_, &haptics_sink);
+
+	chiaki_session_set_video_sample_cb(&session_, VideoDecoder::sample_cb, &decoder_);
+	chiaki_session_set_event_cb(&session_, event_cb, this);
+
+	gamepads_.set_streaming(true);
+	apply_settings();
+	if(settings_.haptics == HapticsMode::Auto && gamepads_.has_dualsense())
+		haptics_.open();
+	last_haptics_probe_ms_ = SDL_GetTicks();
+
+	if(params_.psn)
+	{
+		status_ = "Contacting PlayStation Network...";
+		psn_thread_ = std::thread(&StreamSession::psn_connect_thread, this, params_.duid, ps5);
+	}
+	else
+	{
+		status_ = "Connecting to " + (params_.nickname.empty() ? params_.address : params_.nickname) + "...";
+		err = chiaki_session_start(&session_);
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			error = std::string("Could not start the session: ") + chiaki_error_string(err);
+			return false;
+		}
+		session_started_ = true;
+	}
+	return true;
+}
+
+void StreamSession::psn_connect_thread(std::string duid, bool ps5)
+{
+	ChiakiHolepunchSession holepunch = session_.holepunch_session;
+	std::vector<uint8_t> duid_bytes;
+	ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
+	const char *step = "";
+	if(!hex_decode(duid, duid_bytes) || duid_bytes.size() != 32)
+	{
+		err = CHIAKI_ERR_INVALID_DATA;
+		step = "reading the console's device ID";
+	}
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		step = "looking for a UPnP router";
+		err = chiaki_holepunch_upnp_discover(holepunch);
+	}
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		step = "creating the PSN session";
+		err = chiaki_holepunch_session_create(holepunch);
+	}
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		step = "preparing the connection offer";
+		err = holepunch_session_create_offer(holepunch);
+	}
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		post([this] { status_ = "Waiting for the console to answer..."; });
+		step = "starting the session on the console";
+		err = chiaki_holepunch_session_start(holepunch, duid_bytes.data(),
+			ps5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4);
+	}
+	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		post([this] { status_ = "Opening a path through your router..."; });
+		step = "opening a path to the console";
+		err = chiaki_holepunch_session_punch_hole(holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL);
+	}
+
+	if(psn_cancelled_)
+		return;
+
+	std::string step_str = step;
+	post([this, err, step_str] {
+		if(psn_thread_.joinable())
+			psn_thread_.join();
+		if(stop_requested_)
+		{
+			quit_received_ = true;
+			if(callbacks_.quit)
+				callbacks_.quit(CHIAKI_QUIT_REASON_STOPPED, "", false);
+			return;
+		}
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			std::string message;
+			if(err == CHIAKI_ERR_HOST_DOWN)
+				message = "The console did not respond. It has to be on or in rest mode with "
+					"\"Stay Connected to the Internet\" and \"Enable Turning On PS5 from Network\" turned on.";
+			else if(err == CHIAKI_ERR_HOST_UNREACH)
+				message = "The console answered but no direct connection could be made between your network and its network. "
+					"This happens with some routers and mobile networks (strict or symmetric NAT).";
+			else
+				message = "Connecting through PlayStation Network failed while " + step_str + " (" + chiaki_error_string(err) + ").";
+			LOGE("PSN connection failed while %s: %s", step_str.c_str(), chiaki_error_string(err));
+			quit_received_ = true;
+			if(callbacks_.quit)
+				callbacks_.quit(CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN, message, true);
+			return;
+		}
+		status_ = params_.auto_regist ? "Linking this device with the console..." : "Starting the stream...";
+		ChiakiErrorCode start_err = chiaki_session_start(&session_);
+		if(start_err != CHIAKI_ERR_SUCCESS)
+		{
+			quit_received_ = true;
+			if(callbacks_.quit)
+				callbacks_.quit(CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN,
+					std::string("Could not start the session: ") + chiaki_error_string(start_err), true);
+			return;
+		}
+		session_started_ = true;
+	});
+}
+
+void StreamSession::stop()
+{
+	if(stop_requested_ || quit_received_)
+		return;
+	stop_requested_ = true;
+	if(session_started_)
+		chiaki_session_stop(&session_);
+	else if(psn_thread_.joinable() && session_.holepunch_session)
+		chiaki_holepunch_main_thread_cancel(session_.holepunch_session, false);
+}
+
+void StreamSession::sleep_console()
+{
+	if(session_started_ && connected_)
+		chiaki_session_goto_bed(&session_);
+}
+
+void StreamSession::go_home()
+{
+	if(session_started_ && connected_)
+		chiaki_session_go_home(&session_);
+}
+
+void StreamSession::set_login_pin(const std::string &pin)
+{
+	if(session_started_)
+		chiaki_session_set_login_pin(&session_, (const uint8_t *)pin.data(), pin.size());
+}
+
+void StreamSession::toggle_mic()
+{
+	if(!audio_ready_ || !session_started_ || quit_received_)
+		return;
+	if(!mic_connected_)
+	{
+		ChiakiOpusEncoder *encoder = &opus_encoder_;
+		bool opened = mic_.open(settings_.audio_in_device, kMicChannels, kMicRate, kMicFrameSamples,
+			[encoder](int16_t *samples, size_t) { chiaki_opus_encoder_frame(samples, encoder); });
+		if(!opened)
+		{
+			LOGE("No microphone could be opened, leaving it muted");
+			return;
+		}
+		chiaki_session_connect_microphone(&session_);
+		mic_connected_ = true;
+	}
+	chiaki_session_toggle_microphone(&session_, mic_muted_);
+	mic_muted_ = !mic_muted_;
+	mic_.set_paused(mic_muted_);
+	gamepads_.set_mic_led(mic_muted_);
+}
+
+void StreamSession::set_input_blocked(bool blocked)
+{
+	if(input_blocked_ == blocked)
+		return;
+	input_blocked_ = blocked;
+	if(blocked)
+	{
+		keyboard_.reset();
+		touch_.reset();
+	}
+	input_dirty_ = true;
+}
+
+bool StreamSession::handle_event(const SDL_Event &event)
+{
+	bool changed = false;
+	switch(event.type)
+	{
+		case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+			// It may have been the controller; a later probe reopens it if it is still there
+			haptics_.close();
+			return false;
+		case SDL_EVENT_GAMEPAD_ADDED:
+		case SDL_EVENT_GAMEPAD_REMOVED:
+			last_haptics_probe_ms_ = 0;
+			if(settings_.touch_controls == TouchControlsMode::Auto && event.type == SDL_EVENT_GAMEPAD_ADDED)
+				touch_.set_visible(false);
+			return false;
+		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			if(settings_.touch_controls == TouchControlsMode::Auto && touch_.visible())
+			{
+				touch_.set_visible(false);
+				input_dirty_ = true;
+			}
+			return false;
+		case SDL_EVENT_FINGER_DOWN:
+			if(settings_.touch_controls == TouchControlsMode::Auto && !touch_.visible() && !input_blocked_)
+			{
+				// First touch only brings the controls up
+				touch_.set_visible(true);
+				return false;
+			}
+			break;
+		default:
+			break;
+	}
+	if(input_blocked_)
+		return false;
+	if(touch_.handle_event(event, video_rect_))
+		changed = true;
+	if(keyboard_.handle_event(event, video_rect_))
+		changed = true;
+	if(device_motion_.handle_event(event))
+		changed = true;
+	if(changed)
+		input_dirty_ = true;
+	return changed;
+}
+
+void StreamSession::send_input(bool force)
+{
+	if(!session_started_ || quit_received_)
+		return;
+	ChiakiControllerState state;
+	chiaki_controller_state_set_idle(&state);
+	if(!input_blocked_)
+	{
+		ChiakiControllerState pads = gamepads_.state();
+		ChiakiControllerState tmp;
+		chiaki_controller_state_or(&tmp, &pads, const_cast<ChiakiControllerState *>(&keyboard_.state()));
+		chiaki_controller_state_or(&state, &tmp, const_cast<ChiakiControllerState *>(&touch_.state()));
+		if(device_motion_.active() && !gamepads_.has_motion())
+		{
+			const ChiakiControllerState &m = device_motion_.state();
+			state.gyro_x = m.gyro_x;
+			state.gyro_y = m.gyro_y;
+			state.gyro_z = m.gyro_z;
+			state.accel_x = m.accel_x;
+			state.accel_y = m.accel_y;
+			state.accel_z = m.accel_z;
+			state.orient_x = m.orient_x;
+			state.orient_y = m.orient_y;
+			state.orient_z = m.orient_z;
+			state.orient_w = m.orient_w;
+		}
+	}
+	if(!force && chiaki_controller_state_equals(&state, &last_sent_))
+		return;
+	last_sent_ = state;
+	last_send_ms_ = SDL_GetTicks();
+	chiaki_session_set_controller_state(&session_, &state);
+}
+
+bool StreamSession::update()
+{
+	Uint64 now = SDL_GetTicks();
+
+	if(settings_.haptics == HapticsMode::Auto && !haptics_.is_open() && gamepads_.has_dualsense()
+		&& now - last_haptics_probe_ms_ > kHapticsProbeIntervalMs)
+	{
+		last_haptics_probe_ms_ = now;
+		if(haptics_.open())
+			gamepads_.rumble(0, 0); // the rumble stand-in is no longer needed
+	}
+
+	bool new_picture = false;
+	if(AVFrame *frame = decoder_.take_frame())
+	{
+		new_picture = renderer_.upload(frame);
+		av_frame_free(&frame);
+		fps_window_frames_++;
+	}
+	if(fps_window_start_ == 0)
+		fps_window_start_ = now;
+	else if(now - fps_window_start_ >= 1000)
+	{
+		fps_ = (double)fps_window_frames_ * 1000.0 / (double)(now - fps_window_start_);
+		fps_window_frames_ = 0;
+		fps_window_start_ = now;
+	}
+
+	if(input_dirty_)
+	{
+		input_dirty_ = false;
+		send_input(false);
+	}
+	else if(connected_ && now - last_send_ms_ > kInputKeepaliveMs)
+		send_input(true);
+	return new_picture;
+}
+
+StreamSession::Stats StreamSession::stats()
+{
+	Stats s;
+	s.decoder = decoder_.stats();
+	s.decoder_name = decoder_.description();
+	s.fps = fps_;
+	s.width = renderer_.width();
+	s.height = renderer_.height();
+	s.audio_queue_ms = audio_.queued_ms();
+	if(session_started_ && connected_ && !quit_received_)
+	{
+		s.bitrate_mbps = session_.stream_connection.measured_bitrate;
+		s.packet_loss = session_.stream_connection.congestion_control.packet_loss;
+		s.rtt_ms = (double)session_.rtt_us / 1000.0;
+		if(session_.stream_connection.video_receiver)
+			frames_lost_seen_ = chiaki_video_receiver_get_frames_lost_total(session_.stream_connection.video_receiver);
+	}
+	s.frames_lost = frames_lost_seen_;
+	return s;
+}
+
+void StreamSession::update_dualsense_intensity()
+{
+	uint8_t trigger = trigger_intensity_ < 0 ? 0xf0 : (uint8_t)trigger_intensity_;
+	int rumble_setting = rumble_intensity_;
+	uint8_t rumble = rumble_setting < 0 ? 0x0f : (uint8_t)rumble_setting;
+	gamepads_.set_dualsense_intensity(trigger | rumble);
+}
+
+// --- Callbacks from the streaming threads ----------------------------------
+
+void StreamSession::event_cb(ChiakiEvent *event, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	ChiakiEvent copy = *event;
+	std::string quit_message;
+	if(event->type == CHIAKI_EVENT_QUIT)
+	{
+		if(event->quit.reason_str)
+			quit_message = event->quit.reason_str;
+		copy.quit.reason_str = nullptr;
+	}
+	else if(event->type == CHIAKI_EVENT_KEYBOARD_OPEN || event->type == CHIAKI_EVENT_KEYBOARD_TEXT_CHANGE)
+		copy.keyboard.text_str = nullptr;
+	self->post([self, copy, quit_message] { self->handle_event_main(copy, quit_message); });
+}
+
+void StreamSession::handle_event_main(const ChiakiEvent &event, const std::string &quit_message)
+{
+	switch(event.type)
+	{
+		case CHIAKI_EVENT_CONNECTED:
+			connected_ = true;
+			status_.clear();
+			input_dirty_ = true;
+			LOGI("Stream connected");
+			if(callbacks_.connected)
+				callbacks_.connected();
+			break;
+		case CHIAKI_EVENT_QUIT:
+		{
+			connected_ = false;
+			quit_received_ = true;
+			gamepads_.clear_effects();
+			bool error = chiaki_quit_reason_is_error(event.quit.reason) && !stop_requested_;
+			std::string message = chiaki_quit_reason_string(event.quit.reason);
+			if(!quit_message.empty())
+				message += " (" + quit_message + ")";
+			LOGI("Session ended: %s", message.c_str());
+			if(callbacks_.quit)
+				callbacks_.quit(event.quit.reason, message, error);
+			break;
+		}
+		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
+			if(callbacks_.login_pin_requested)
+				callbacks_.login_pin_requested(event.login_pin_request.pin_incorrect);
+			break;
+		case CHIAKI_EVENT_HOLEPUNCH:
+			status_ = event.data_holepunch.finished ? "Path open, starting the stream..." : "Opening a path for video and audio...";
+			break;
+		case CHIAKI_EVENT_REGIST:
+			if(callbacks_.auto_registered)
+				callbacks_.auto_registered(convert_registered_host(event.host));
+			break;
+		case CHIAKI_EVENT_NICKNAME_RECEIVED:
+			if(callbacks_.nickname_received)
+				callbacks_.nickname_received(std::string(event.server_nickname, strnlen(event.server_nickname, sizeof(event.server_nickname))));
+			break;
+		case CHIAKI_EVENT_RUMBLE:
+			if(rumble_intensity_ < 0 || settings_.haptics == HapticsMode::Off)
+				break;
+			gamepads_.rumble(event.rumble.left, event.rumble.right);
+			break;
+		case CHIAKI_EVENT_LED_COLOR:
+			gamepads_.set_led(event.led_state[0], event.led_state[1], event.led_state[2]);
+			break;
+		case CHIAKI_EVENT_PLAYER_INDEX:
+			gamepads_.set_player_index(event.player_index);
+			break;
+		case CHIAKI_EVENT_TRIGGER_EFFECTS:
+			if(trigger_intensity_ < 0)
+				break;
+			gamepads_.set_trigger_effects(event.trigger_effects.type_left, event.trigger_effects.left,
+				event.trigger_effects.type_right, event.trigger_effects.right);
+			break;
+		case CHIAKI_EVENT_MOTION_RESET:
+			gamepads_.recenter_motion();
+			device_motion_.recenter();
+			input_dirty_ = true;
+			break;
+		case CHIAKI_EVENT_HAPTIC_INTENSITY:
+			// ChiakiDualSenseEffectIntensity: 0 off, 1 strong, 2 medium, 3 weak
+			switch((int)event.intensity)
+			{
+				case 0: rumble_intensity_ = -1; gamepads_.set_rumble_scale(0.0f); break;
+				case 2: rumble_intensity_ = 0x02; gamepads_.set_rumble_scale(0.5f); break;
+				case 3: rumble_intensity_ = 0x03; gamepads_.set_rumble_scale(0.33f); break;
+				default: rumble_intensity_ = 0x00; gamepads_.set_rumble_scale(1.0f); break;
+			}
+			update_dualsense_intensity();
+			break;
+		case CHIAKI_EVENT_TRIGGER_INTENSITY:
+			switch((int)event.intensity)
+			{
+				case 0: trigger_intensity_ = -1; break;
+				case 2: trigger_intensity_ = 0x60; break;
+				case 3: trigger_intensity_ = 0x90; break;
+				default: trigger_intensity_ = 0x00; break;
+			}
+			update_dualsense_intensity();
+			break;
+		case CHIAKI_EVENT_VIDEO_FEC_FAILURE:
+			if(!event.video_fec_failure.idr_request_sent && session_started_ && !quit_received_)
+			{
+				// The core couldn't ask for a keyframe itself; ask again from here
+				if(chiaki_session_request_idr(&session_) == CHIAKI_ERR_SUCCESS && session_.stream_connection.video_receiver)
+					chiaki_video_receiver_set_waiting_for_idr(session_.stream_connection.video_receiver, true);
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+void StreamSession::audio_settings_cb(uint32_t channels, uint32_t rate, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	self->post([self, channels, rate] {
+		if(!self->audio_.is_open() || self->audio_.channels() != (int)channels || self->audio_.rate() != (int)rate)
+		{
+			self->audio_.open(self->settings_.audio_out_device, (int)channels, (int)rate);
+			self->audio_.set_volume((float)self->settings_.volume / 100.0f);
+		}
+		bool first = !self->audio_ready_;
+		self->audio_ready_ = true;
+		if(first && self->settings_.start_mic_unmuted)
+			self->toggle_mic();
+	});
+}
+
+void StreamSession::audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
+{
+	((StreamSession *)user)->audio_.push(buf, samples_count);
+}
+
+void StreamSession::haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	if(buf_size == 0 || buf_size % 4 != 0)
+		return;
+	int mode = self->haptics_mode_;
+	if(mode == (int)HapticsMode::Off || self->rumble_intensity_ < 0)
+		return;
+	float strength = (float)self->rumble_strength_.load() / 100.0f;
+	if(self->haptics_.is_open())
+	{
+		self->haptics_.push(buf, buf_size, strength);
+		return;
+	}
+
+	// No DualSense audio channel: approximate the haptics with ordinary rumble
+	float left, right;
+	haptics_amplitude(buf, buf_size, left, right);
+	self->rumble_accum_left_ += left;
+	self->rumble_accum_right_ += right;
+	if(++self->rumble_accum_count_ < kHapticsPacketsPerRumble)
+		return;
+	left = self->rumble_accum_left_ / (float)self->rumble_accum_count_;
+	right = self->rumble_accum_right_ / (float)self->rumble_accum_count_;
+	self->rumble_accum_left_ = self->rumble_accum_right_ = 0;
+	self->rumble_accum_count_ = 0;
+	if(left < kHapticsRumbleThreshold)
+		left = 0;
+	if(right < kHapticsRumbleThreshold)
+		right = 0;
+	bool active = left > 0 || right > 0;
+	if(!active && !self->rumble_active_.exchange(false))
+		return; // silence, and the motors are already stopped
+	if(active)
+		self->rumble_active_ = true;
+	// Mean amplitude is well below peak, so double it; Gamepads applies the user's strength
+	uint8_t l = (uint8_t)SDL_clamp(left * 2.0f * 255.0f, 0.0f, 255.0f);
+	uint8_t r = (uint8_t)SDL_clamp(right * 2.0f * 255.0f, 0.0f, 255.0f);
+	self->post([self, l, r] { self->gamepads_.rumble(l, r); });
+}
+
+void StreamSession::cant_display_cb(void *user, bool cant_display)
+{
+	StreamSession *self = (StreamSession *)user;
+	self->post([self, cant_display] { self->cant_display_ = cant_display; });
+}
+
+} // namespace fp

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "app.h"
+#include "ui.h"
+#include "util.h"
+
+#include <algorithm>
+
+namespace fp {
+
+using namespace ui;
+
+void App::draw_connecting()
+{
+	draw_root_begin("connecting");
+	const ImGuiViewport *vp = ImGui::GetMainViewport();
+	ImVec2 center(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f);
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+
+	float icon_h = dp(72);
+	bool ps5 = flow_.console.ps5;
+	float icon_w = ps5 ? icon_h * 0.52f : icon_h * 1.15f;
+	draw_console(dl, ImVec2(center.x - icon_w * 0.5f, center.y - dp(150)), icon_h, ps5, u32(col::text, 0.9f));
+
+	ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 1.45f);
+	ImVec2 ns = ImGui::CalcTextSize(flow_.console.name.c_str());
+	dl->AddText(ImVec2(center.x - ns.x * 0.5f, center.y - dp(60)), u32(col::text), flow_.console.name.c_str());
+	ImGui::PopFont();
+
+	std::string status = flow_.status;
+	if(status.empty() && session_)
+		status = session_->status();
+	if(status.empty())
+		status = "Connecting...";
+	if(flow_.attempts > 1 && flow_.phase == ConnectPhase::Starting && flow_.cancel_ms == 0)
+		status += "  (attempt " + std::to_string(flow_.attempts) + ")";
+	ImVec2 ss = ImGui::CalcTextSize(status.c_str());
+	float spin_r = dp(10);
+	float total = spin_r * 2 + dp(12) + ss.x;
+	ImGui::SetCursorScreenPos(ImVec2(center.x - total * 0.5f, center.y - dp(14)));
+	spinner(spin_r);
+	dl->AddText(ImVec2(center.x - total * 0.5f + spin_r * 2 + dp(12), center.y - dp(14) + spin_r - ss.y * 0.5f), u32(col::text_dim), status.c_str());
+
+	if(flow_.psn)
+	{
+		const char *note = "Connecting over the internet can take up to a minute.";
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+		ImVec2 ts = ImGui::CalcTextSize(note);
+		dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y + dp(22)), u32(col::text_dim, 0.8f), note);
+		ImGui::PopFont();
+	}
+
+	float bw = dp(180);
+	ImGui::SetCursorScreenPos(ImVec2(center.x - bw * 0.5f, center.y + dp(64)));
+	ImGui::BeginDisabled(flow_.cancel_ms != 0);
+	if(ui::button("Cancel", ImVec2(bw, dp(44))))
+		cancel_connect();
+	ImGui::EndDisabled();
+	ImGui::SetItemDefaultFocus();
+	if(dialog_ == Dialog::None && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && flow_.cancel_ms == 0)
+		cancel_connect();
+	draw_root_end();
+}
+
+bool App::stream_handle_hotkey(const SDL_Event &event)
+{
+	if(event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
+	{
+		SDL_Scancode sc = event.key.scancode;
+		bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
+		bool alt = (event.key.mod & SDL_KMOD_ALT) != 0;
+		if(sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_AC_BACK || sc == SDL_SCANCODE_MENU || (ctrl && sc == SDL_SCANCODE_M))
+		{
+			toggle_stream_menu();
+			return true;
+		}
+		if(sc == SDL_SCANCODE_F11 || (alt && sc == SDL_SCANCODE_RETURN))
+		{
+			set_fullscreen(!(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
+			return true;
+		}
+		if(ctrl && sc == SDL_SCANCODE_S)
+		{
+			settings.show_stats = !settings.show_stats;
+			mark_settings_dirty();
+			return true;
+		}
+		if(ctrl && sc == SDL_SCANCODE_Q)
+		{
+			request_disconnect();
+			return true;
+		}
+	}
+	// Keys held with Ctrl or Alt are shortcuts, not buttons
+	if((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))
+		&& event.type == SDL_EVENT_KEY_DOWN)
+		return true;
+	if(event.type == SDL_EVENT_FINGER_DOWN)
+	{
+		// Three fingers at once open the menu, for when the touch controls are turned off
+		int count = 0;
+		if(SDL_Finger **fingers = SDL_GetTouchFingers(event.tfinger.touchID, &count))
+			SDL_free(fingers);
+		if(count >= 3)
+		{
+			if(!stream_menu_open_)
+				toggle_stream_menu();
+			return true;
+		}
+	}
+	return false;
+}
+
+void App::draw_stats_overlay()
+{
+	StreamSession::Stats s;
+	if(session_)
+		s = session_->stats();
+	else
+	{
+		// Demo values
+		s.bitrate_mbps = 14.8;
+		s.fps = 59.9;
+		s.width = 1920;
+		s.height = 1080;
+		s.decoder_name = "H.265, hardware (demo)";
+		s.rtt_ms = 3.4;
+		s.audio_queue_ms = 42;
+	}
+	char text[512];
+	SDL_snprintf(text, sizeof(text),
+		"%dx%d  %.0f fps\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\n%s",
+		s.width, s.height, s.fps, s.bitrate_mbps, s.packet_loss * 100.0, s.rtt_ms, s.audio_queue_ms,
+		s.frames_lost, (int)s.decoder.frames_dropped, s.decoder_name.c_str());
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
+	ImVec2 ts = ImGui::CalcTextSize(text);
+	ImVec2 pos(safe_min_.x + dp(12), safe_min_.y + dp(12));
+	ImVec2 pad(dp(10), dp(8));
+	dl->AddRectFilled(pos, ImVec2(pos.x + ts.x + pad.x * 2, pos.y + ts.y + pad.y * 2), IM_COL32(0, 0, 0, 170), dp(8));
+	dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), IM_COL32(235, 238, 242, 255), text);
+	ImGui::PopFont();
+}
+
+void App::draw_stream()
+{
+	draw_root_begin("stream", false);
+	ImGuiIO &io = ImGui::GetIO();
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	Uint64 now = SDL_GetTicks();
+	ImVec2 center(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
+
+	TouchControls *touch = session_ ? &session_->touch() : demo_touch_.get();
+	if(touch)
+	{
+		if(!session_)
+		{
+			touch->set_opacity((float)settings.touch_opacity / 100.0f);
+			touch->set_scale((float)settings.touch_scale / 100.0f);
+		}
+		touch->layout(io.DisplaySize.x, io.DisplaySize.y, safe_min_.x, safe_min_.y,
+			io.DisplaySize.x - safe_max_.x, io.DisplaySize.y - safe_max_.y);
+		if(touch->visible() && !stream_menu_open_)
+			touch->draw(dl);
+	}
+
+	if(!video_ || !video_->has_frame())
+	{
+		const char *text = "Waiting for the picture...";
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImGui::SetCursorScreenPos(ImVec2(center.x - dp(12), center.y - dp(40)));
+		spinner(dp(12));
+		dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y), u32(col::text_dim), text);
+	}
+	else if(session_ && session_->cant_display())
+	{
+		const char *text = "The console is showing something that can't be streamed";
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 pad(dp(16), dp(10));
+		ImVec2 a(center.x - ts.x * 0.5f - pad.x, center.y - ts.y * 0.5f - pad.y);
+		ImVec2 b(center.x + ts.x * 0.5f + pad.x, center.y + ts.y * 0.5f + pad.y);
+		dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 190), dp(10));
+		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text), text);
+	}
+
+	if(settings.show_stats)
+		draw_stats_overlay();
+
+	if(stream_hint_until_ms_ > now && !stream_menu_open_)
+	{
+		const char *text = is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
+			: "Menu: F1, or L1 + R1 + L3 + R3 on the controller";
+		float alpha = std::min(1.0f, (float)(stream_hint_until_ms_ - now) / 600.0f);
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 pad(dp(16), dp(9));
+		float y = safe_max_.y - dp(40) - ts.y - pad.y * 2;
+		ImVec2 a(center.x - ts.x * 0.5f - pad.x, y);
+		ImVec2 b(center.x + ts.x * 0.5f + pad.x, y + ts.y + pad.y * 2);
+		dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, (int)(170 * alpha)), (b.y - a.y) * 0.5f);
+		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text, alpha), text);
+	}
+
+	if(stream_menu_open_)
+		draw_stream_menu();
+	else if(session_ && now - last_mouse_activity_ms_ > 2500 && dialog_ == Dialog::None)
+		ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+	draw_root_end();
+}
+
+void App::draw_stream_menu()
+{
+	ImGuiIO &io = ImGui::GetIO();
+	ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
+
+	float w = std::min(dp(380), safe_max_.x - safe_min_.x - dp(24));
+	ImVec2 center((safe_min_.x + safe_max_.x) * 0.5f, (safe_min_.y + safe_max_.y) * 0.5f);
+	ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, safe_max_.y - safe_min_.y - dp(24)));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(20), dp(20)));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(16));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, col::surface);
+	bool open = ImGui::Begin("stream_menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+	ImGui::PopStyleColor();
+	ImGui::PopStyleVar(3);
+	if(open)
+	{
+		if(ImGui::IsWindowAppearing())
+			ImGui::SetWindowFocus();
+		const std::string &name = session_ ? session_->params().nickname : flow_.console.name;
+		heading(name.empty() ? "Stream" : name.c_str());
+		ImGui::Dummy(ImVec2(0, dp(2)));
+		ImVec2 wide(-FLT_MIN, dp(44));
+
+		if(primary_button("Back to the game", wide))
+			stream_menu_open_ = false;
+		if(ImGui::IsWindowAppearing())
+			ImGui::SetItemDefaultFocus();
+
+		if(session_)
+		{
+			ImGui::BeginDisabled(!session_->mic_allowed());
+			if(ui::button(session_->mic_muted() ? "Turn the microphone on" : "Mute the microphone", wide))
+				session_->toggle_mic();
+			ImGui::EndDisabled();
+			if(ui::button("PlayStation home screen", wide))
+			{
+				session_->go_home();
+				stream_menu_open_ = false;
+			}
+		}
+		else
+		{
+			ui::button("Turn the microphone on", wide);
+			ui::button("PlayStation home screen", wide);
+		}
+
+		float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+		if(ui::button(settings.show_stats ? "Hide statistics" : "Show statistics", ImVec2(half, dp(44))))
+		{
+			settings.show_stats = !settings.show_stats;
+			mark_settings_dirty();
+		}
+		ImGui::SameLine();
+		const char *aspect = settings.aspect == AspectMode::Fit ? "Picture: fit" : settings.aspect == AspectMode::Zoom ? "Picture: zoom" : "Picture: stretch";
+		if(ui::button(aspect, ImVec2(half, dp(44))))
+		{
+			settings.aspect = (AspectMode)(((int)settings.aspect + 1) % 3);
+			mark_settings_dirty();
+		}
+		if(!is_mobile_platform())
+		{
+			bool fullscreen = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+			if(ui::button(fullscreen ? "Leave full screen" : "Full screen", ImVec2(half, dp(44))))
+				set_fullscreen(!fullscreen);
+			ImGui::SameLine();
+		}
+		if(ui::button("Settings", ImVec2(is_mobile_platform() ? -FLT_MIN : half, dp(44))))
+		{
+			settings_return_ = Screen::Stream;
+			screen_ = Screen::Settings;
+		}
+
+		ImGui::Separator();
+		if(ui::button("Disconnect", wide) && session_)
+		{
+			flow_cancelled_ = true;
+			session_->stop();
+			stream_menu_open_ = false;
+		}
+		if(danger_button("Disconnect and put the console in rest mode", wide) && session_)
+		{
+			flow_cancelled_ = true;
+			session_->sleep_console();
+			session_->stop();
+			stream_menu_open_ = false;
+		}
+		if(ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ImGui::IsWindowAppearing())
+			stream_menu_open_ = false;
+		touch_scroll();
+	}
+	ImGui::End();
+}
+
+} // namespace fp
