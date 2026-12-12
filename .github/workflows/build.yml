@@ -20,6 +20,7 @@ jobs:
   linux:
     name: Linux x64
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -70,6 +71,7 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-latest
+    timeout-minutes: 90
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
     steps:
@@ -199,9 +201,14 @@ jobs:
           path: home.png
           if-no-files-found: ignore
 
+  # On a private repository a minute on a macOS machine counts as ten. The iPhone build
+  # needs one; the Mac app is only built when asked for: run this workflow by hand
+  # (Actions > Build > Run workflow), or put [macos] in a commit message.
   macos:
     name: macOS (Apple silicon)
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
     steps:
@@ -308,6 +315,7 @@ jobs:
   ios:
     name: iPhone and iPad (unsigned IPA)
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
     steps:
@@ -402,6 +410,7 @@ jobs:
   android:
     name: Android (arm64 APK)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg

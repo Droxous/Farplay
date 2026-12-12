@@ -131,6 +131,7 @@ std::vector<Fallback> fallback_candidates()
 	int noto_face = ja ? 0 : ko ? 1 : traditional ? 3 : 2;
 	std::vector<Fallback> list;
 #if defined(SDL_PLATFORM_WINDOWS)
+	(void)noto_face;
 	if(ja)
 		list = {{"C:\\Windows\\Fonts\\YuGothM.ttc", 0}, {"C:\\Windows\\Fonts\\meiryo.ttc", 0}, {"C:\\Windows\\Fonts\\msgothic.ttc", 0}};
 	else if(ko)

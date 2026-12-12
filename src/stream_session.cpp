@@ -316,8 +316,12 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 				message = "The console did not respond. It has to be on or in rest mode with "
 					"\"Stay Connected to the Internet\" and \"Enable Turning On PS5 from Network\" turned on.";
 			else if(err == CHIAKI_ERR_HOST_UNREACH)
+			{
 				message = "The console answered but no direct connection could be made between your network and its network. "
 					"This happens with some routers and mobile networks (strict or symmetric NAT).";
+				if(!params_.port_guessing)
+					message += " Turning on \"Try harder over the internet\" in the settings can help.";
+			}
 			else
 				message = "Connecting through PlayStation Network failed while " + step_str + " (" + chiaki_error_string(err) + ").";
 			LOGE("PSN connection failed while %s: %s", step_str.c_str(), chiaki_error_string(err));

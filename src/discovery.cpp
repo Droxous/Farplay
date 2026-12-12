@@ -102,6 +102,28 @@ std::vector<uint32_t> broadcast_addresses()
 	return out;
 }
 
+// On Windows a UDP socket reports "connection reset" the next time it is read after
+// something it sent was answered with "port unreachable", which is what every computer
+// that isn't a console answers. The streaming core's receive loop ends at the first
+// error, so a single such answer would stop discovery for good. Don't have them reported.
+void ignore_unreachable_answers(chiaki_socket_t sock)
+{
+#ifdef _WIN32
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
+	BOOL report = FALSE;
+	DWORD returned = 0;
+	WSAIoctl(sock, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr);
+	WSAIoctl(sock, SIO_UDP_NETRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr);
+#else
+	(void)sock;
+#endif
+}
+
 DiscoveredHost convert_host(const ChiakiDiscoveryHost *h, bool manual, const std::string &manual_host)
 {
 	DiscoveredHost o;
@@ -339,6 +361,7 @@ void Discovery::scan_network(int sweeps)
 	if(chiaki_discovery_init(&scan->discovery, app_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
 		return;
 	scan->discovery_ok = true;
+	ignore_unreachable_answers(scan->discovery.socket);
 	if(chiaki_discovery_thread_start(&scan->thread, &scan->discovery, Scan::host_cb, scan.get()) != CHIAKI_ERR_SUCCESS)
 		return;
 	scan->thread_ok = true;
@@ -429,6 +452,7 @@ std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service(bool ipv6)
 			LOGE("Could not start console discovery: %s", chiaki_error_string(err));
 		return nullptr;
 	}
+	ignore_unreachable_answers(service->service.discovery.socket);
 	service->running = true;
 	return service;
 }
@@ -468,6 +492,7 @@ std::unique_ptr<Discovery::Service> Discovery::make_manual_service(const std::st
 		LOGW("Could not start discovery for %s: %s", host.c_str(), chiaki_error_string(err));
 		return nullptr;
 	}
+	ignore_unreachable_answers(service->service.discovery.socket);
 	service->running = true;
 	return service;
 }

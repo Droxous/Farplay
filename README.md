@@ -30,7 +30,7 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 | `Farplay-windows-x64` | Windows 10/11, 64 bit |
 | `Farplay-android-arm64` | Android 9 or newer (phones, tablets, Android TV) |
 | `Farplay-ios` | iPhone and iPad, iOS/iPadOS 15 or newer (unsigned, see below) |
-| `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon |
+| `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon (only built on request, see below) |
 | `Farplay-linux-x64` | Linux, 64 bit (built on Ubuntu 24.04) |
 
 ### Windows
@@ -57,6 +57,8 @@ Afterwards, on the device:
 With a free Apple ID the signature lasts 7 days; install again (or let AltStore refresh it) to renew. Your settings and paired consoles are kept as long as you don't delete the app.
 
 ### macOS
+
+The Mac app is not built on every change, because macOS build machines are expensive for private repositories. To get one, open Actions > Build > Run workflow, and download the artifact when the run has finished.
 
 Unzip and move `Farplay.app` to Applications. The app isn't notarised: the first time, right-click it and choose Open, or allow it under System Settings > Privacy & Security.
 
