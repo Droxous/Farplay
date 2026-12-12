@@ -1,0 +1,25 @@
+{
+  "name": "farplay",
+  "version-string": "0.1.0",
+  "description": "Remote Play client for PlayStation 5 and PlayStation 4",
+  "dependencies": [
+    {
+      "name": "pkgconf",
+      "host": true
+    },
+    "openssl",
+    "json-c",
+    "libevent",
+    "miniupnpc",
+    "opus",
+    "nlohmann-json",
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "swscale"
+      ]
+    }
+  ]
+}

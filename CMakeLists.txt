@@ -35,14 +35,29 @@ set(CHIAKI_ENABLE_PI_DECODER OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_JERASURE OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_NANOPB OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_CURL OFF CACHE STRING "" FORCE)
+if(NOT WIN32)
+	# Where curl has no CA bundle path compiled in (phones), OpenSSL's defaults apply,
+	# which the app points at its own bundle through SSL_CERT_FILE
+	set(CURL_CA_FALLBACK ON CACHE BOOL "" FORCE)
+endif()
 add_subdirectory(third_party/chiaki-ng EXCLUDE_FROM_ALL)
+if(MSVC AND TARGET gf_complete)
+	# gf_cpu.c calls __cpuidex without including the header that declares it
+	target_compile_options(gf_complete PRIVATE /FIintrin.h)
+endif()
 
 # ---------------------------------------------------------------------------
 # SDL3: window, input, gamepads, audio and rendering on every platform
 # ---------------------------------------------------------------------------
 if(FARPLAY_FETCH_SDL)
-	set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-	set(SDL_STATIC ON CACHE BOOL "" FORCE)
+	if(ANDROID)
+		# The Java side of SDL loads libSDL3.so by name
+		set(SDL_SHARED ON CACHE BOOL "" FORCE)
+		set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+	else()
+		set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+		set(SDL_STATIC ON CACHE BOOL "" FORCE)
+	endif()
 	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 	set(SDL_TESTS OFF CACHE BOOL "" FORCE)
 	set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -91,14 +106,16 @@ endif()
 # FFmpeg: video decoding (hardware accelerated where the platform offers it)
 # ---------------------------------------------------------------------------
 add_library(farplay_ffmpeg INTERFACE)
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-	pkg_check_modules(FFMPEG_PC IMPORTED_TARGET libavcodec libavutil libswscale)
+if(NOT VCPKG_TOOLCHAIN)
+	find_package(PkgConfig QUIET)
+	if(PkgConfig_FOUND)
+		pkg_check_modules(FFMPEG_PC IMPORTED_TARGET libavcodec libavutil libswscale)
+	endif()
 endif()
 if(FFMPEG_PC_FOUND)
 	target_link_libraries(farplay_ffmpeg INTERFACE PkgConfig::FFMPEG_PC)
 else()
-	# vcpkg ships a find module for FFmpeg
+	# vcpkg ships a find module for FFmpeg that also knows the system libraries it needs
 	find_package(FFMPEG REQUIRED)
 	target_include_directories(farplay_ffmpeg INTERFACE ${FFMPEG_INCLUDE_DIRS})
 	target_link_directories(farplay_ffmpeg INTERFACE ${FFMPEG_LIBRARY_DIRS})
@@ -121,6 +138,17 @@ endfunction()
 set(EMBEDDED_SOURCES)
 farplay_embed(EMBEDDED_SOURCES font_inter_regular "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Regular.otf")
 farplay_embed(EMBEDDED_SOURCES font_inter_semibold "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.otf")
+
+# Phones have no certificate file OpenSSL could read, so the app carries Mozilla's list
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+	set(FARPLAY_EMBED_CA_BUNDLE_DEFAULT ON)
+else()
+	set(FARPLAY_EMBED_CA_BUNDLE_DEFAULT OFF)
+endif()
+option(FARPLAY_EMBED_CA_BUNDLE "Carry a CA certificate bundle inside the app" ${FARPLAY_EMBED_CA_BUNDLE_DEFAULT})
+if(FARPLAY_EMBED_CA_BUNDLE)
+	farplay_embed(EMBEDDED_SOURCES ca_bundle_pem "${CMAKE_CURRENT_SOURCE_DIR}/assets/cacert.pem")
+endif()
 
 # ---------------------------------------------------------------------------
 # The app, as a static library (shared by the executable and the tests)
@@ -152,6 +180,9 @@ add_library(farplay_core STATIC
 target_include_directories(farplay_core PUBLIC src)
 target_compile_definitions(farplay_core PUBLIC
 	FARPLAY_VERSION="${PROJECT_VERSION}")
+if(FARPLAY_EMBED_CA_BUNDLE)
+	target_compile_definitions(farplay_core PRIVATE FARPLAY_EMBED_CA_BUNDLE=1)
+endif()
 target_link_libraries(farplay_core PUBLIC
 	chiaki-lib
 	SDL3::SDL3
@@ -159,12 +190,12 @@ target_link_libraries(farplay_core PUBLIC
 	farplay_ffmpeg
 	nlohmann_json::nlohmann_json
 	CURL::libcurl)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-	target_compile_options(farplay_core PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
-endif()
 if(MSVC)
+	# Also true for clang-cl, which takes the same options
 	target_compile_definitions(farplay_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
-	target_compile_options(farplay_core PRIVATE /utf-8)
+	target_compile_options(farplay_core PRIVATE /utf-8 /W3)
+else()
+	target_compile_options(farplay_core PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 endif()
 
 # ---------------------------------------------------------------------------

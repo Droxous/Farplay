@@ -22,9 +22,37 @@ extern "C" {
 #define FARPLAY_VERSION "dev"
 #endif
 
+#ifdef FARPLAY_EMBED_CA_BUNDLE
+extern "C" {
+extern const unsigned char ca_bundle_pem[];
+extern const size_t ca_bundle_pem_size;
+}
+#endif
+
 namespace fp {
 
 namespace {
+
+// Phones give apps no certificate file to verify HTTPS servers with, so the app brings
+// its own: as a file for the streaming core's requests, in memory for ours.
+void install_ca_bundle()
+{
+#ifdef FARPLAY_EMBED_CA_BUNDLE
+	std::string pem((const char *)ca_bundle_pem, ca_bundle_pem_size);
+	http_set_ca_bundle(pem);
+	std::string path = pref_path() + "cacert.pem";
+	size_t existing_size = 0;
+	void *existing = SDL_LoadFile(path.c_str(), &existing_size);
+	bool same = existing && existing_size == pem.size() && memcmp(existing, pem.data(), pem.size()) == 0;
+	SDL_free(existing);
+	if(!same && !SDL_SaveFile(path.c_str(), pem.data(), pem.size()))
+	{
+		LOGE("Writing %s failed: %s", path.c_str(), SDL_GetError());
+		return;
+	}
+	SDL_setenv_unsafe("SSL_CERT_FILE", path.c_str(), 1);
+#endif
+}
 
 const Uint64 kWakeResendMs = 2000;
 const Uint64 kWakeResendForMs = 20000;
@@ -338,6 +366,7 @@ bool App::init(int argc, char **argv)
 		LOGE("Starting the streaming core failed: %s", chiaki_error_string(err));
 		return false;
 	}
+	install_ca_bundle();
 	http_global_init();
 
 	bool mobile = is_mobile_platform();
