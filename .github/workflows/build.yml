@@ -123,8 +123,26 @@ jobs:
         run: |
           # The Visual Studio environment points VCPKG_ROOT at its own copy
           $env:VCPKG_ROOT = "${{ github.workspace }}\vcpkg"
+          # Visual Studio's C++ library only accepts a recent clang-cl: take the newest one
+          # installed, which is normally the one that ships with Visual Studio itself
+          $candidates = @()
+          if ($env:VCINSTALLDIR) { $candidates += Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin\clang-cl.exe' }
+          $onPath = Get-Command clang-cl -ErrorAction SilentlyContinue
+          if ($onPath) { $candidates += $onPath.Source }
+          $clang = $null
+          $clangVersion = [version]'0.0'
+          foreach ($candidate in $candidates) {
+            if (-not (Test-Path $candidate)) { continue }
+            $banner = (& $candidate --version | Select-Object -First 1)
+            if ($banner -match 'version (\d+\.\d+\.\d+)') {
+              Write-Host "$candidate is Clang $($Matches[1])"
+              if ([version]$Matches[1] -gt $clangVersion) { $clang = $candidate; $clangVersion = [version]$Matches[1] }
+            }
+          }
+          if (-not $clang) { throw 'clang-cl was not found' }
+          $clang = $clang -replace '\\', '/'
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" `
             "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\vcpkg\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             "-DPKG_CONFIG_EXECUTABLE=${{ github.workspace }}\build\vcpkg_installed\x64-windows\tools\pkgconf\pkgconf.exe" `

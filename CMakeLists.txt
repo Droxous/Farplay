@@ -26,6 +26,17 @@ if(VCPKG_TOOLCHAIN AND NOT PKG_CONFIG_EXECUTABLE)
 endif()
 set(FETCHCONTENT_QUIET OFF)
 
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+	# Visual Studio's C++ library refuses clang-cl versions older than the one it ships with
+	include(CheckCXXSourceCompiles)
+	check_cxx_source_compiles("#include <string>\nint main() { return 0; }" FARPLAY_STL_ACCEPTS_COMPILER)
+	if(NOT FARPLAY_STL_ACCEPTS_COMPILER)
+		message(WARNING "This clang-cl (${CMAKE_CXX_COMPILER_VERSION}) is older than Visual Studio's C++ library expects. "
+			"Building anyway; use the clang-cl that comes with Visual Studio if this fails.")
+		add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+	endif()
+endif()
+
 # ---------------------------------------------------------------------------
 # Streaming core: the chiaki-ng protocol library (AGPL-3.0), built as-is
 # ---------------------------------------------------------------------------
