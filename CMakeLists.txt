@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 
+# The oldest systems the app runs on (has to be known before the compilers are set up)
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+	if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+		set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Oldest iOS version the app runs on")
+	elseif(NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+		set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Oldest macOS version the app runs on")
+	endif()
+endif()
+
 project(Farplay VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -68,7 +77,14 @@ if(NOT WIN32)
 	# which the app points at its own bundle through SSL_CERT_FILE
 	set(CURL_CA_FALLBACK ON CACHE BOOL "" FORCE)
 endif()
+set(FARPLAY_OSX_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 add_subdirectory(third_party/chiaki-ng EXCLUDE_FROM_ALL)
+if(APPLE)
+	# chiaki-ng's build file replaces the deployment target with the build machine's own
+	# OS version, which suits the way its app is packaged but would keep this one from
+	# running on anything older than the machine it was built on
+	set(CMAKE_OSX_DEPLOYMENT_TARGET "${FARPLAY_OSX_DEPLOYMENT_TARGET}" CACHE STRING "Oldest OS version the app runs on" FORCE)
+endif()
 if(MSVC AND TARGET gf_complete)
 	# gf_cpu.c calls __cpuidex without including the header that declares it
 	target_compile_options(gf_complete PRIVATE /FIintrin.h)

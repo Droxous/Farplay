@@ -279,6 +279,17 @@ jobs:
             build/Farplay.app/Contents/MacOS/Farplay --headless --demo home --size 1280x720 --screenshot "$PWD/home.png" --frames 10
           test -s home.png
 
+      - name: Check what the app needs to run
+        run: |
+          # Only system libraries, and the oldest macOS it claims to support
+          otool -L build/Farplay.app/Contents/MacOS/Farplay
+          if otool -L build/Farplay.app/Contents/MacOS/Farplay | grep -E '/opt/homebrew|/usr/local'; then
+            echo "The app depends on libraries that are not part of macOS"; exit 1
+          fi
+          vtool -show-build build/Farplay.app/Contents/MacOS/Farplay | tee build-version.txt
+          grep -q 'minos 12.0' build-version.txt
+          plutil -p build/Farplay.app/Contents/Info.plist
+
       - name: Package
         run: |
           codesign --force --deep --sign - build/Farplay.app
@@ -367,6 +378,11 @@ jobs:
           cmake --build build --config Release --target farplay -- \
             -quiet -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
           test -d build/Release-iphoneos/Farplay.app
+          # The app has to install on every iOS version it claims to support
+          minimum=$(plutil -extract MinimumOSVersion raw build/Release-iphoneos/Farplay.app/Info.plist)
+          echo "MinimumOSVersion: $minimum"
+          test "$minimum" = "15.0"
+          vtool -show-build build/Release-iphoneos/Farplay.app/Farplay
 
       - name: Package
         run: |
