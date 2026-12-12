@@ -1308,13 +1308,13 @@ TEST(touch_controls_arranging)
 	CHECK(!tc.group_hidden("menu"));
 
 	// A layout made on one screen still fits on a much smaller one
-	std::map<std::string, TouchPlacement> far;
-	far["rstick"].dx = 0.9f;
-	far["rstick"].dy = 0.9f;
-	far["rstick"].scale = 2.0f;
-	far["l1"].dx = -0.9f;
-	far["l1"].dy = -0.9f;
-	tc.set_placements(far);
+	std::map<std::string, TouchPlacement> distant;
+	distant["rstick"].dx = 0.9f;
+	distant["rstick"].dy = 0.9f;
+	distant["rstick"].scale = 2.0f;
+	distant["l1"].dx = -0.9f;
+	distant["l1"].dy = -0.9f;
+	tc.set_placements(distant);
 	const float sizes[][2] = {{640, 360}, {390, 844}, {2732, 2048}};
 	for(const auto &size : sizes)
 	{
