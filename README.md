@@ -138,7 +138,8 @@ ctest --test-dir build
 **Windows, macOS, iOS and Android** take their libraries from [vcpkg](https://github.com/microsoft/vcpkg) (the manifest is `vcpkg.json`; CI pins the vcpkg revision in the workflow file). Point CMake at vcpkg's toolchain file:
 
 ```sh
-# Windows, from a "x64 Native Tools" prompt with clang-cl
+# Windows, from a "x64 Native Tools" prompt, with the clang-cl that comes with Visual Studio
+# ("C++ Clang tools for Windows" in its installer; an older LLVM may be refused by its C++ library)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
   -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows
 
