@@ -140,7 +140,7 @@ void App::draw_home()
 	if(consoles_.empty())
 	{
 		float avail_w = ImGui::GetContentRegionAvail().x;
-		float block_w = std::min(avail_w, dp(520));
+		float block_w = std::min(avail_w, dp(560));
 		float top = std::max(dp(10), (ImGui::GetContentRegionAvail().y - dp(300)) * 0.4f);
 		ImGui::Dummy(ImVec2(0, top));
 		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail_w - dp(44)) * 0.5f);
@@ -155,8 +155,19 @@ void App::draw_home()
 		ImGui::BeginChild("empty_help", ImVec2(block_w, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened);
 		text_dim_wrapped("Turn your PS5 or PS4 on, or leave it in rest mode, and connect it to the same network as this device. "
 			"On the console, Remote Play must be enabled under Settings > System > Remote Play.");
+#if defined(SDL_PLATFORM_IOS)
+		text_dim_wrapped("If you were asked whether Farplay may find devices on your local network, it needs a yes "
+			"(Settings > Privacy & Security > Local Network).");
+#endif
 		ImGui::Dummy(ImVec2(0, dp(6)));
-		float bw = (block_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+		float gap_x = ImGui::GetStyle().ItemSpacing.x;
+		float bw = (block_w - gap_x * 2) / 3;
+		bool scanning = discovery_ && discovery_->scanning();
+		ImGui::BeginDisabled(scanning);
+		if(ui::button(scanning ? "Searching..." : "Search again", ImVec2(bw, dp(42))))
+			scan_network();
+		ImGui::EndDisabled();
+		ImGui::SameLine();
 		if(ui::button("Add by address", ImVec2(bw, dp(42))))
 		{
 			manual_ = ManualHostState();
@@ -166,11 +177,11 @@ void App::draw_home()
 		if(has_tokens)
 		{
 			ImGui::BeginDisabled(psn_devices_loading_);
-			if(ui::button(psn_devices_loading_ ? "Checking your account..." : "Check my account's consoles", ImVec2(bw, dp(42))))
+			if(ui::button("Check my account", ImVec2(bw, dp(42))))
 				psn_refresh_devices();
 			ImGui::EndDisabled();
 		}
-		else if(primary_button("Sign in to PlayStation Network", ImVec2(bw, dp(42))))
+		else if(primary_button("Sign in", ImVec2(bw, dp(42))))
 		{
 			after_psn_login_ = nullptr;
 			psn_begin_sign_in();

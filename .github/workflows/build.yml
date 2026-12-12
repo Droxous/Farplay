@@ -14,7 +14,7 @@ concurrency:
 
 env:
   # Dependencies for Windows, macOS, iOS and Android come from this vcpkg revision
-  VCPKG_COMMIT: 42bb0d9e8d4cf33485afb9ee2229150f79f61a1f
+  VCPKG_COMMIT: db20020a4860fff83f4345c0f67f24eba553b7d7
 
 jobs:
   linux:
@@ -71,7 +71,6 @@ jobs:
     name: Windows x64
     runs-on: windows-latest
     env:
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
     steps:
       - uses: actions/checkout@v7
@@ -114,9 +113,11 @@ jobs:
       - name: Configure
         shell: pwsh
         run: |
+          # The Visual Studio environment points VCPKG_ROOT at its own copy
+          $env:VCPKG_ROOT = "${{ github.workspace }}\vcpkg"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\vcpkg\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             "-DPKG_CONFIG_EXECUTABLE=${{ github.workspace }}\build\vcpkg_installed\x64-windows\tools\pkgconf\pkgconf.exe" `
             "-DPYTHON_EXECUTABLE=$env:pythonLocation\python.exe"

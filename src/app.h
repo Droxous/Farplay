@@ -88,6 +88,8 @@ class App
 		void apply_settings();
 		void refresh_consoles();
 		void update_discovery_hosts();
+		void start_discovery();
+		void scan_network();
 		void mark_settings_dirty();
 		bool streaming_input() const;
 		void go_home();
@@ -183,6 +185,8 @@ class App
 		Uint64 settings_dirty_ms_ = 0;
 		Uint64 last_mouse_activity_ms_ = 0;
 		bool menu_chord_down_ = false;
+		Uint64 discovery_started_ms_ = 0;
+		bool auto_scanned_ = false;
 		std::vector<DiscoveredHost> demo_hosts_;
 		std::unique_ptr<TouchControls> demo_touch_;
 		int frame_count_ = 0;

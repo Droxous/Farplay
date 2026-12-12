@@ -48,6 +48,10 @@ class Discovery
 
 		void set_active(bool active);
 		bool active() const { return active_; }
+		// Asks every address of the local network directly, for networks and devices where
+		// broadcasts don't get through (an iPhone may not send any). Runs a few sweeps.
+		void scan_network(int sweeps = 3);
+		bool scanning() const;
 		// Addresses to ping directly, besides the broadcast
 		void set_manual_hosts(const std::vector<std::string> &hosts);
 		std::vector<DiscoveredHost> hosts();
@@ -57,6 +61,7 @@ class Discovery
 
 	private:
 		struct Service;
+		struct Scan;
 		static void hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
 		std::unique_ptr<Service> make_broadcast_service(bool ipv6);
 		std::unique_ptr<Service> make_manual_service(const std::string &host);
@@ -69,7 +74,13 @@ class Discovery
 		std::unique_ptr<Service> service_v6_;
 		std::vector<std::string> manual_hosts_;
 		std::vector<std::unique_ptr<Service>> manual_services_;
+		std::unique_ptr<Scan> scan_;
 };
+
+// Host addresses (network byte order) of an IPv4 network, without the network and
+// broadcast addresses and without own_address. Networks larger than max_hosts are
+// cut down to the /24 around own_address. Exposed for tests.
+std::vector<uint32_t> subnet_host_addresses(uint32_t own_address, uint32_t netmask, size_t max_hosts = 1022);
 
 // Regist key (ASCII hex, zero padded) as the number the wake-up packet carries. False if malformed.
 bool regist_key_to_credential(const char *regist_key, uint64_t &credential);

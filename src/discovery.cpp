@@ -6,7 +6,10 @@
 #include <chiaki/session.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <thread>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -30,13 +33,23 @@ constexpr uint64_t kPingMs = 500;
 constexpr size_t kHostsMax = 16;
 constexpr uint64_t kDropPings = 3;
 
-// IPv4 broadcast address of every usable network interface (network byte order)
-std::vector<uint32_t> broadcast_addresses()
+struct LocalNetwork
 {
-	std::vector<uint32_t> out;
-	auto add = [&out](uint32_t addr) {
-		if(addr != 0 && std::find(out.begin(), out.end(), addr) == out.end())
-			out.push_back(addr);
+	uint32_t address; // network byte order
+	uint32_t netmask;
+};
+
+// IPv4 address and netmask of every usable network interface
+std::vector<LocalNetwork> local_networks()
+{
+	std::vector<LocalNetwork> out;
+	auto add = [&out](uint32_t address, uint32_t netmask) {
+		if(address == 0 || netmask == 0)
+			return;
+		for(const auto &n : out)
+			if(n.address == address)
+				return;
+		out.push_back({address, netmask});
 	};
 #ifdef _WIN32
 	ULONG size = sizeof(IP_ADAPTER_INFO);
@@ -56,7 +69,7 @@ std::vector<uint32_t> broadcast_addresses()
 				continue;
 			if(inet_pton(AF_INET, str->IpMask.String, &mask) != 1)
 				continue;
-			add(address | ~mask);
+			add(address, mask);
 		}
 	}
 #else
@@ -65,16 +78,27 @@ std::vector<uint32_t> broadcast_addresses()
 		return out;
 	for(struct ifaddrs *cur = addrs; cur; cur = cur->ifa_next)
 	{
-		if(!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET)
+		if(!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_netmask)
 			continue;
 		if((cur->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK | IFF_BROADCAST)) != (IFF_UP | IFF_RUNNING | IFF_BROADCAST))
 			continue;
-		if(!cur->ifa_broadaddr)
-			continue;
-		add(((struct sockaddr_in *)cur->ifa_broadaddr)->sin_addr.s_addr);
+		add(((struct sockaddr_in *)cur->ifa_addr)->sin_addr.s_addr, ((struct sockaddr_in *)cur->ifa_netmask)->sin_addr.s_addr);
 	}
 	freeifaddrs(addrs);
 #endif
+	return out;
+}
+
+// IPv4 broadcast address of every usable network interface (network byte order)
+std::vector<uint32_t> broadcast_addresses()
+{
+	std::vector<uint32_t> out;
+	for(const auto &n : local_networks())
+	{
+		uint32_t b = n.address | ~n.netmask;
+		if(std::find(out.begin(), out.end(), b) == out.end())
+			out.push_back(b);
+	}
 	return out;
 }
 
@@ -123,7 +147,211 @@ struct Discovery::Service
 	}
 };
 
+// Sweeps the local network by asking each address on it directly.
+struct Discovery::Scan
+{
+	static constexpr int kTickMs = 1000;
+	static constexpr int kTicksPerSweep = 4;
+	static constexpr int kDropTicks = 4;
+
+	struct Entry
+	{
+		DiscoveredHost host;
+		uint32_t address = 0;
+		int last_tick = 0;
+	};
+
+	Discovery *owner = nullptr;
+	ChiakiDiscovery discovery{};
+	ChiakiDiscoveryThread thread{};
+	bool discovery_ok = false;
+	bool thread_ok = false;
+	std::thread sender;
+	std::mutex wait_mutex;
+	std::condition_variable wait_cv;
+	bool stop = false;                // guarded by wait_mutex
+	std::atomic<int> sweeps_left{0};
+	std::atomic<int> tick{0};
+	std::vector<Entry> entries;       // guarded by owner->mutex_
+
+	~Scan()
+	{
+		{
+			std::lock_guard<std::mutex> lock(wait_mutex);
+			stop = true;
+		}
+		wait_cv.notify_all();
+		if(sender.joinable())
+			sender.join();
+		if(thread_ok)
+			chiaki_discovery_thread_stop(&thread);
+		if(discovery_ok)
+			chiaki_discovery_fini(&discovery);
+	}
+
+	static void host_cb(ChiakiDiscoveryHost *host, void *user)
+	{
+		Scan *scan = (Scan *)user;
+		DiscoveredHost h = convert_host(host, false, std::string());
+		uint32_t address = 0;
+		if(h.addr.empty() || inet_pton(AF_INET, h.addr.c_str(), &address) != 1)
+			return;
+		bool changed = false;
+		{
+			std::lock_guard<std::mutex> lock(scan->owner->mutex_);
+			auto it = std::find_if(scan->entries.begin(), scan->entries.end(), [&](const Entry &e) { return e.address == address; });
+			if(it == scan->entries.end())
+			{
+				scan->entries.push_back({h, address, scan->tick.load()});
+				changed = true;
+			}
+			else
+			{
+				changed = it->host.state != h.state || it->host.name != h.name || it->host.running_app_name != h.running_app_name;
+				it->host = h;
+				it->last_tick = scan->tick.load();
+			}
+		}
+		if(changed && scan->owner->changed_)
+			scan->owner->changed_();
+	}
+
+	void send_to(uint32_t address)
+	{
+		static const struct { uint16_t port; const char *version; } kinds[] = {
+			{CHIAKI_DISCOVERY_PORT_PS5, CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5},
+			{CHIAKI_DISCOVERY_PORT_PS4, CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS4},
+		};
+		for(const auto &kind : kinds)
+		{
+			ChiakiDiscoveryPacket packet = {};
+			packet.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+			packet.protocol_version = (char *)kind.version;
+			char buf[256];
+			int len = chiaki_discovery_packet_fmt(buf, sizeof(buf), &packet);
+			if(len <= 0 || (size_t)len >= sizeof(buf))
+				continue;
+			struct sockaddr_in to = {};
+			to.sin_family = AF_INET;
+			to.sin_addr.s_addr = address;
+			to.sin_port = htons(kind.port);
+			// Failures are expected (addresses nobody has) and not worth a log line each
+			sendto(discovery.socket, buf, (size_t)len + 1, 0, (struct sockaddr *)&to, sizeof(to));
+		}
+	}
+
+	void run()
+	{
+		for(;;)
+		{
+			int now = ++tick;
+			std::vector<uint32_t> targets;
+			bool dropped = false;
+			{
+				std::lock_guard<std::mutex> lock(owner->mutex_);
+				size_t before = entries.size();
+				entries.erase(std::remove_if(entries.begin(), entries.end(),
+					[now](const Entry &e) { return now - e.last_tick > kDropTicks; }), entries.end());
+				dropped = entries.size() != before;
+				for(const auto &e : entries)
+					targets.push_back(e.address);
+			}
+			if(dropped && owner->changed_)
+				owner->changed_();
+
+			bool sweep = sweeps_left > 0 && (now - 1) % kTicksPerSweep == 0;
+			if(sweep)
+			{
+				sweeps_left--;
+				for(const auto &n : local_networks())
+				{
+					if(!is_local_address_v4(n.address))
+						continue;
+					for(uint32_t a : subnet_host_addresses(n.address, n.netmask))
+						if(std::find(targets.begin(), targets.end(), a) == targets.end())
+							targets.push_back(a);
+				}
+			}
+			size_t sent = 0;
+			for(uint32_t a : targets)
+			{
+				send_to(a);
+				// Spread a sweep out a little rather than sending it in one burst
+				if(++sent % 16 == 0)
+				{
+					std::unique_lock<std::mutex> lock(wait_mutex);
+					if(wait_cv.wait_for(lock, std::chrono::milliseconds(4), [this] { return stop; }))
+						return;
+				}
+			}
+			std::unique_lock<std::mutex> lock(wait_mutex);
+			if(wait_cv.wait_for(lock, std::chrono::milliseconds(kTickMs), [this] { return stop; }))
+				return;
+		}
+	}
+
+	static bool is_local_address_v4(uint32_t address)
+	{
+		char text[INET_ADDRSTRLEN] = {0};
+		if(!inet_ntop(AF_INET, &address, text, sizeof(text)))
+			return false;
+		return is_local_address(text);
+	}
+};
+
+std::vector<uint32_t> subnet_host_addresses(uint32_t own_address, uint32_t netmask, size_t max_hosts)
+{
+	std::vector<uint32_t> out;
+	uint32_t own = ntohl(own_address);
+	uint32_t mask = ntohl(netmask);
+	if(mask == 0xffffffffu || mask == 0)
+		return out;
+	uint32_t host_bits = ~mask;
+	// Too big to sweep: stay in our own corner of it
+	if((size_t)host_bits - 1 > max_hosts)
+	{
+		mask = 0xffffff00u;
+		host_bits = 0xffu;
+	}
+	uint32_t network = own & mask;
+	for(uint32_t h = 1; h < host_bits; h++)
+	{
+		uint32_t a = network | h;
+		if(a != own)
+			out.push_back(htonl(a));
+	}
+	return out;
+}
+
 Discovery::Discovery(ChangedCallback changed) : changed_(std::move(changed)) {}
+
+void Discovery::scan_network(int sweeps)
+{
+	if(!active_)
+		return;
+	if(scan_)
+	{
+		scan_->sweeps_left = sweeps;
+		return;
+	}
+	auto scan = std::make_unique<Scan>();
+	scan->owner = this;
+	if(chiaki_discovery_init(&scan->discovery, app_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
+		return;
+	scan->discovery_ok = true;
+	if(chiaki_discovery_thread_start(&scan->thread, &scan->discovery, Scan::host_cb, scan.get()) != CHIAKI_ERR_SUCCESS)
+		return;
+	scan->thread_ok = true;
+	scan->sweeps_left = sweeps;
+	Scan *raw = scan.get();
+	scan->sender = std::thread([raw] { raw->run(); });
+	scan_ = std::move(scan);
+}
+
+bool Discovery::scanning() const
+{
+	return scan_ && scan_->sweeps_left > 0;
+}
 
 Discovery::~Discovery()
 {
@@ -261,6 +489,7 @@ void Discovery::set_active(bool active)
 		service_v4_.reset();
 		service_v6_.reset();
 		manual_services_.clear();
+		scan_.reset();
 	}
 }
 
@@ -324,6 +553,9 @@ std::vector<DiscoveredHost> Discovery::hosts()
 	for(const auto &s : manual_services_)
 		for(const auto &h : s->hosts)
 			add(h);
+	if(scan_)
+		for(const auto &e : scan_->entries)
+			add(e.host);
 	return out;
 }
 

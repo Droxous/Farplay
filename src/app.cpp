@@ -431,7 +431,7 @@ bool App::init(int argc, char **argv)
 	else
 	{
 		update_discovery_hosts();
-		discovery_->set_active(true);
+		start_discovery();
 		if(settings.psn_signed_in() && !settings.psn_refresh_token.empty())
 			psn_refresh_devices();
 	}
@@ -524,6 +524,29 @@ void App::update_discovery_hosts()
 		if(!r.last_address.empty())
 			hosts.push_back(r.last_address);
 	discovery_->set_manual_hosts(hosts);
+}
+
+void App::start_discovery()
+{
+	if(!discovery_ || !demo_mode_.empty())
+		return;
+	discovery_->set_active(true);
+	discovery_started_ms_ = SDL_GetTicks();
+	auto_scanned_ = false;
+}
+
+void App::scan_network()
+{
+	if(!discovery_ || !discovery_->active())
+		return;
+	// An iPhone first has to ask its user for access to the local network, which takes them a while
+#if defined(SDL_PLATFORM_IOS)
+	discovery_->scan_network(15);
+#else
+	discovery_->scan_network(3);
+#endif
+	auto_scanned_ = true;
+	request_redraw();
 }
 
 ConsoleEntry *App::find_console(const std::string &key)
@@ -883,8 +906,7 @@ void App::end_session()
 			set_fullscreen(false);
 	}
 	SDL_ShowCursor();
-	if(discovery_ && demo_mode_.empty())
-		discovery_->set_active(true);
+	start_discovery();
 	consoles_dirty_ = true;
 	request_redraw();
 }
@@ -1329,6 +1351,8 @@ void App::handle_event(const SDL_Event &event)
 		case SDL_EVENT_DID_ENTER_FOREGROUND:
 			background_ = false;
 			consoles_dirty_ = true;
+			auto_scanned_ = false;
+			discovery_started_ms_ = SDL_GetTicks();
 			break;
 		case SDL_EVENT_WINDOW_RESIZED:
 			if(window_ && !is_mobile_platform() && !(SDL_GetWindowFlags(window_) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)))
@@ -1497,6 +1521,22 @@ bool App::iterate()
 
 	if(settings_dirty_ && now - settings_dirty_ms_ > kSettingsSaveDelayMs)
 		save_settings();
+
+	// Where broadcasts find nothing (some networks drop them, iPhones may not send them),
+	// ask the addresses of the local network one by one
+	if(!auto_scanned_ && screen_ == Screen::Home && discovery_ && discovery_->active() && !background_)
+	{
+#if defined(SDL_PLATFORM_IOS)
+		const Uint64 wait_ms = 300;
+#else
+		const Uint64 wait_ms = 4000;
+#endif
+		bool any_found = std::any_of(consoles_.begin(), consoles_.end(), [](const ConsoleEntry &c) { return c.discovered; });
+		if(any_found)
+			auto_scanned_ = true;
+		else if(now - discovery_started_ms_ > wait_ms)
+			scan_network();
+	}
 
 	// Periodically look for changes in the account's consoles while the home screen is up
 	if(screen_ == Screen::Home && !session_ && demo_mode_.empty() && settings.psn_signed_in()
