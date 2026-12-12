@@ -15,8 +15,14 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <map>
 #include <cstring>
 #include <thread>
+
+extern "C" {
+extern const unsigned char icon_png[];
+extern const size_t icon_png_size;
+}
 
 #ifndef FARPLAY_VERSION
 #define FARPLAY_VERSION "dev"
@@ -100,10 +106,19 @@ std::vector<ConsoleEntry> merge_consoles(const std::vector<DiscoveredHost> &disc
 				return &e;
 		return nullptr;
 	};
+	// Which entry answered at each typed-in address
+	std::map<std::string, size_t> by_manual_address;
 
 	for(const auto &h : discovered)
 	{
-		if(ConsoleEntry *e = h.mac_valid ? find_by_mac(h.mac) : nullptr)
+		ConsoleEntry *e = h.mac_valid ? find_by_mac(h.mac) : nullptr;
+		if(!e && !h.mac_valid)
+		{
+			for(auto &c : out)
+				if(c.discovered && !c.has_mac && c.host.addr == h.addr)
+					e = &c;
+		}
+		if(e)
 		{
 			// Seen twice (e.g. by broadcast and at a typed-in address): keep the more useful answer
 			bool better = (h.state == CHIAKI_DISCOVERY_HOST_STATE_READY && !e->ready()) || (e->host.manual && !h.manual && h.state == e->host.state);
@@ -112,17 +127,22 @@ std::vector<ConsoleEntry> merge_consoles(const std::vector<DiscoveredHost> &disc
 				e->host = h;
 				e->address = h.addr;
 			}
-			continue;
 		}
-		ConsoleEntry e;
-		e.name = h.name.empty() ? h.addr : h.name;
-		e.ps5 = h.ps5;
-		e.discovered = true;
-		e.host = h;
-		e.has_mac = h.mac_valid;
-		e.mac = h.mac;
-		e.address = h.addr;
-		out.push_back(std::move(e));
+		else
+		{
+			ConsoleEntry n;
+			n.name = h.name.empty() ? h.addr : h.name;
+			n.ps5 = h.ps5;
+			n.discovered = true;
+			n.host = h;
+			n.has_mac = h.mac_valid;
+			n.mac = h.mac;
+			n.address = h.addr;
+			out.push_back(std::move(n));
+			e = &out.back();
+		}
+		if(!h.manual_host.empty())
+			by_manual_address[h.manual_host] = (size_t)(e - out.data());
 	}
 
 	for(const auto &r : settings.registered_hosts)
@@ -155,9 +175,15 @@ std::vector<ConsoleEntry> merge_consoles(const std::vector<DiscoveredHost> &disc
 		}
 		if(!e)
 		{
+			auto it = by_manual_address.find(m.address);
+			if(it != by_manual_address.end())
+				e = &out[it->second];
+		}
+		if(!e)
+		{
 			for(auto &c : out)
 			{
-				if(c.discovered && (c.host.manual_host == m.address || c.host.addr == m.address))
+				if(c.discovered && c.host.addr == m.address)
 				{
 					e = &c;
 					break;
@@ -322,6 +348,8 @@ bool App::init(int argc, char **argv)
 			if(sscanf(size.c_str(), "%dx%d", &window_w, &window_h) != 2)
 				window_w = window_h = 0;
 		}
+		else if(arg == "--connect")
+			auto_connect_ = next();
 		else if(arg == "--headless")
 			headless_ = true;
 		else if(arg == "--verbose")
@@ -387,7 +415,17 @@ bool App::init(int argc, char **argv)
 		return false;
 	}
 	if(!mobile)
+	{
 		SDL_SetWindowMinimumSize(window_, 640, 360);
+#if !defined(SDL_PLATFORM_APPLE)
+		// Apple platforms take the icon from the app bundle
+		if(SDL_Surface *icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_png, icon_png_size), true))
+		{
+			SDL_SetWindowIcon(window_, icon);
+			SDL_DestroySurface(icon);
+		}
+#endif
+	}
 
 	renderer_ = SDL_CreateRenderer(window_, nullptr);
 	if(!renderer_)
@@ -712,8 +750,9 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn)
 	{
 		flow_.phase = ConnectPhase::RefreshingToken;
 		flow_.status = "Signing in to PlayStation Network...";
-		psn_with_token([this](bool ok) {
-			if(flow_.phase != ConnectPhase::RefreshingToken)
+		psn_with_token([this, generation = ++flow_generation_](bool ok) {
+			// An answer for an attempt that was given up in the meantime is not for the current one
+			if(generation != flow_generation_ || flow_.phase != ConnectPhase::RefreshingToken)
 				return;
 			if(flow_cancelled_)
 			{
@@ -793,6 +832,9 @@ void App::begin_psn_session()
 	}
 	else
 		params.auto_regist = true;
+	flow_.linking = params.auto_regist;
+	flow_.linked = false;
+	params.port_guessing = settings.port_guessing;
 	params.video = settings.video_remote;
 	start_session(params);
 }
@@ -857,6 +899,7 @@ void App::start_session(const StreamSession::Params &params)
 		flow_.console.registered = true;
 		flow_.console.has_mac = true;
 		flow_.console.mac = h.mac;
+		flow_.linked = true;
 		save_settings();
 		consoles_dirty_ = true;
 		LOGI("Linked with %s through PlayStation Network", h.nickname.c_str());
@@ -915,10 +958,35 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 {
 	bool was_connected = session_connected_once_;
 	bool psn = flow_.psn;
-	LOGI("Session ended: %s%s%s", chiaki_quit_reason_string(reason), message.empty() ? "" : " - ", message.c_str());
+	// The session logs the reason itself; this adds which attempt it was
+	LOGI("Attempt %d ended (%s)", flow_.attempts, error ? "failed" : "finished");
 
 	Uint64 now = SDL_GetTicks();
-	if(error && !was_connected && !flow_cancelled_ && quit_reason_is_retryable(reason)
+	if(flow_.linking && !flow_cancelled_)
+	{
+		flow_.linking = false;
+		if(flow_.linked)
+		{
+			// Paired through PSN. That session is over by design: now start the one that streams.
+			pending_session_delete_ = true;
+			flow_.phase = ConnectPhase::Retrying;
+			flow_.phase_started_ms = now;
+			flow_.started_ms = now;
+			flow_.attempts = 0;
+			flow_.status = "Starting the stream...";
+			request_redraw();
+			return;
+		}
+		if(!error)
+		{
+			end_session();
+			show_message("Couldn't connect", describe_quit_reason(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED, std::string(), true));
+			return;
+		}
+	}
+	// Connections through PSN are not retried blindly: each attempt wakes the console and
+	// negotiates a route again, and a failure there rarely goes away by itself
+	if(error && !was_connected && !flow_cancelled_ && !psn && quit_reason_is_retryable(reason)
 		&& flow_.attempts < kMaxAttempts && now - flow_.started_ms < kRetryWindowMs)
 	{
 		pending_session_delete_ = true;
@@ -1221,7 +1289,8 @@ void App::psn_refresh_devices()
 
 void App::begin_pairing(const ConsoleEntry &console)
 {
-	if(registration_ && registration_->running())
+	// A pairing attempt that is still talking to a console has to finish (or be cancelled) first
+	if(pair_.busy)
 		return;
 	pair_ = PairState();
 	pair_.console = console;
@@ -1340,11 +1409,13 @@ void App::handle_event(const SDL_Event &event)
 		case SDL_EVENT_WILL_ENTER_BACKGROUND:
 			// Phones suspend apps in the background; end the stream properly while we still can
 			background_ = true;
-			if(session_)
+			if(session_ && !pending_session_delete_)
 			{
 				flow_cancelled_ = true;
 				session_->stop();
 			}
+			else if(flow_.phase != ConnectPhase::Idle)
+				cancel_connect(); // waking, waiting or signing in: nothing would continue it in the background
 			if(settings_dirty_)
 				save_settings();
 			return;
@@ -1472,6 +1543,10 @@ void App::handle_event(const SDL_Event &event)
 				}
 				else if(screen_ == Screen::Connecting)
 					cancel_connect();
+#if defined(SDL_PLATFORM_ANDROID)
+				else if(screen_ == Screen::Home && sc == SDL_SCANCODE_AC_BACK)
+					SDL_SendAndroidBackButton(); // nothing left to go back to: let the system leave the app
+#endif
 			}
 			else if(screen_ == Screen::Stream && stream_menu_open_ && (sc == SDL_SCANCODE_F1 || (sc == SDL_SCANCODE_M && (event.key.mod & SDL_KMOD_CTRL))))
 				stream_menu_open_ = false;
@@ -1524,6 +1599,34 @@ bool App::iterate()
 
 	// Where broadcasts find nothing (some networks drop them, iPhones may not send them),
 	// ask the addresses of the local network one by one
+	if(!auto_connect_.empty() && screen_ == Screen::Home && !session_ && flow_.phase == ConnectPhase::Idle
+		&& dialog_ == Dialog::None && demo_mode_.empty())
+	{
+		// Started with --connect: go straight to the console once it has had a moment to answer
+		std::string wanted = to_lower(auto_connect_);
+		const ConsoleEntry *match = nullptr;
+		for(const auto &c : consoles_)
+		{
+			if(to_lower(c.name) == wanted || c.address == auto_connect_ || c.manual_address == auto_connect_)
+			{
+				match = &c;
+				break;
+			}
+		}
+		Uint64 waited = now - discovery_started_ms_;
+		if(match && (match->discovered || waited > 4000))
+		{
+			ConsoleEntry target = *match;
+			auto_connect_.clear();
+			connect_to(target, false);
+		}
+		else if(!match && waited > 10000)
+		{
+			show_message("Console not found", "No console called \"" + auto_connect_ + "\" is known. Pair with it first, or check the name.");
+			auto_connect_.clear();
+		}
+	}
+
 	if(!auto_scanned_ && screen_ == Screen::Home && discovery_ && discovery_->active() && !background_)
 	{
 #if defined(SDL_PLATFORM_IOS)

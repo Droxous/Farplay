@@ -1,1 +1,167 @@
-# Playstation-Remote-Play
+# Farplay
+
+A free Remote Play client for PlayStation 5 and PlayStation 4: play your console from a Windows, Linux or macOS computer, an Android phone or tablet, or an iPhone or iPad, at home or over the internet.
+
+Farplay is one code base for all of these. The streaming protocol comes from the open-source [chiaki-ng](https://github.com/streetpea/chiaki-ng) library; the app around it (interface, input, video, audio) is written in C++ with SDL3, Dear ImGui and FFmpeg.
+
+> **Status: early.** The app builds and its interface, settings, discovery and input code are covered by automated tests, but streaming has to be proven on real consoles. Expect rough edges and please report them.
+
+This project is not affiliated with or endorsed by Sony Interactive Entertainment.
+
+## What it does
+
+- Finds consoles on your network by itself, also on networks that block broadcasts; consoles elsewhere can be added by address
+- Pairs with the 8-digit code from the console, wakes the console from rest mode and connects with one click or tap
+- Play over the internet through your PlayStation Network account, without forwarding ports
+- 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away
+- Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
+- DualSense and DualShock 4 support: touchpad, motion sensors, rumble, and on PS5 adaptive triggers and haptic feedback; any other controller SDL knows works too
+- Keyboard and mouse as a controller, with keys you can rebind
+- On-screen controls for touch screens, with adjustable size and opacity; the phone's own motion sensors can stand in for the controller's
+- Microphone for voice chat
+- Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
+
+## Getting the app
+
+Builds for every platform are produced by GitHub Actions on each change. Open the repository's **Actions** tab, pick the latest successful **Build** run and download the artifact for your device:
+
+| Artifact | For |
+| --- | --- |
+| `Farplay-windows-x64` | Windows 10/11, 64 bit |
+| `Farplay-android-arm64` | Android 9 or newer (phones, tablets, Android TV) |
+| `Farplay-ios` | iPhone and iPad, iOS/iPadOS 15 or newer (unsigned, see below) |
+| `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon |
+| `Farplay-linux-x64` | Linux, 64 bit (built on Ubuntu 24.04) |
+
+### Windows
+
+Unzip the download anywhere and run `Farplay.exe`. Windows may warn that the app is from an unknown publisher the first time (More info > Run anyway), and will ask whether to let it through the firewall: allow it on private networks, otherwise consoles can't be found.
+
+### Android
+
+Copy `Farplay-android-arm64.apk` to the device and open it; Android asks once for permission to install apps from that source. Updates install over the previous version and keep your settings.
+
+### iPhone and iPad (from a Windows PC, no Mac needed)
+
+Apple only lets apps run that are signed for your device, so the `.ipa` has to be signed with your own Apple ID while it is installed. Two free tools do this from Windows:
+
+- **[Sideloadly](https://sideloadly.io/)**: install iTunes and iCloud for Windows from Apple's website (not the Microsoft Store versions), connect the device by USB, drag `Farplay-ios.ipa` into Sideloadly, enter your Apple ID and press Start.
+- **[AltStore](https://altstore.io/)**: installs a small store app on the device, which can then install the `.ipa` and re-sign it over Wi-Fi.
+
+Afterwards, on the device:
+
+1. Settings > General > VPN & Device Management: trust your Apple ID as a developer.
+2. Settings > Privacy & Security > Developer Mode: switch it on (iOS 16 and newer; the device restarts).
+3. Start Farplay and allow **Local Network** access when asked. Without it the app can't see your console (Settings > Privacy & Security > Local Network if you need to change it later).
+
+With a free Apple ID the signature lasts 7 days; install again (or let AltStore refresh it) to renew. Your settings and paired consoles are kept as long as you don't delete the app.
+
+### macOS
+
+Unzip and move `Farplay.app` to Applications. The app isn't notarised: the first time, right-click it and choose Open, or allow it under System Settings > Privacy & Security.
+
+### Linux
+
+Unpack and run `./Farplay`. It needs FFmpeg 6 (libavcodec 60), Opus, OpenSSL 3, json-c, miniupnpc and libevent from your distribution, as on Ubuntu 24.04. On other distributions, build from source.
+
+## First steps
+
+1. **Prepare the console.** On a PS5: Settings > System > Remote Play > Enable Remote Play. To be able to wake it: Settings > System > Power Saving > Features Available in Rest Mode > Stay Connected to the Internet and Enable Turning on PS5 from Network. (PS4: Settings > Remote Play Connection Settings, and Power Save Settings > Set Features Available in Rest Mode.)
+2. **Sign in to PlayStation Network** in Farplay. The app opens Sony's sign-in page in your browser; after signing in you land on an almost empty page. Copy that page's address and return to Farplay, which picks it up from the clipboard. Your password is only ever typed into Sony's website.
+3. **Pair.** Select your console in Farplay, then on the PS5 open Settings > System > Remote Play > Link Device and type the 8 digits shown there into Farplay.
+4. **Play.** Select the console. If it is in rest mode, Farplay wakes it first.
+
+Away from home, sign-in is all it takes: consoles of your account appear in the list and connect over the internet. Use a wired connection for the console if you can; it matters more than anything else for stream quality.
+
+## Controls
+
+On a touch screen the on-screen controller appears by itself when no gamepad is connected. Touching the picture acts on the console's touchpad. Three fingers on the screen, or the Menu button at the top, open the stream menu.
+
+With a controller, L1 + R1 + L3 + R3 together open the stream menu.
+
+Keyboard, by default (rebind in Settings > Controller):
+
+| Key | Button | Key | Button |
+| --- | --- | --- | --- |
+| Enter | Cross | Backspace | Circle |
+| \\ | Square | C | Triangle |
+| Arrow keys | D-pad | W A S D | Left stick |
+| I J K L | Right stick | 2 / 3 | L1 / R1 |
+| 1 / 4 | L2 / R2 | 5 / 6 | L3 / R3 |
+| O | Options | F | Create |
+| T | Touchpad click | Esc | PS button |
+
+The mouse moves a finger on the touchpad while its left button is held; the other buttons click the touchpad.
+
+| Shortcut | Action |
+| --- | --- |
+| F1 or Ctrl+M | Stream menu |
+| F11 or Alt+Enter | Fullscreen |
+| Ctrl+S | Statistics |
+| Ctrl+Q | Disconnect |
+
+## If something doesn't work
+
+- **The console isn't found.** Press "Search again", which asks every address on your network directly. Check that the device is on the same network as the console (not a guest network), that Remote Play is enabled on the console, and on iPhone/iPad that Local Network access is allowed. You can always add the console by its IP address.
+- **Pairing fails.** The account signed in to Farplay has to be the one signed in on the console, and the 8-digit code is only valid while the console shows it.
+- **It won't connect away from home.** Phone hotspots and some mobile networks change the ports of outgoing connections. Turn on Settings > General > "Try harder over the internet" and try again; connecting takes a little longer with it.
+- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss points at the network, dropped frames at the device.
+- **Anything else.** Settings > General > Show log has the details; include it when reporting a problem (it never contains your password, but remove your console's name if you prefer).
+
+## Building from source
+
+Get the source with its submodules:
+
+```sh
+git clone https://github.com/droxous/playstation-remote-play.git
+cd playstation-remote-play
+git submodule update --init third_party/chiaki-ng
+git -C third_party/chiaki-ng submodule update --init third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+```
+
+Everywhere you need CMake 3.24 or newer, Ninja, Python 3 with the `protobuf` package, and `protoc`. SDL3, Dear ImGui and the JSON library are downloaded by CMake. The exact commands CI runs for each platform are in [.github/workflows/build.yml](.github/workflows/build.yml).
+
+**Linux** (Ubuntu 24.04 package names):
+
+```sh
+sudo apt install build-essential cmake ninja-build pkg-config protobuf-compiler python3-protobuf \
+  libavcodec-dev libavutil-dev libswscale-dev libopus-dev libjson-c-dev libminiupnpc-dev libevent-dev libssl-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+  libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev libdrm-dev libgbm-dev \
+  libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build
+./build/Farplay
+```
+
+**Windows, macOS, iOS and Android** take their libraries from [vcpkg](https://github.com/microsoft/vcpkg) (the manifest is `vcpkg.json`; CI pins the vcpkg revision in the workflow file). Point CMake at vcpkg's toolchain file:
+
+```sh
+# Windows, from a "x64 Native Tools" prompt with clang-cl
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
+  -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows
+
+# macOS
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+  -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_TARGET_TRIPLET=arm64-osx -DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets
+
+# iOS (unsigned; open build/Farplay.xcodeproj in Xcode to run on a device with your own team)
+cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+  -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_TARGET_TRIPLET=arm64-ios -DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets -DFARPLAY_BUILD_TESTS=OFF
+
+# Android: needs ANDROID_HOME, ANDROID_NDK_HOME (r27 or newer) and VCPKG_ROOT
+cd platform/android && ./gradlew assembleRelease
+```
+
+`Farplay --connect "name or address"` starts and connects to that (already paired) console right away, which is handy for a desktop shortcut.
+
+Useful when working on the interface: `Farplay --demo home` (also `settings`, `pair`, `stream`, `stream-touch`, ...) shows a screen with made-up data and no console, and `--screenshot file.png` saves it and exits.
+
+## Licence
+
+Farplay is free software under the GNU Affero General Public License, version 3, with the same OpenSSL linking exception as chiaki-ng; see [LICENSE](LICENSE). The libraries and assets it uses and their licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+"PlayStation", "PS5", "PS4", "DualSense" and "DUALSHOCK" are trademarks of Sony Interactive Entertainment Inc.

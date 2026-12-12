@@ -16,6 +16,14 @@ option(FARPLAY_FETCH_SDL "Download and build SDL3 instead of using an installed 
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FetchContent)
+
+if(VCPKG_TOOLCHAIN AND NOT PKG_CONFIG_EXECUTABLE)
+	# Use the pkgconf vcpkg built for this machine: it only looks at vcpkg's libraries,
+	# which is what cross builds (and Windows, which has no pkg-config) need
+	find_program(PKG_CONFIG_EXECUTABLE NAMES pkgconf
+		PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_HOST_TRIPLET}/tools/pkgconf"
+		NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+endif()
 set(FETCHCONTENT_QUIET OFF)
 
 # ---------------------------------------------------------------------------
@@ -121,6 +129,12 @@ else()
 	target_link_directories(farplay_ffmpeg INTERFACE ${FFMPEG_LIBRARY_DIRS})
 	target_link_libraries(farplay_ffmpeg INTERFACE ${FFMPEG_LIBRARIES})
 endif()
+if(APPLE)
+	# What a static FFmpeg with VideoToolbox needs from the system
+	target_link_libraries(farplay_ffmpeg INTERFACE
+		"-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo"
+		"-framework CoreFoundation" "-framework Security")
+endif()
 
 # ---------------------------------------------------------------------------
 # Embedded assets
@@ -138,6 +152,7 @@ endfunction()
 set(EMBEDDED_SOURCES)
 farplay_embed(EMBEDDED_SOURCES font_inter_regular "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Regular.otf")
 farplay_embed(EMBEDDED_SOURCES font_inter_semibold "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.otf")
+farplay_embed(EMBEDDED_SOURCES icon_png "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon/farplay-256.png")
 
 # Phones have no certificate file OpenSSL could read, so the app carries Mozilla's list
 if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -210,10 +225,14 @@ elseif(APPLE)
 	add_executable(farplay MACOSX_BUNDLE src/main.cpp)
 	if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 		set(FARPLAY_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/Info.plist.in")
-		target_sources(farplay PRIVATE platform/ios/LaunchScreen.storyboard)
-		set_source_files_properties(platform/ios/LaunchScreen.storyboard PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+		target_sources(farplay PRIVATE platform/ios/LaunchScreen.storyboard platform/ios/Assets.xcassets)
+		set_source_files_properties(platform/ios/LaunchScreen.storyboard platform/ios/Assets.xcassets
+			PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+		set_target_properties(farplay PROPERTIES XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon")
 	else()
 		set(FARPLAY_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/Info.plist.in")
+		target_sources(farplay PRIVATE platform/macos/Farplay.icns)
+		set_source_files_properties(platform/macos/Farplay.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 	endif()
 	set_target_properties(farplay PROPERTIES
 		OUTPUT_NAME Farplay
@@ -231,6 +250,9 @@ elseif(APPLE)
 else()
 	if(WIN32)
 		add_executable(farplay WIN32 src/main.cpp platform/windows/farplay.rc)
+		# So the resource compiler finds the icon next to the script
+		set_source_files_properties(platform/windows/farplay.rc PROPERTIES
+			INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows")
 	else()
 		add_executable(farplay src/main.cpp)
 	endif()

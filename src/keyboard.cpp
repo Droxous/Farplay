@@ -87,6 +87,16 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 					mouse_touch_id_ = -1;
 					return true;
 				}
+				if(event.button.down && mouse_touch_id_ < 0 && video_rect.w > 0 && video_rect.h > 0)
+				{
+					// The finger goes down where the pointer is, also when it doesn't move afterwards
+					float max_x = ps5_touchpad_ ? 1919.0f : 1920.0f;
+					float max_y = ps5_touchpad_ ? 1079.0f : 942.0f;
+					float nx = SDL_clamp((event.button.x - video_rect.x) / video_rect.w, 0.0f, 1.0f);
+					float ny = SDL_clamp((event.button.y - video_rect.y) / video_rect.h, 0.0f, 1.0f);
+					mouse_touch_id_ = chiaki_controller_state_start_touch(&state_, (uint16_t)(nx * max_x), (uint16_t)(ny * max_y));
+					return mouse_touch_id_ >= 0;
+				}
 				return false;
 			}
 			// Any other button clicks the touchpad

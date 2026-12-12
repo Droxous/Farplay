@@ -292,7 +292,7 @@ std::string Settings::to_json() const
 		{"disconnect_action", (int)disconnect_action},
 		{"wake_on_connect", wake_on_connect},
 		{"verbose_log", verbose_log},
-		{"allow_port_guessing", allow_port_guessing},
+		{"port_guessing", port_guessing},
 	};
 	j["window"] = {{"width", window_width}, {"height", window_height}};
 
@@ -401,7 +401,7 @@ bool Settings::from_json(const std::string &text)
 		get_enum(*it, "disconnect_action", disconnect_action, 2);
 		get(*it, "wake_on_connect", wake_on_connect);
 		get(*it, "verbose_log", verbose_log);
-		get(*it, "allow_port_guessing", allow_port_guessing);
+		get(*it, "port_guessing", port_guessing);
 	}
 	if(auto it = j.find("window"); it != j.end() && it->is_object())
 	{

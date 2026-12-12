@@ -136,6 +136,13 @@ void App::draw_stats_overlay()
 	ImVec2 ts = ImGui::CalcTextSize(text);
 	ImVec2 pos(safe_min_.x + dp(12), safe_min_.y + dp(12));
 	ImVec2 pad(dp(10), dp(8));
+	const TouchControls *touch = session_ ? &session_->touch() : demo_touch_.get();
+	if(touch && touch->visible())
+	{
+		// The corners belong to the shoulder buttons: go below the menu button instead
+		pos.x = ImGui::GetIO().DisplaySize.x * 0.5f - ts.x * 0.5f - pad.x;
+		pos.y = safe_min_.y + dp(64);
+	}
 	dl->AddRectFilled(pos, ImVec2(pos.x + ts.x + pad.x * 2, pos.y + ts.y + pad.y * 2), IM_COL32(0, 0, 0, 170), dp(8));
 	dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), IM_COL32(235, 238, 242, 255), text);
 	ImGui::PopFont();

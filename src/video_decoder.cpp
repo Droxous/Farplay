@@ -4,6 +4,8 @@
 
 #include <SDL3/SDL.h>
 
+#include <cstring>
+
 extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/pixdesc.h>
@@ -59,6 +61,8 @@ bool VideoDecoder::init(const Config &config, std::string &error)
 {
 	shutdown();
 	config_ = config;
+	header_.clear();
+	header_size_ = 0;
 #ifdef __ANDROID__
 	// FFmpeg reaches MediaCodec through Java and needs the VM for that
 	if(JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv())
@@ -270,11 +274,69 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 	return ((VideoDecoder *)user)->push_sample(buf, buf_size);
 }
 
+// Whether a sample starts with parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS)
+static bool starts_with_parameter_sets(const uint8_t *buf, size_t size, bool hevc)
+{
+	for(size_t i = 0; i + 3 < size && i < 8; i++)
+	{
+		if(buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+		{
+			uint8_t nal = buf[i + 3];
+			if(hevc)
+			{
+				int type = (nal >> 1) & 0x3f;
+				return type >= 32 && type <= 34;
+			}
+			int type = nal & 0x1f;
+			return type == 7 || type == 8;
+		}
+	}
+	return false;
+}
+
+// Whether a sample has coded picture data (a slice) in it
+static bool contains_picture(const uint8_t *buf, size_t size, bool hevc)
+{
+	for(size_t i = 0; i + 3 < size; i++)
+	{
+		if(buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1)
+			continue;
+		uint8_t nal = buf[i + 3];
+		if(hevc)
+		{
+			if(((nal >> 1) & 0x3f) < 32)
+				return true;
+		}
+		else
+		{
+			int type = nal & 0x1f;
+			if(type >= 1 && type <= 5)
+				return true;
+		}
+		i += 3;
+	}
+	return false;
+}
+
 bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if(!ctx_ || !packet_)
 		return false;
+	// The console sends the parameter sets on their own, once per stream profile
+	if(buf_size <= 4096 && starts_with_parameter_sets(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
+	{
+		header_.assign(buf_size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+		memcpy(header_.data(), buf, buf_size);
+		header_size_ = buf_size;
+		if(!contains_picture(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
+		{
+			// Nothing to show yet. The H.264 decoder keeps the parameter sets but answers
+			// "no frame" to a packet without a picture, which is not a failure here.
+			decode_locked(header_.data(), header_size_, true);
+			return true;
+		}
+	}
 	bool ok = decode_locked(buf, buf_size);
 	if(ok)
 	{
@@ -286,16 +348,20 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size)
 	if(hardware_active_ && consecutive_errors_ >= kHardwareErrorLimit)
 	{
 		// The GPU decoder opened but can't actually decode this stream. Reporting the
-		// failure makes the console send a fresh keyframe for the software decoder.
+		// failure makes the console send a fresh keyframe for the software decoder,
+		// which first needs the parameter sets the old decoder was given.
 		LOGW("Hardware decoding keeps failing, switching to software decoding");
 		std::string error;
 		if(!open(false, error))
 			LOGE("Software decoder could not be started: %s", error.c_str());
+		else if(header_size_ > 0)
+			decode_locked(header_.data(), header_size_, true);
+		consecutive_errors_ = 0;
 	}
 	return false;
 }
 
-bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size)
+bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only)
 {
 	Uint64 start = SDL_GetPerformanceCounter();
 	packet_->data = buf;
@@ -317,7 +383,8 @@ bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size)
 	packet_->size = 0;
 	if(r < 0)
 	{
-		LOGW("Video decoder rejected a frame: %s", av_error(r).c_str());
+		if(!header_only)
+			LOGW("Video decoder rejected a frame: %s", av_error(r).c_str());
 		return false;
 	}
 

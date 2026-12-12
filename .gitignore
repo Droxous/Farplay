@@ -12,3 +12,6 @@
 /platform/android/app/build/
 /platform/android/app/.cxx/
 /platform/android/local.properties
+
+/platform/android/.sdl/
+/platform/android/.vcpkg_installed/

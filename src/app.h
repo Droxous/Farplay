@@ -198,6 +198,8 @@ class App
 		std::string screenshot_path_;
 		int screenshot_after_frames_ = 0;
 		std::string demo_mode_;
+		// Console (name or address) to connect to right after starting, from --connect
+		std::string auto_connect_;
 
 		ImFont *font_regular_ = nullptr;
 		ImFont *font_bold_ = nullptr;
@@ -241,11 +243,16 @@ class App
 			Uint64 ready_since_ms = 0;
 			Uint64 cancel_ms = 0;
 			int attempts = 0;
+			// Linking with a console through PSN is a session of its own that ends once the
+			// console is paired; the stream then needs a second one
+			bool linking = false;
+			bool linked = false;
 			std::string status;
 		};
 		ConnectFlow flow_;
 		bool session_connected_once_ = false;
 		bool flow_cancelled_ = false;
+		unsigned flow_generation_ = 0;
 		std::function<void()> after_psn_login_;
 		bool pending_session_delete_ = false;
 		bool stream_menu_open_ = false;

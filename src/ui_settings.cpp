@@ -331,6 +331,7 @@ void App::draw_settings()
 			if(begin_rows("behaviour"))
 			{
 				changed |= toggle_row("Wake the console when connecting", "Without asking first when it is in rest mode.", &settings.wake_on_connect);
+				changed |= toggle_row("Try harder over the internet", "Tries many more ports when connecting away from home. Helps on phone hotspots and some mobile networks; connecting takes longer.", &settings.port_guessing);
 				row("When closing a stream", "What happens to the console when the window is closed or the disconnect shortcut is used.");
 				changed |= choice<DisconnectAction>("##disconnect", settings.disconnect_action,
 					{{DisconnectAction::Ask, "Ask"}, {DisconnectAction::StayOn, "Leave the console on"}, {DisconnectAction::Sleep, "Put the console in rest mode"}});

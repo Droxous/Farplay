@@ -41,6 +41,7 @@ class StreamSession
 			std::string psn_token;      // access token
 			std::string account_id_b64;
 			bool auto_regist = false;   // console isn't paired yet: pair through PSN first
+			bool port_guessing = false; // try many ports when the router rewrites them
 			VideoSettings video;
 		};
 
@@ -159,6 +160,8 @@ class StreamSession
 		bool audio_ready_ = false;
 		bool mic_connected_ = false;
 		bool mic_muted_ = true;
+		// Cleared before the session's connection goes away, so the audio thread stops feeding it
+		std::atomic<bool> mic_live_{false};
 
 		SDL_FRect video_rect_{};
 		std::atomic<int> haptics_mode_{0};

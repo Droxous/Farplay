@@ -116,7 +116,7 @@ struct Settings
 	DisconnectAction disconnect_action = DisconnectAction::Ask;
 	bool wake_on_connect = true;
 	bool verbose_log = false;
-	bool allow_port_guessing = true;
+	bool port_guessing = false; // extra connection attempts for mobile hotspots and double NAT
 
 	// --- Window ---
 	int window_width = 1280;

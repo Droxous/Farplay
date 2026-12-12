@@ -1,5 +1,8 @@
 #include <winver.h>
 
+// The first icon in the file is the one Explorer and the window use
+1 ICON "farplay.ico"
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 0,1,0,0
 PRODUCTVERSION 0,1,0,0

@@ -43,6 +43,10 @@ StreamSession::StreamSession(const Settings &settings, Gamepads &gamepads, Video
 
 StreamSession::~StreamSession()
 {
+	// The microphone feeds the encoder, which sends through the session's connection:
+	// it has to be silent before that connection is taken down
+	mic_live_ = false;
+	mic_.close();
 	if(psn_thread_.joinable())
 	{
 		psn_cancelled_ = true;
@@ -55,8 +59,6 @@ StreamSession::~StreamSession()
 		chiaki_session_stop(&session_);
 		chiaki_session_join(&session_);
 	}
-	// The microphone feeds the encoder, which sends through the session: close it first
-	mic_.close();
 	// No other thread is left to queue work now. What is already queued for the main
 	// thread must not touch this object any more.
 	alive_.reset();
@@ -184,7 +186,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			error = "Could not set up the connection through PlayStation Network";
 			return false;
 		}
-		chiaki_holepunch_session_force_port_guessing(holepunch, false);
+		chiaki_holepunch_session_force_port_guessing(holepunch, params_.port_guessing);
 		info.holepunch_session = holepunch;
 	}
 	if(!params_.psn || !params_.auto_regist)
@@ -343,6 +345,8 @@ void StreamSession::stop()
 	if(stop_requested_ || quit_received_)
 		return;
 	stop_requested_ = true;
+	mic_live_ = false;
+	mic_.set_paused(true);
 	if(session_started_)
 		chiaki_session_stop(&session_);
 	else if(psn_thread_.joinable() && session_.holepunch_session)
@@ -374,8 +378,12 @@ void StreamSession::toggle_mic()
 	if(!mic_connected_)
 	{
 		ChiakiOpusEncoder *encoder = &opus_encoder_;
+		std::atomic<bool> *live = &mic_live_;
 		bool opened = mic_.open(settings_.audio_in_device, kMicChannels, kMicRate, kMicFrameSamples,
-			[encoder](int16_t *samples, size_t) { chiaki_opus_encoder_frame(samples, encoder); });
+			[encoder, live](int16_t *samples, size_t) {
+				if(live->load())
+					chiaki_opus_encoder_frame(samples, encoder);
+			});
 		if(!opened)
 		{
 			LOGE("No microphone could be opened, leaving it muted");
@@ -386,6 +394,7 @@ void StreamSession::toggle_mic()
 	}
 	chiaki_session_toggle_microphone(&session_, mic_muted_);
 	mic_muted_ = !mic_muted_;
+	mic_live_ = !mic_muted_;
 	mic_.set_paused(mic_muted_);
 	gamepads_.set_mic_led(mic_muted_);
 }
@@ -584,6 +593,8 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 		{
 			connected_ = false;
 			quit_received_ = true;
+			mic_live_ = false;
+			mic_.set_paused(true);
 			gamepads_.clear_effects();
 			bool error = chiaki_quit_reason_is_error(event.quit.reason) && !stop_requested_;
 			std::string message = chiaki_quit_reason_string(event.quit.reason);

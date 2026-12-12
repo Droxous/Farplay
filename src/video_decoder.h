@@ -71,7 +71,7 @@ class VideoDecoder
 		bool open_with_hw_type(const AVCodec *codec, AVHWDeviceType type);
 		bool open_software(const AVCodec *codec, const char *label);
 		void close_locked();
-		bool decode_locked(uint8_t *buf, size_t buf_size);
+		bool decode_locked(uint8_t *buf, size_t buf_size, bool header_only = false);
 		void deliver(AVFrame *frame);
 		static enum AVPixelFormat get_format_cb(AVCodecContext *ctx, const enum AVPixelFormat *formats);
 
@@ -87,6 +87,10 @@ class VideoDecoder
 		std::string description_;
 		AVPacket *packet_ = nullptr;
 		int consecutive_errors_ = 0;
+		// The stream's parameter sets (sent once, apart from the pictures), padded for FFmpeg,
+		// kept for a decoder that is started in the middle of the stream
+		std::vector<uint8_t> header_;
+		size_t header_size_ = 0;
 		Stats stats_;
 
 		std::mutex frame_mutex_; // the picture waiting to be shown

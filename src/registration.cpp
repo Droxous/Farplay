@@ -34,18 +34,29 @@ bool Registration::start(const Params &params, Callback cb, std::string &error)
 	info.pin = params_.pin;
 	info.console_pin = 0;
 	info.holepunch_info = nullptr;
-	if(!params_.online_id.empty())
+	// Only PS4 firmware below 7.0 identifies the user by name; everything newer wants the
+	// account ID and ignores the name
+	std::vector<uint8_t> account_id;
+	bool have_account_id = base64_decode(params_.account_id_b64, account_id) && account_id.size() == CHIAKI_PSN_ACCOUNT_ID_SIZE;
+	if(have_account_id)
+		memcpy(info.psn_account_id, account_id.data(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
+	if(params_.target == CHIAKI_TARGET_PS4_8)
+	{
+		if(params_.online_id.empty())
+		{
+			error = "This PS4's system software is older than 7.0 and needs your PSN online ID (your user name). Sign in to PSN first.";
+			return false;
+		}
 		info.psn_online_id = params_.online_id.c_str();
+	}
 	else
 	{
-		std::vector<uint8_t> account_id;
-		if(!base64_decode(params_.account_id_b64, account_id) || account_id.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE)
+		if(!have_account_id)
 		{
 			error = "The PSN account ID is not valid. Sign in to PSN again.";
 			return false;
 		}
 		info.psn_online_id = nullptr;
-		memcpy(info.psn_account_id, account_id.data(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
 	}
 
 	ChiakiErrorCode err = chiaki_regist_start(&regist_, app_log(), &info, regist_cb, this);

@@ -538,8 +538,10 @@ std::vector<DiscoveredHost> Discovery::hosts()
 	auto add = [&out](const DiscoveredHost &h) {
 		for(auto &existing : out)
 		{
-			bool same = existing.addr == h.addr || (existing.mac_valid && h.mac_valid && existing.mac == h.mac);
-			if(same)
+			// The same console may answer the broadcast and at an address that was typed in.
+			// Both answers are kept (the home screen merges them), so that it knows which
+			// typed-in address belongs to which console.
+			if(existing.addr == h.addr && existing.manual_host == h.manual_host)
 				return;
 		}
 		out.push_back(h);

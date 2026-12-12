@@ -94,7 +94,8 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Restore built dependencies
-        uses: actions/cache@v4
+        id: deps
+        uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
           key: vcpkg-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}
@@ -121,6 +122,13 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             "-DPKG_CONFIG_EXECUTABLE=${{ github.workspace }}\build\vcpkg_installed\x64-windows\tools\pkgconf\pkgconf.exe" `
             "-DPYTHON_EXECUTABLE=$env:pythonLocation\python.exe"
+
+      - name: Keep built dependencies
+        if: always() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.deps.outputs.cache-primary-key }}
 
       - name: Build
         run: cmake --build build
@@ -157,4 +165,238 @@ jobs:
         with:
           name: windows-screenshot
           path: home.png
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS (Apple silicon)
+    runs-on: macos-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the streaming core
+        run: |
+          git submodule update --init --depth 1 third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade protobuf grpcio-tools
+          brew install ninja protobuf pkgconf nasm
+
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-arm64-osx-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-osx.cmake') }}
+
+      - name: Set up vcpkg
+        run: |
+          mkdir -p vcpkg vcpkg-cache
+          cd vcpkg
+          git init -q
+          git remote add origin https://github.com/microsoft/vcpkg
+          git fetch -q --depth 1 origin "$VCPKG_COMMIT"
+          git checkout -q FETCH_HEAD
+          ./bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            "-DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-osx "-DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets" \
+            "-DPYTHON_EXECUTABLE=$(which python)"
+
+      - name: Keep built dependencies
+        if: always() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Start the app once
+        run: |
+          SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software \
+            build/Farplay.app/Contents/MacOS/Farplay --headless --demo home --size 1280x720 --screenshot "$PWD/home.png" --frames 10
+          test -s home.png
+
+      - name: Package
+        run: |
+          codesign --force --deep --sign - build/Farplay.app
+          mkdir -p dist
+          cp LICENSE README.md dist/
+          cp THIRD_PARTY_NOTICES.md dist/ 2>/dev/null || true
+          cp -R build/Farplay.app dist/
+          ditto -c -k --keepParent dist/Farplay.app dist/Farplay-macos-arm64.zip
+          rm -rf dist/Farplay.app
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Farplay-macos-arm64
+          path: dist
+
+  ios:
+    name: iPhone and iPad (unsigned IPA)
+    runs-on: macos-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the streaming core
+        run: |
+          git submodule update --init --depth 1 third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade protobuf grpcio-tools
+          brew install ninja protobuf pkgconf nasm
+
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-arm64-ios-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-ios.cmake', 'cmake/triplets/arm64-osx.cmake') }}
+
+      - name: Set up vcpkg
+        run: |
+          mkdir -p vcpkg vcpkg-cache
+          cd vcpkg
+          git init -q
+          git remote add origin https://github.com/microsoft/vcpkg
+          git fetch -q --depth 1 origin "$VCPKG_COMMIT"
+          git checkout -q FETCH_HEAD
+          ./bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            "-DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-ios "-DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets" \
+            "-DPYTHON_EXECUTABLE=$(which python)" -DFARPLAY_BUILD_TESTS=OFF
+
+      - name: Keep built dependencies
+        if: always() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build
+        run: |
+          cmake --build build --config Release --target farplay -- \
+            -quiet -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          test -d build/Release-iphoneos/Farplay.app
+
+      - name: Package
+        run: |
+          # An .ipa is a zip with the app in a folder called Payload. This one is not
+          # signed: sideloading tools sign it with your own Apple ID when they install it.
+          plutil -p build/Release-iphoneos/Farplay.app/Info.plist
+          ls -la build/Release-iphoneos/Farplay.app
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/Farplay.app Payload/
+          zip -qry Farplay-ios.ipa Payload
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Farplay-ios
+          path: Farplay-ios.ipa
+
+  android:
+    name: Android (arm64 APK)
+    runs-on: ubuntu-24.04
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the streaming core
+        run: |
+          git submodule update --init --depth 1 third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config protobuf-compiler python3-protobuf nasm
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-arm64-android-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-android.cmake') }}
+
+      - name: Set up vcpkg
+        run: |
+          mkdir -p vcpkg vcpkg-cache
+          cd vcpkg
+          git init -q
+          git remote add origin https://github.com/microsoft/vcpkg
+          git fetch -q --depth 1 origin "$VCPKG_COMMIT"
+          git checkout -q FETCH_HEAD
+          ./bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Build the dependencies
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet arm64-android --overlay-triplets=cmake/triplets \
+            --x-manifest-root=. --x-install-root=platform/android/.vcpkg_installed
+
+      - name: Keep built dependencies
+        if: always() && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build
+        working-directory: platform/android
+        run: ./gradlew --no-daemon --console=plain assembleRelease
+
+      - name: Package
+        run: |
+          cp platform/android/app/build/outputs/apk/release/app-release.apk Farplay-android-arm64.apk
+          unzip -l Farplay-android-arm64.apk | grep -E 'lib/|classes'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Farplay-android-arm64
+          path: Farplay-android-arm64.apk
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: android-build-logs
+          path: |
+            platform/android/app/.cxx/**/*.log
+            platform/android/app/.cxx/**/*.txt
+            vcpkg/buildtrees/**/*.log
           if-no-files-found: ignore
