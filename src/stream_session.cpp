@@ -544,10 +544,10 @@ StreamSession::Stats StreamSession::stats()
 		s.bitrate_mbps = session_.stream_connection.measured_bitrate;
 		s.packet_loss = session_.stream_connection.congestion_control.packet_loss;
 		s.rtt_ms = (double)session_.rtt_us / 1000.0;
-		if(session_.stream_connection.video_receiver)
-			frames_lost_seen_ = chiaki_video_receiver_get_frames_lost_total(session_.stream_connection.video_receiver);
 	}
-	s.frames_lost = frames_lost_seen_;
+	// Counted by the decoder as frames come in: the receiver itself is freed by the
+	// streaming thread when the stream ends
+	s.frames_lost = (int)s.decoder.frames_lost;
 	return s;
 }
 

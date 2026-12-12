@@ -94,11 +94,18 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Restore built dependencies
-        id: deps
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-none
+          restore-keys: vcpkg-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}-
+
+      - name: Note what was restored
+        shell: bash
+        run: |
+          mkdir -p vcpkg-cache
+          echo "DEPS_KEY=vcpkg-x64-windows-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}" >> "$GITHUB_ENV"
+          echo "DEPS_BEFORE=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_ENV"
 
       - name: Set up vcpkg
         shell: bash
@@ -123,12 +130,19 @@ jobs:
             "-DPKG_CONFIG_EXECUTABLE=${{ github.workspace }}\build\vcpkg_installed\x64-windows\tools\pkgconf\pkgconf.exe" `
             "-DPYTHON_EXECUTABLE=$env:pythonLocation\python.exe"
 
+      - name: Look for newly built dependencies
+        id: built
+        if: always()
+        shell: bash
+        run: echo "hash=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
+      # Also after a failure, so that the next run only builds what is still missing
       - name: Keep built dependencies
-        if: always() && steps.deps.outputs.cache-hit != 'true'
+        if: always() && steps.built.outputs.hash != env.DEPS_BEFORE
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          key: ${{ env.DEPS_KEY }}-${{ steps.built.outputs.hash }}
 
       - name: Build
         run: cmake --build build
@@ -190,11 +204,18 @@ jobs:
           brew install ninja protobuf pkgconf nasm
 
       - name: Restore built dependencies
-        id: deps
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-arm64-osx-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-osx.cmake') }}
+          key: vcpkg-arm64-osx-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-osx.cmake') }}-none
+          restore-keys: vcpkg-arm64-osx-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-osx.cmake') }}-
+
+      - name: Note what was restored
+        shell: bash
+        run: |
+          mkdir -p vcpkg-cache
+          echo "DEPS_KEY=vcpkg-arm64-osx-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-osx.cmake') }}" >> "$GITHUB_ENV"
+          echo "DEPS_BEFORE=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_ENV"
 
       - name: Set up vcpkg
         run: |
@@ -214,12 +235,19 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=arm64-osx "-DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets" \
             "-DPYTHON_EXECUTABLE=$(which python)"
 
+      - name: Look for newly built dependencies
+        id: built
+        if: always()
+        shell: bash
+        run: echo "hash=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
+      # Also after a failure, so that the next run only builds what is still missing
       - name: Keep built dependencies
-        if: always() && steps.deps.outputs.cache-hit != 'true'
+        if: always() && steps.built.outputs.hash != env.DEPS_BEFORE
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          key: ${{ env.DEPS_KEY }}-${{ steps.built.outputs.hash }}
 
       - name: Build
         run: cmake --build build
@@ -271,11 +299,18 @@ jobs:
           brew install ninja protobuf pkgconf nasm
 
       - name: Restore built dependencies
-        id: deps
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-arm64-ios-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-ios.cmake', 'cmake/triplets/arm64-osx.cmake') }}
+          key: vcpkg-arm64-ios-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-ios.cmake', 'cmake/triplets/arm64-osx.cmake') }}-none
+          restore-keys: vcpkg-arm64-ios-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-ios.cmake', 'cmake/triplets/arm64-osx.cmake') }}-
+
+      - name: Note what was restored
+        shell: bash
+        run: |
+          mkdir -p vcpkg-cache
+          echo "DEPS_KEY=vcpkg-arm64-ios-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-ios.cmake', 'cmake/triplets/arm64-osx.cmake') }}" >> "$GITHUB_ENV"
+          echo "DEPS_BEFORE=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_ENV"
 
       - name: Set up vcpkg
         run: |
@@ -295,12 +330,19 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=arm64-ios "-DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets" \
             "-DPYTHON_EXECUTABLE=$(which python)" -DFARPLAY_BUILD_TESTS=OFF
 
+      - name: Look for newly built dependencies
+        id: built
+        if: always()
+        shell: bash
+        run: echo "hash=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
+      # Also after a failure, so that the next run only builds what is still missing
       - name: Keep built dependencies
-        if: always() && steps.deps.outputs.cache-hit != 'true'
+        if: always() && steps.built.outputs.hash != env.DEPS_BEFORE
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          key: ${{ env.DEPS_KEY }}-${{ steps.built.outputs.hash }}
 
       - name: Build
         run: |
@@ -349,11 +391,18 @@ jobs:
           java-version: '17'
 
       - name: Restore built dependencies
-        id: deps
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-arm64-android-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-android.cmake') }}
+          key: vcpkg-arm64-android-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-android.cmake') }}-none
+          restore-keys: vcpkg-arm64-android-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-android.cmake') }}-
+
+      - name: Note what was restored
+        shell: bash
+        run: |
+          mkdir -p vcpkg-cache
+          echo "DEPS_KEY=vcpkg-arm64-android-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/arm64-android.cmake') }}" >> "$GITHUB_ENV"
+          echo "DEPS_BEFORE=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_ENV"
 
       - name: Set up vcpkg
         run: |
@@ -370,12 +419,19 @@ jobs:
           "$VCPKG_ROOT/vcpkg" install --triplet arm64-android --overlay-triplets=cmake/triplets \
             --x-manifest-root=. --x-install-root=platform/android/.vcpkg_installed
 
+      - name: Look for newly built dependencies
+        id: built
+        if: always()
+        shell: bash
+        run: echo "hash=$(find vcpkg-cache -type f | sort | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+
+      # Also after a failure, so that the next run only builds what is still missing
       - name: Keep built dependencies
-        if: always() && steps.deps.outputs.cache-hit != 'true'
+        if: always() && steps.built.outputs.hash != env.DEPS_BEFORE
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          key: ${{ env.DEPS_KEY }}-${{ steps.built.outputs.hash }}
 
       - name: Build
         working-directory: platform/android

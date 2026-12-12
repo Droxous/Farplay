@@ -186,7 +186,6 @@ class StreamSession
 		Uint64 fps_window_start_ = 0;
 		int fps_window_frames_ = 0;
 		double fps_ = 0;
-		int frames_lost_seen_ = 0;
 };
 
 } // namespace fp

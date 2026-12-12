@@ -269,9 +269,14 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 
 bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
-	(void)frames_lost;
 	(void)frame_recovered;
-	return ((VideoDecoder *)user)->push_sample(buf, buf_size);
+	VideoDecoder *self = (VideoDecoder *)user;
+	if(frames_lost > 0)
+	{
+		std::lock_guard<std::mutex> lock(self->mutex_);
+		self->stats_.frames_lost += (uint64_t)frames_lost;
+	}
+	return self->push_sample(buf, buf_size);
 }
 
 // Whether a sample starts with parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS)

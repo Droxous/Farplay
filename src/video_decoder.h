@@ -37,6 +37,7 @@ class VideoDecoder
 			uint64_t frames_decoded = 0;
 			uint64_t frames_dropped = 0; // decoded but replaced before being shown
 			uint64_t decode_errors = 0;
+			uint64_t frames_lost = 0; // never arrived whole from the network
 			double decode_ms = 0; // smoothed time per frame
 		};
 
