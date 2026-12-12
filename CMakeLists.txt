@@ -54,6 +54,15 @@ set(CHIAKI_ENABLE_PI_DECODER OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_JERASURE OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_NANOPB OFF CACHE STRING "" FORCE)
 set(CHIAKI_USE_SYSTEM_CURL OFF CACHE STRING "" FORCE)
+# curl is only used for a few HTTPS and WebSocket requests. Leaving out its optional
+# extras keeps whatever else is installed on the build machine (Homebrew, for one,
+# with headers of another OpenSSL) out of the build and out of the app.
+set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
+set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+set(CURL_BROTLI OFF CACHE BOOL "" FORCE)
+set(CURL_ZSTD OFF CACHE BOOL "" FORCE)
 if(NOT WIN32)
 	# Where curl has no CA bundle path compiled in (phones), OpenSSL's defaults apply,
 	# which the app points at its own bundle through SSL_CERT_FILE
@@ -76,6 +85,10 @@ if(FARPLAY_FETCH_SDL)
 	else()
 		set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 		set(SDL_STATIC ON CACHE BOOL "" FORCE)
+	endif()
+	if(APPLE)
+		# Controllers are reached through the system's own HID support there
+		set(SDL_HIDAPI_LIBUSB OFF CACHE BOOL "" FORCE)
 	endif()
 	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 	set(SDL_TESTS OFF CACHE BOOL "" FORCE)

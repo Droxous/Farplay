@@ -136,7 +136,6 @@ class StreamSession
 		ChiakiOpusDecoder opus_decoder_{};
 		ChiakiOpusEncoder opus_encoder_{};
 		bool opus_initialized_ = false;
-		ChiakiHolepunchSession holepunch_ = nullptr;
 		std::thread psn_thread_;
 		std::atomic<bool> psn_cancelled_{false};
 
