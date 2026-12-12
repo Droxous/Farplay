@@ -103,6 +103,7 @@ void VideoDecoder::close_locked()
 		av_buffer_unref(&hw_device_);
 	hw_pix_fmt_ = AV_PIX_FMT_NONE;
 	hardware_active_ = false;
+	async_output_ = false;
 	hw_format_refused_ = false;
 	consecutive_errors_ = 0;
 }
@@ -234,6 +235,7 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 			if(open_software(mc, "mediacodec"))
 			{
 				hardware_active_ = true;
+				async_output_ = true;
 				LOGI("Video decoder: %s", description_.c_str());
 				return true;
 			}
@@ -271,10 +273,11 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 {
 	(void)frame_recovered;
 	VideoDecoder *self = (VideoDecoder *)user;
-	if(frames_lost > 0)
 	{
 		std::lock_guard<std::mutex> lock(self->mutex_);
-		self->stats_.frames_lost += (uint64_t)frames_lost;
+		self->stats_.bytes += buf_size;
+		if(frames_lost > 0)
+			self->stats_.frames_lost += (uint64_t)frames_lost;
 	}
 	return self->push_sample(buf, buf_size);
 }
@@ -393,8 +396,14 @@ bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only
 		return false;
 	}
 
+	return collect_locked(start);
+}
+
+bool VideoDecoder::collect_locked(uint64_t start)
+{
 	// These streams have no reordering, so each packet yields its picture right away.
 	// Take everything available and keep only the newest.
+	int r = 0;
 	AVFrame *newest = nullptr;
 	while(true)
 	{
@@ -444,8 +453,11 @@ bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only
 		newest = sw;
 	}
 
-	double ms = (double)(SDL_GetPerformanceCounter() - start) * 1000.0 / (double)SDL_GetPerformanceFrequency();
-	stats_.decode_ms = stats_.frames_decoded ? stats_.decode_ms * 0.9 + ms * 0.1 : ms;
+	if(start)
+	{
+		double ms = (double)(SDL_GetPerformanceCounter() - start) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+		stats_.decode_ms = stats_.frames_decoded ? stats_.decode_ms * 0.9 + ms * 0.1 : ms;
+	}
 	stats_.frames_decoded++;
 	deliver(newest);
 	return true;
@@ -468,6 +480,15 @@ void VideoDecoder::deliver(AVFrame *frame)
 
 AVFrame *VideoDecoder::take_frame()
 {
+	if(async_output_)
+	{
+		// This kind of decoder finishes pictures on its own schedule, usually a few
+		// milliseconds after it was given the data. Without asking again here, a picture
+		// would only be collected when the data of the next one arrives: a whole frame late.
+		std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+		if(lock.owns_lock() && ctx_)
+			collect_locked(0);
+	}
 	std::lock_guard<std::mutex> lock(frame_mutex_);
 	AVFrame *frame = pending_;
 	pending_ = nullptr;

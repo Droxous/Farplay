@@ -219,6 +219,7 @@ add_library(farplay_core STATIC
 	src/psn.cpp
 	src/video_decoder.cpp
 	src/video_renderer.cpp
+	src/screenshot.cpp
 	src/audio.cpp
 	src/gamepads.cpp
 	src/keyboard.cpp

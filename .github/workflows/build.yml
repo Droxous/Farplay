@@ -205,10 +205,10 @@ jobs:
 
   # On a private repository a minute on a macOS machine counts as ten. The iPhone build
   # needs one; the Mac app is only built when asked for: run this workflow by hand
-  # (Actions > Build > Run workflow), or put [macos] in a commit message.
+  # (Actions > Build > Run workflow), put [macos] in a commit message, or push a version tag.
   macos:
     name: macOS (Apple silicon)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[macos]')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[macos]')
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -501,3 +501,33 @@ jobs:
             platform/android/app/.cxx/**/*.txt
             vcpkg/buildtrees/**/*.log
           if-no-files-found: ignore
+
+  # Pushing a tag like v0.2.0 builds everything and keeps the packages on the repository's
+  # Releases page (the artifacts of ordinary runs are deleted after a while)
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos, ios, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Collect the packages
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir artifacts
+          mkdir release
+          cp artifacts/Farplay-linux-x64/Farplay-linux-x64.tar.gz release/
+          cp artifacts/Farplay-macos-arm64/Farplay-macos-arm64.zip release/
+          cp artifacts/Farplay-ios/Farplay-ios.ipa release/
+          cp artifacts/Farplay-android-arm64/Farplay-android-arm64.apk release/
+          mv artifacts/Farplay-windows-x64 artifacts/Farplay
+          (cd artifacts && zip -qr ../release/Farplay-windows-x64.zip Farplay)
+          ls -l release
+
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "Farplay $GITHUB_REF_NAME" --generate-notes

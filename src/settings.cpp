@@ -278,7 +278,8 @@ std::string Settings::to_json() const
 		{"rumble_strength", rumble_strength},
 		{"adaptive_triggers", adaptive_triggers},
 		{"device_motion", device_motion},
-		{"mouse_touchpad", mouse_touchpad},
+		{"mouse_mode", (int)mouse_mode},
+		{"mouse_sensitivity", mouse_sensitivity},
 		{"swap_cross_circle", swap_cross_circle},
 		{"stick_deadzone", stick_deadzone},
 		{"key_map", keys},
@@ -291,6 +292,7 @@ std::string Settings::to_json() const
 	j["behaviour"] = {
 		{"disconnect_action", (int)disconnect_action},
 		{"wake_on_connect", wake_on_connect},
+		{"auto_reconnect", auto_reconnect},
 		{"verbose_log", verbose_log},
 		{"port_guessing", port_guessing},
 	};
@@ -361,7 +363,14 @@ bool Settings::from_json(const std::string &text)
 		rumble_strength = std::clamp(rumble_strength, 0, 100);
 		get(*it, "adaptive_triggers", adaptive_triggers);
 		get(*it, "device_motion", device_motion);
+		// Older versions only knew "mouse as touchpad" on or off
+		bool mouse_touchpad = true;
 		get(*it, "mouse_touchpad", mouse_touchpad);
+		if(!mouse_touchpad)
+			mouse_mode = MouseMode::Off;
+		get_enum(*it, "mouse_mode", mouse_mode, 2);
+		get(*it, "mouse_sensitivity", mouse_sensitivity);
+		mouse_sensitivity = std::clamp(mouse_sensitivity, 10, 400);
 		get(*it, "swap_cross_circle", swap_cross_circle);
 		get(*it, "stick_deadzone", stick_deadzone);
 		stick_deadzone = std::clamp(stick_deadzone, 0, 50);
@@ -400,6 +409,7 @@ bool Settings::from_json(const std::string &text)
 	{
 		get_enum(*it, "disconnect_action", disconnect_action, 2);
 		get(*it, "wake_on_connect", wake_on_connect);
+		get(*it, "auto_reconnect", auto_reconnect);
 		get(*it, "verbose_log", verbose_log);
 		get(*it, "port_guessing", port_guessing);
 	}

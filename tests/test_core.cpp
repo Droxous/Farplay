@@ -20,6 +20,7 @@
 #include <arpa/inet.h>
 #endif
 
+#include <cmath>
 #include <cstring>
 #include <set>
 
@@ -151,7 +152,9 @@ TEST(settings_round_trip)
 	s.rumble_strength = 60;
 	s.adaptive_triggers = false;
 	s.device_motion = false;
-	s.mouse_touchpad = false;
+	s.mouse_mode = MouseMode::Camera;
+	s.mouse_sensitivity = 150;
+	s.auto_reconnect = false;
 	s.swap_cross_circle = true;
 	s.stick_deadzone = 12;
 	s.key_map.clear();
@@ -198,7 +201,9 @@ TEST(settings_round_trip)
 	CHECK_EQ(r.rumble_strength, 60);
 	CHECK_EQ(r.adaptive_triggers, false);
 	CHECK_EQ(r.device_motion, false);
-	CHECK_EQ(r.mouse_touchpad, false);
+	CHECK(r.mouse_mode == MouseMode::Camera);
+	CHECK_EQ(r.mouse_sensitivity, 150);
+	CHECK_EQ(r.auto_reconnect, false);
 	CHECK_EQ(r.swap_cross_circle, true);
 	CHECK_EQ(r.stick_deadzone, 12);
 	CHECK(r.key_map == s.key_map);
@@ -682,6 +687,210 @@ TEST(keyboard_events)
 	CHECK(kb.state().buttons != 0);
 	kb.reset();
 	CHECK_EQ(kb.state().buttons, (uint32_t)0);
+}
+
+TEST(mouse_to_stick)
+{
+	float x = 1, y = 1;
+	// No movement, or no time: the stick is centred
+	KeyboardInput::mouse_to_stick(0, 0, 8, 100, x, y);
+	CHECK_EQ(x, 0.0f);
+	CHECK_EQ(y, 0.0f);
+	KeyboardInput::mouse_to_stick(5, 5, 0, 100, x, y);
+	CHECK_EQ(x, 0.0f);
+	CHECK_EQ(y, 0.0f);
+
+	// The slowest movement already clears a game's dead zone, in the right direction
+	KeyboardInput::mouse_to_stick(1, 0, 16, 100, x, y);
+	CHECK(x > 0.22f && x < 0.3f);
+	CHECK_EQ(y, 0.0f);
+	KeyboardInput::mouse_to_stick(0, -1, 16, 100, x, y);
+	CHECK(y < -0.22f && y > -0.3f);
+
+	// Faster is further, up to the edge and never beyond
+	float slow, fast, unused;
+	KeyboardInput::mouse_to_stick(4, 0, 8, 100, slow, unused);
+	KeyboardInput::mouse_to_stick(12, 0, 8, 100, fast, unused);
+	CHECK(fast > slow);
+	KeyboardInput::mouse_to_stick(-500, 0, 8, 100, x, y);
+	CHECK_NEAR(x, -1.0f, 1e-6);
+	KeyboardInput::mouse_to_stick(300, 400, 8, 100, x, y);
+	CHECK_NEAR(std::sqrt(x * x + y * y), 1.0f, 1e-5);
+	CHECK_NEAR(x / y, 0.75f, 1e-5);
+
+	// The speed setting scales it
+	float half, twice;
+	KeyboardInput::mouse_to_stick(6, 0, 8, 50, half, unused);
+	KeyboardInput::mouse_to_stick(6, 0, 8, 200, twice, unused);
+	CHECK(half < twice);
+}
+
+TEST(mouse_camera)
+{
+	KeyboardInput kb;
+	std::map<int, PadInput> map;
+	map[SDL_SCANCODE_L] = PadInput::RightStickRight;
+	kb.set_key_map(map);
+	kb.set_mouse_mode(MouseMode::Camera);
+	SDL_FRect video{0, 0, 1280, 720};
+
+	auto move = [&](float dx, float dy) {
+		SDL_Event e{};
+		e.type = SDL_EVENT_MOUSE_MOTION;
+		e.motion.xrel = dx;
+		e.motion.yrel = dy;
+		// Movement alone changes nothing until the next tick
+		CHECK(!kb.handle_event(e, video));
+	};
+	Uint64 now = 1000;
+	CHECK(!kb.tick(now));
+	CHECK_EQ((int)kb.state().right_x, 0);
+
+	// Moving right and up tilts the right stick right and up, and nothing else
+	bool changed = false;
+	for(int i = 0; i < 6; i++)
+	{
+		move(10, -5);
+		now += 8;
+		changed = kb.tick(now) || changed;
+	}
+	CHECK(changed);
+	CHECK(kb.state().right_x > 8000);
+	CHECK(kb.state().right_y < -4000);
+	CHECK_EQ((int)kb.state().left_x, 0);
+	CHECK_EQ(kb.state().buttons, (uint32_t)0);
+	CHECK_EQ(kb.state().touches[0].id, (int8_t)-1);
+
+	// When the mouse stops, the stick comes back to the centre within a moment
+	for(int i = 0; i < 8; i++)
+	{
+		now += 8;
+		kb.tick(now);
+	}
+	CHECK_EQ((int)kb.state().right_x, 0);
+	CHECK_EQ((int)kb.state().right_y, 0);
+	now += 8;
+	CHECK(!kb.tick(now));
+
+	// With the mouse at rest, the keys bound to the right stick keep working
+	SDL_Event key{};
+	key.type = SDL_EVENT_KEY_DOWN;
+	key.key.scancode = SDL_SCANCODE_L;
+	key.key.down = true;
+	CHECK(kb.handle_event(key, video));
+	for(int i = 0; i < 4; i++)
+	{
+		now += 8;
+		CHECK(!kb.tick(now));
+	}
+	CHECK(kb.state().right_x > 30000);
+	key.type = SDL_EVENT_KEY_UP;
+	key.key.down = false;
+	kb.handle_event(key, video);
+
+	// Movement from before a long pause is not replayed
+	move(200, 0);
+	now += 500;
+	kb.tick(now);
+	CHECK_EQ((int)kb.state().right_x, 0);
+
+	// Buttons: fire, aim, click of the stick
+	SDL_Event b{};
+	b.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+	b.button.down = true;
+	b.button.button = SDL_BUTTON_LEFT;
+	CHECK(kb.handle_event(b, video));
+	CHECK_EQ((int)kb.state().r2_state, 0xff);
+	b.button.button = SDL_BUTTON_RIGHT;
+	CHECK(kb.handle_event(b, video));
+	CHECK_EQ((int)kb.state().l2_state, 0xff);
+	b.button.button = SDL_BUTTON_MIDDLE;
+	CHECK(kb.handle_event(b, video));
+	CHECK(kb.state().buttons & CHIAKI_CONTROLLER_BUTTON_R3);
+	// No touch is started in this mode
+	CHECK_EQ(kb.state().touches[0].id, (int8_t)-1);
+	b.type = SDL_EVENT_MOUSE_BUTTON_UP;
+	b.button.down = false;
+	b.button.button = SDL_BUTTON_LEFT;
+	CHECK(kb.handle_event(b, video));
+	CHECK_EQ((int)kb.state().r2_state, 0);
+
+	// Changing the mode lets go of whatever the mouse was holding
+	move(50, 0);
+	now += 8;
+	kb.tick(now);
+	CHECK(kb.state().right_x != 0);
+	kb.set_mouse_mode(MouseMode::Touchpad);
+	CHECK_EQ((int)kb.state().l2_state, 0);
+	CHECK_EQ((int)kb.state().right_x, 0);
+	CHECK(!(kb.state().buttons & CHIAKI_CONTROLLER_BUTTON_R3));
+	now += 8;
+	CHECK(!kb.tick(now));
+
+	// A touch emulated as a mouse is never taken for one
+	kb.set_mouse_mode(MouseMode::Camera);
+	SDL_Event t{};
+	t.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+	t.button.which = SDL_TOUCH_MOUSEID;
+	t.button.down = true;
+	t.button.button = SDL_BUTTON_LEFT;
+	CHECK(!kb.handle_event(t, video));
+	CHECK_EQ((int)kb.state().r2_state, 0);
+
+	// And with the mouse not used at all, nothing reacts
+	kb.set_mouse_mode(MouseMode::Off);
+	b.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+	b.button.down = true;
+	CHECK(!kb.handle_event(b, video));
+	CHECK_EQ((int)kb.state().r2_state, 0);
+}
+
+TEST(settings_mouse_migration)
+{
+	// Settings written before the mouse had modes
+	Settings s;
+	CHECK(s.from_json("{\"controller\": {\"mouse_touchpad\": false}}"));
+	CHECK(s.mouse_mode == MouseMode::Off);
+	Settings on;
+	CHECK(on.from_json("{\"controller\": {\"mouse_touchpad\": true}}"));
+	CHECK(on.mouse_mode == MouseMode::Touchpad);
+	// A newer choice wins over the old switch
+	Settings both;
+	CHECK(both.from_json("{\"controller\": {\"mouse_touchpad\": false, \"mouse_mode\": 1}}"));
+	CHECK(both.mouse_mode == MouseMode::Camera);
+	std::string json = Settings().to_json();
+	CHECK(json.find("mouse_mode") != std::string::npos);
+	CHECK(json.find("mouse_touchpad") == std::string::npos);
+	// Out of range values fall back or are clamped
+	Settings wild;
+	std::string edited = json;
+	size_t at = edited.find("\"mouse_sensitivity\"");
+	CHECK(at != std::string::npos);
+	if(at != std::string::npos)
+	{
+		size_t colon = edited.find(':', at);
+		size_t end = edited.find_first_of(",}\n", colon);
+		edited.replace(colon + 1, end - colon - 1, " 100000");
+		CHECK(wild.from_json(edited));
+		CHECK_EQ(wild.mouse_sensitivity, 400);
+	}
+	at = json.find("\"mouse_mode\"");
+	if(at != std::string::npos)
+	{
+		edited = json;
+		size_t colon = edited.find(':', at);
+		size_t end = edited.find_first_of(",}\n", colon);
+		edited.replace(colon + 1, end - colon - 1, " 17");
+		Settings bad;
+		CHECK(bad.from_json(edited));
+		CHECK(bad.mouse_mode == MouseMode::Touchpad);
+	}
+}
+
+TEST(gamepad_battery_unknown_without_gamepads)
+{
+	Gamepads pads;
+	CHECK_EQ(pads.battery_percent(), -1);
 }
 
 TEST(device_motion_remap)

@@ -95,6 +95,8 @@ class App
 		void go_home();
 		void fail_connect(const std::string &text);
 		void take_screenshot();
+		void save_stream_screenshot();
+		void watch_stream_health(Uint64 now);
 		void setup_demo();
 		ConsoleEntry *find_console(const std::string &key);
 		void toggle_stream_menu();
@@ -258,6 +260,14 @@ class App
 		bool stream_menu_open_ = false;
 		bool was_fullscreen_before_stream_ = false;
 		Uint64 stream_hint_until_ms_ = 0;
+		// The pointer is held by the stream (mouse as camera)
+		bool mouse_captured_ = false;
+		Uint64 last_auto_reconnect_ms_ = 0;
+		// Once a second while streaming: is the connection struggling, is the controller running low
+		Uint64 health_checked_ms_ = 0;
+		int health_frames_lost_ = 0;
+		Uint64 unstable_until_ms_ = 0;
+		bool low_battery_warned_ = false;
 		Uint64 menu_chord_since_ms_ = 0;
 
 		// PSN sign-in dialog

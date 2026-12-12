@@ -233,7 +233,16 @@ void App::draw_settings()
 				if(is_mobile_platform())
 					changed |= toggle_row("Use this device's motion sensors", "When the controller has none of its own, or with touch controls.", &settings.device_motion);
 				else
-					changed |= toggle_row("Mouse as touchpad", "Hold the left button and move to swipe; right-click presses the touchpad.", &settings.mouse_touchpad);
+				{
+					row("Mouse", "Touchpad: hold the left button and move to swipe, right-click presses it. "
+						"Camera: the mouse moves the right stick, left button is R2, right button L2, middle button R3; F1 frees the pointer.");
+					changed |= choice<MouseMode>("##mouse", settings.mouse_mode, {{MouseMode::Touchpad, "Touchpad"}, {MouseMode::Camera, "Camera (right stick)"}, {MouseMode::Off, "Not used"}});
+					if(settings.mouse_mode == MouseMode::Camera)
+					{
+						row("Mouse speed", "How far the stick tilts for a given mouse movement. Also adjust the camera speed in the game itself.");
+						changed |= ImGui::SliderInt("##mousespeed", &settings.mouse_sensitivity, 10, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+					}
+				}
 				end_rows();
 			}
 
@@ -331,6 +340,7 @@ void App::draw_settings()
 			if(begin_rows("behaviour"))
 			{
 				changed |= toggle_row("Wake the console when connecting", "Without asking first when it is in rest mode.", &settings.wake_on_connect);
+				changed |= toggle_row("Reconnect by itself", "When a running stream is cut off, tries once to get it back without asking.", &settings.auto_reconnect);
 				changed |= toggle_row("Try harder over the internet", "Tries many more ports when connecting away from home. Helps on phone hotspots and some mobile networks; connecting takes longer.", &settings.port_guessing);
 				row("When closing a stream", "What happens to the console when the window is closed or the disconnect shortcut is used.");
 				changed |= choice<DisconnectAction>("##disconnect", settings.disconnect_action,

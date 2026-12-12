@@ -75,6 +75,9 @@ class Gamepads
 		int count() const { return (int)pads_.size(); }
 		std::vector<std::string> names() const;
 		bool has_dualsense() const;
+		// Charge of the controller that has the least left, 0..100, or -1 if none reports
+		// running on battery
+		int battery_percent() const;
 
 		// --- Feedback from the console ---
 		void rumble(uint8_t left, uint8_t right);

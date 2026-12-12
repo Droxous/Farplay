@@ -2,12 +2,104 @@
 #include "keyboard.h"
 #include "log.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace fp {
+
+namespace {
+// Mouse movement is looked at in slices of this length: long enough to even out how
+// irregularly the events arrive, short enough not to be felt
+const Uint64 kMouseSliceMs = 8;
+} // namespace
 
 void KeyboardInput::reset()
 {
 	chiaki_controller_state_set_idle(&state_);
 	mouse_touch_id_ = -1;
+	mouse_dx_ = mouse_dy_ = 0;
+	prev_dx_ = prev_dy_ = prev_dt_ms_ = 0;
+	mouse_window_start_ms_ = 0;
+	stick_x_ = stick_y_ = 0;
+	camera_driving_ = false;
+}
+
+void KeyboardInput::set_mouse_mode(MouseMode mode)
+{
+	if(mode == mouse_mode_)
+		return;
+	bool was_camera = mouse_mode_ == MouseMode::Camera;
+	mouse_mode_ = mode;
+	// Nothing the previous mode was holding may stay held
+	if(mouse_touch_id_ >= 0)
+		chiaki_controller_state_stop_touch(&state_, (uint8_t)mouse_touch_id_);
+	mouse_touch_id_ = -1;
+	state_.buttons &= ~(uint32_t)(CHIAKI_CONTROLLER_BUTTON_TOUCHPAD | CHIAKI_CONTROLLER_BUTTON_R3);
+	if(was_camera)
+		state_.r2_state = state_.l2_state = 0; // the mouse buttons were the triggers
+	if(camera_driving_)
+		state_.right_x = state_.right_y = 0;
+	mouse_dx_ = mouse_dy_ = 0;
+	prev_dx_ = prev_dy_ = prev_dt_ms_ = 0;
+	stick_x_ = stick_y_ = 0;
+	camera_driving_ = false;
+}
+
+void KeyboardInput::mouse_to_stick(float dx, float dy, float dt_ms, int sensitivity_percent, float &x, float &y)
+{
+	x = y = 0;
+	float length = std::sqrt(dx * dx + dy * dy);
+	if(dt_ms <= 0 || length <= 0)
+		return;
+	// At 100% the stick is fully tilted at about 2.5 counts per millisecond
+	float tilt = (length / dt_ms) * ((float)sensitivity_percent / 100.0f) / 2.5f;
+	// Games ignore small tilts. Start above the usual dead zone, so that slow, precise
+	// movements of the mouse still move the camera.
+	const float dead_zone = 0.22f;
+	tilt = std::min(1.0f, dead_zone + tilt * (1.0f - dead_zone));
+	x = dx / length * tilt;
+	y = dy / length * tilt;
+}
+
+bool KeyboardInput::tick(Uint64 now_ms)
+{
+	if(mouse_mode_ != MouseMode::Camera)
+		return false;
+	if(mouse_window_start_ms_ == 0)
+		mouse_window_start_ms_ = now_ms;
+	Uint64 elapsed = now_ms - mouse_window_start_ms_;
+	if(elapsed < kMouseSliceMs)
+		return false;
+	float target_x = 0, target_y = 0;
+	// After a pause (menu open, window in the background) old movement doesn't count
+	bool fresh = elapsed < 100;
+	// Speed is measured over this slice and the one before: a mouse that reports 125 times
+	// a second puts none, one or two reports into a slice, which would otherwise shake the stick
+	if(fresh)
+		mouse_to_stick(mouse_dx_ + prev_dx_, mouse_dy_ + prev_dy_, (float)elapsed + prev_dt_ms_,
+				mouse_sensitivity_, target_x, target_y);
+	prev_dx_ = fresh ? mouse_dx_ : 0;
+	prev_dy_ = fresh ? mouse_dy_ : 0;
+	prev_dt_ms_ = fresh ? (float)elapsed : 0;
+	mouse_dx_ = mouse_dy_ = 0;
+	mouse_window_start_ms_ = now_ms;
+
+	// A little smoothing takes the jitter out without adding noticeable delay
+	stick_x_ = stick_x_ * 0.35f + target_x * 0.65f;
+	stick_y_ = stick_y_ * 0.35f + target_y * 0.65f;
+	if(target_x == 0 && target_y == 0 && std::fabs(stick_x_) < 0.08f && std::fabs(stick_y_) < 0.08f)
+		stick_x_ = stick_y_ = 0;
+
+	bool moving = stick_x_ != 0 || stick_y_ != 0;
+	if(!moving && !camera_driving_)
+		return false; // the stick stays with the keys bound to it
+	int16_t x = (int16_t)(stick_x_ * 32767.0f);
+	int16_t y = (int16_t)(stick_y_ * 32767.0f);
+	bool changed = x != state_.right_x || y != state_.right_y;
+	state_.right_x = x;
+	state_.right_y = y;
+	camera_driving_ = moving;
+	return changed;
 }
 
 void KeyboardInput::apply(ChiakiControllerState &state, PadInput input, bool pressed)
@@ -77,8 +169,20 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 		case SDL_EVENT_MOUSE_BUTTON_UP:
 		{
 			// Touches arrive as their own events; don't also treat their emulated mouse as one
-			if(!mouse_touchpad_ || event.button.which == SDL_TOUCH_MOUSEID)
+			if(mouse_mode_ == MouseMode::Off || event.button.which == SDL_TOUCH_MOUSEID)
 				return false;
+			if(mouse_mode_ == MouseMode::Camera)
+			{
+				// The usual layout of shooters: fire, aim, and a click of the stick
+				switch(event.button.button)
+				{
+					case SDL_BUTTON_LEFT: state_.r2_state = event.button.down ? 0xff : 0; break;
+					case SDL_BUTTON_RIGHT: state_.l2_state = event.button.down ? 0xff : 0; break;
+					case SDL_BUTTON_MIDDLE: apply(state_, PadInput::R3, event.button.down); break;
+					default: apply(state_, PadInput::Touchpad, event.button.down); break;
+				}
+				return true;
+			}
 			if(event.button.button == SDL_BUTTON_LEFT)
 			{
 				if(!event.button.down && mouse_touch_id_ >= 0)
@@ -108,8 +212,15 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 		}
 		case SDL_EVENT_MOUSE_MOTION:
 		{
-			if(!mouse_touchpad_ || event.motion.which == SDL_TOUCH_MOUSEID)
+			if(mouse_mode_ == MouseMode::Off || event.motion.which == SDL_TOUCH_MOUSEID)
 				return false;
+			if(mouse_mode_ == MouseMode::Camera)
+			{
+				// Collected here, turned into a stick position by tick()
+				mouse_dx_ += event.motion.xrel;
+				mouse_dy_ += event.motion.yrel;
+				return false;
+			}
 			if(!(event.motion.state & SDL_BUTTON_LMASK) || video_rect.w <= 0 || video_rect.h <= 0)
 				return false;
 			float max_x = ps5_touchpad_ ? 1919.0f : 1920.0f;

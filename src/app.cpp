@@ -5,6 +5,7 @@
 #include "log.h"
 #include "main_queue.h"
 #include "ui.h"
+#include "screenshot.h"
 #include "util.h"
 
 #include <imgui_impl_sdl3.h>
@@ -857,6 +858,9 @@ void App::start_session(const StreamSession::Params &params)
 		stream_menu_open_ = false;
 		stream_hint_until_ms_ = SDL_GetTicks() + 5000;
 		last_mouse_activity_ms_ = SDL_GetTicks();
+		health_checked_ms_ = 0;
+		health_frames_lost_ = 0;
+		unstable_until_ms_ = 0;
 		SDL_DisableScreenSaver();
 		if(discovery_)
 			discovery_->set_active(false);
@@ -948,6 +952,10 @@ void App::end_session()
 		if(session_connected_once_ && is_fullscreen && !was_fullscreen_before_stream_ && settings.fullscreen)
 			set_fullscreen(false);
 	}
+	if(mouse_captured_ && window_)
+		SDL_SetWindowRelativeMouseMode(window_, false);
+	mouse_captured_ = false;
+	unstable_until_ms_ = 0;
 	SDL_ShowCursor();
 	start_discovery();
 	consoles_dirty_ = true;
@@ -1003,6 +1011,22 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	if(!error || cancelled)
 		return;
 	std::string text = describe_quit_reason(reason, message, psn);
+	// A stream that was running and then broke off (Wi-Fi hiccup, the device slept for a
+	// moment): get it back without asking, but not over and over
+	bool dropout = reason == CHIAKI_QUIT_REASON_CTRL_UNKNOWN || reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+	if(was_connected && dropout && settings.auto_reconnect && !background_
+		&& (last_auto_reconnect_ms_ == 0 || now - last_auto_reconnect_ms_ > 60000))
+	{
+		last_auto_reconnect_ms_ = now;
+		LOGI("The stream was cut off, reconnecting");
+		ConsoleEntry *current = find_console(console.key());
+		connect_to(current ? *current : console, psn);
+		if(flow_.phase != ConnectPhase::Idle || session_)
+		{
+			toast("The connection was lost. Reconnecting...");
+			return;
+		}
+	}
 	if(was_connected)
 		show_confirm("Connection lost", text, "Reconnect", [this, console, psn] {
 			ConsoleEntry *current = find_console(console.key());
@@ -1463,7 +1487,8 @@ void App::handle_event(const SDL_Event &event)
 			ui::g_prefer_onscreen_keys = true;
 			break;
 		case SDL_EVENT_MOUSE_MOTION:
-			last_mouse_activity_ms_ = SDL_GetTicks();
+			if(!mouse_captured_)
+				last_mouse_activity_ms_ = SDL_GetTicks();
 			break;
 		default:
 			break;
@@ -1486,12 +1511,15 @@ void App::handle_event(const SDL_Event &event)
 		// The game has the keyboard and controllers; the interface only follows the pointer and the window
 		bool for_imgui = !(event.type >= SDL_EVENT_KEY_DOWN && event.type < SDL_EVENT_MOUSE_MOTION)
 			&& !(event.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+		// While the stream holds the pointer, the mouse is a controller as well
+		if(mouse_captured_ && event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_REMOVED)
+			for_imgui = false;
 		if(for_imgui)
 			ImGui_ImplSDL3_ProcessEvent(&event);
 		session_->handle_event(event);
 		// Input goes to the console; the picture only changes with the next video frame
 		wants_redraw = (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
-			|| event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP
+			|| (event.type == SDL_EVENT_MOUSE_MOTION && !mouse_captured_) || event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP
 			|| event.type == SDL_EVENT_FINGER_MOTION || event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED;
 	}
 	else
@@ -1652,6 +1680,19 @@ bool App::iterate()
 	if(quit_)
 		return false;
 
+	// With the mouse as the camera, the stream holds the pointer while the game has the input
+	bool want_capture = streaming_input() && settings.mouse_mode == MouseMode::Camera && !is_mobile_platform()
+		&& window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS);
+	if(want_capture != mouse_captured_ && window_)
+	{
+		SDL_SetWindowRelativeMouseMode(window_, want_capture);
+		mouse_captured_ = want_capture;
+		last_mouse_activity_ms_ = now;
+		request_redraw();
+	}
+	if(screen_ == Screen::Stream && session_ && session_->connected())
+		watch_stream_health(now);
+
 	while(!toasts_.empty() && toasts_.front().until_ms <= now)
 	{
 		toasts_.erase(toasts_.begin());
@@ -1660,7 +1701,7 @@ bool App::iterate()
 	if(!screenshot_path_.empty())
 		request_redraw();
 	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy
-		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || settings.show_stats))
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || settings.show_stats))
 		|| (screen_ == Screen::Home && consoles_.empty());
 	// Animations don't need more than the display can show, with or without vsync
 	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
@@ -1756,6 +1797,54 @@ void App::render()
 		quit_ = true;
 	}
 	SDL_RenderPresent(renderer_);
+}
+
+void App::watch_stream_health(Uint64 now)
+{
+	if(now - health_checked_ms_ < 1000)
+		return;
+	bool first = health_checked_ms_ == 0;
+	health_checked_ms_ = now;
+	StreamSession::Stats s = session_->stats();
+	// Pictures that never arrived, or a lot of lost packets: the network isn't keeping up
+	int newly_lost = s.frames_lost - health_frames_lost_;
+	health_frames_lost_ = s.frames_lost;
+	if(!first && (newly_lost >= 3 || s.packet_loss > 0.05))
+	{
+		if(unstable_until_ms_ <= now)
+			request_redraw();
+		unstable_until_ms_ = now + 4000;
+	}
+	if(s.controller_battery >= 0 && s.controller_battery <= 15)
+	{
+		if(!low_battery_warned_)
+		{
+			low_battery_warned_ = true;
+			toast("The controller's battery is low (" + std::to_string(s.controller_battery) + "%)");
+		}
+	}
+	else if(s.controller_battery < 0 || s.controller_battery > 25)
+		low_battery_warned_ = false;
+}
+
+void App::save_stream_screenshot()
+{
+	if(!session_)
+		return;
+	std::string path = next_screenshot_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->save_screenshot(path, error))
+	{
+		LOGI("Screenshot saved: %s", path.c_str());
+		toast("Screenshot saved to " + path);
+	}
+	else
+	{
+		LOGW("Screenshot failed: %s", error.c_str());
+		toast("The screenshot couldn't be saved (" + error + ")");
+	}
 }
 
 void App::take_screenshot()
@@ -1860,7 +1949,7 @@ void App::setup_demo()
 		flow_.status = "Waking up " + flow_.console.name + "...";
 		screen_ = Screen::Connecting;
 	}
-	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch")
+	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable")
 	{
 		// A test picture in place of the console's video
 		AVFrame *frame = av_frame_alloc();
@@ -1884,7 +1973,7 @@ void App::setup_demo()
 		}
 		av_frame_free(&frame);
 		screen_ = Screen::Stream;
-		settings.show_stats = true;
+		settings.show_stats = demo_mode_ != "stream-unstable";
 		stream_menu_open_ = demo_mode_ == "stream-menu";
 		if(demo_mode_ == "stream-touch")
 		{

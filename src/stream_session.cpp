@@ -2,6 +2,7 @@
 #include "stream_session.h"
 #include "log.h"
 #include "main_queue.h"
+#include "screenshot.h"
 #include "util.h"
 
 #include <chiaki/videoreceiver.h>
@@ -70,6 +71,7 @@ StreamSession::~StreamSession()
 		chiaki_opus_encoder_fini(&opus_encoder_);
 	}
 	decoder_.shutdown();
+	av_frame_free(&shown_frame_);
 	audio_.close();
 	haptics_.close();
 	device_motion_.set_enabled(false);
@@ -90,7 +92,8 @@ void StreamSession::apply_settings()
 {
 	audio_.set_volume((float)settings_.volume / 100.0f);
 	keyboard_.set_key_map(settings_.key_map);
-	keyboard_.set_mouse_touchpad(settings_.mouse_touchpad);
+	keyboard_.set_mouse_mode(settings_.mouse_mode);
+	keyboard_.set_mouse_sensitivity(settings_.mouse_sensitivity);
 	keyboard_.set_ps5_touchpad(is_ps5());
 	touch_.set_opacity((float)settings_.touch_opacity / 100.0f);
 	touch_.set_scale((float)settings_.touch_scale / 100.0f);
@@ -512,7 +515,8 @@ bool StreamSession::update()
 	if(AVFrame *frame = decoder_.take_frame())
 	{
 		new_picture = renderer_.upload(frame);
-		av_frame_free(&frame);
+		av_frame_free(&shown_frame_);
+		shown_frame_ = frame;
 		fps_window_frames_++;
 	}
 	if(fps_window_start_ == 0)
@@ -523,6 +527,9 @@ bool StreamSession::update()
 		fps_window_frames_ = 0;
 		fps_window_start_ = now;
 	}
+
+	if(!input_blocked_ && keyboard_.tick(now))
+		input_dirty_ = true;
 
 	if(input_dirty_)
 	{
@@ -543,6 +550,7 @@ StreamSession::Stats StreamSession::stats()
 	s.width = renderer_.width();
 	s.height = renderer_.height();
 	s.audio_queue_ms = audio_.queued_ms();
+	s.controller_battery = gamepads_.battery_percent();
 	if(session_started_ && connected_ && !quit_received_)
 	{
 		s.bitrate_mbps = session_.stream_connection.measured_bitrate;
@@ -553,6 +561,11 @@ StreamSession::Stats StreamSession::stats()
 	// streaming thread when the stream ends
 	s.frames_lost = (int)s.decoder.frames_lost;
 	return s;
+}
+
+bool StreamSession::save_screenshot(const std::string &path, std::string &error)
+{
+	return save_frame_png(shown_frame_, path, error);
 }
 
 void StreamSession::update_dualsense_intensity()

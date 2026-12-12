@@ -89,6 +89,11 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			request_disconnect();
 			return true;
 		}
+		if(sc == SDL_SCANCODE_F12 || (ctrl && sc == SDL_SCANCODE_P))
+		{
+			save_stream_screenshot();
+			return true;
+		}
 	}
 	// Keys held with Ctrl or Alt are shortcuts, not buttons
 	if((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))
@@ -125,12 +130,23 @@ void App::draw_stats_overlay()
 		s.decoder_name = "H.265, hardware (demo)";
 		s.rtt_ms = 3.4;
 		s.audio_queue_ms = 42;
+		s.decoder.bytes = 1536ull * 1024 * 1024;
+		s.controller_battery = 80;
 	}
 	char text[512];
+	double megabytes = (double)s.decoder.bytes / (1024.0 * 1024.0);
+	char data[48];
+	if(megabytes >= 1024.0)
+		SDL_snprintf(data, sizeof(data), "%.2f GB", megabytes / 1024.0);
+	else
+		SDL_snprintf(data, sizeof(data), "%.0f MB", megabytes);
+	char battery[48] = "";
+	if(s.controller_battery >= 0)
+		SDL_snprintf(battery, sizeof(battery), "  controller %d%%", s.controller_battery);
 	SDL_snprintf(text, sizeof(text),
-		"%dx%d  %.0f fps\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\n%s",
+		"%dx%d  %.0f fps\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\nvideo data %s%s\n%s",
 		s.width, s.height, s.fps, s.bitrate_mbps, s.packet_loss * 100.0, s.rtt_ms, s.audio_queue_ms,
-		s.frames_lost, (int)s.decoder.frames_dropped, s.decoder_name.c_str());
+		s.frames_lost, (int)s.decoder.frames_dropped, data, battery, s.decoder_name.c_str());
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
 	ImVec2 ts = ImGui::CalcTextSize(text);
@@ -191,10 +207,29 @@ void App::draw_stream()
 
 	if(settings.show_stats)
 		draw_stats_overlay();
+	else if((unstable_until_ms_ > now || demo_mode_ == "stream-unstable") && !stream_menu_open_)
+	{
+		// A quiet sign that stutter comes from the network, for those who don't watch the numbers
+		const char *text = "Unstable connection";
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.85f);
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 pad(dp(12), dp(7));
+		float dot = dp(8);
+		float w = dot + dp(8) + ts.x + pad.x * 2;
+		ImVec2 a(safe_max_.x - dp(12) - w, safe_min_.y + dp(12));
+		if(touch && touch->visible())
+			a = ImVec2(center.x - w * 0.5f, safe_min_.y + dp(64));
+		ImVec2 b(a.x + w, a.y + ts.y + pad.y * 2);
+		dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 170), (b.y - a.y) * 0.5f);
+		dl->AddCircleFilled(ImVec2(a.x + pad.x + dot * 0.5f, (a.y + b.y) * 0.5f), dot * 0.5f, IM_COL32(245, 180, 60, 255));
+		dl->AddText(ImVec2(a.x + pad.x + dot + dp(8), a.y + pad.y), IM_COL32(235, 238, 242, 255), text);
+		ImGui::PopFont();
+	}
 
 	if(stream_hint_until_ms_ > now && !stream_menu_open_)
 	{
 		const char *text = is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
+			: settings.mouse_mode == MouseMode::Camera ? "The mouse moves the camera. F1 opens the menu and frees the pointer"
 			: "Menu: F1, or L1 + R1 + L3 + R3 on the controller";
 		float alpha = std::min(1.0f, (float)(stream_hint_until_ms_ - now) / 600.0f);
 		ImVec2 ts = ImGui::CalcTextSize(text);
@@ -208,7 +243,7 @@ void App::draw_stream()
 
 	if(stream_menu_open_)
 		draw_stream_menu();
-	else if(session_ && now - last_mouse_activity_ms_ > 2500 && dialog_ == Dialog::None)
+	else if(session_ && (mouse_captured_ || now - last_mouse_activity_ms_ > 2500) && dialog_ == Dialog::None)
 		ImGui::SetMouseCursor(ImGuiMouseCursor_None);
 	draw_root_end();
 }
@@ -254,11 +289,20 @@ void App::draw_stream_menu()
 				session_->go_home();
 				stream_menu_open_ = false;
 			}
+			// Phones and tablets have their own screenshot button, and nowhere the user could
+			// reach to put a file
+			if(!is_mobile_platform() && ui::button("Take a screenshot", wide))
+			{
+				save_stream_screenshot();
+				stream_menu_open_ = false;
+			}
 		}
 		else
 		{
 			ui::button("Turn the microphone on", wide);
 			ui::button("PlayStation home screen", wide);
+			if(!is_mobile_platform())
+				ui::button("Take a screenshot", wide);
 		}
 
 		float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;

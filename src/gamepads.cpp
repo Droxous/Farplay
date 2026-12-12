@@ -284,6 +284,20 @@ bool Gamepads::has_dualsense() const
 	return false;
 }
 
+int Gamepads::battery_percent() const
+{
+	int lowest = -1;
+	for(const auto &pad : pads_)
+	{
+		int percent = -1;
+		if(SDL_GetGamepadPowerInfo(pad->gamepad, &percent) != SDL_POWERSTATE_ON_BATTERY || percent < 0)
+			continue;
+		if(lowest < 0 || percent < lowest)
+			lowest = percent;
+	}
+	return lowest;
+}
+
 void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
 {
 	// Sent as a raw report so the console's haptic/trigger intensity setting rides along

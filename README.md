@@ -16,10 +16,12 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away
 - Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
 - DualSense and DualShock 4 support: touchpad, motion sensors, rumble, and on PS5 adaptive triggers and haptic feedback; any other controller SDL knows works too
-- Keyboard and mouse as a controller, with keys you can rebind
+- Keyboard and mouse as a controller, with keys you can rebind; the mouse can be the touchpad or move the camera like in a PC game
 - On-screen controls for touch screens, with adjustable size and opacity; the phone's own motion sensors can stand in for the controller's
 - Microphone for voice chat
 - Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
+- Reconnects by itself when the connection drops for a moment, and shows a small sign when the network can't keep up
+- Screenshots of the game as PNG files, and a warning when the controller's battery runs low
 
 ## Getting the app
 
@@ -34,6 +36,8 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 | `Farplay-linux-x64` | Linux, 64 bit (built on Ubuntu 24.04) |
 
 GitHub hands out every artifact as a zip file (you have to be signed in to GitHub to download it): unpack it first to get at the app inside.
+
+GitHub deletes these artifacts after a while (90 days unless you changed it). To keep a version for good, push a tag that starts with `v` (for example `git tag v0.1.0 && git push origin v0.1.0`): everything is built once more, the Mac app included, and the packages are attached to a release on the repository's **Releases** page.
 
 ### Windows
 
@@ -95,13 +99,14 @@ Keyboard, by default (rebind in Settings > Controller):
 | O | Options | F | Create |
 | T | Touchpad click | Esc | PS button |
 
-The mouse moves a finger on the touchpad while its left button is held; the other buttons click the touchpad.
+The mouse moves a finger on the touchpad while its left button is held; the other buttons click the touchpad. In Settings > Controller it can be switched to move the camera instead: the mouse then drives the right stick, the left button is R2, the right button L2 and the middle button R3, and its speed can be adjusted. The stream keeps the pointer in that mode; F1 opens the menu and frees it. A stick can only turn the camera as fast as the game allows, so raise the camera sensitivity in the game's own settings for the best feel.
 
 | Shortcut | Action |
 | --- | --- |
 | F1 or Ctrl+M | Stream menu |
 | F11 or Alt+Enter | Fullscreen |
 | Ctrl+S | Statistics |
+| F12 or Ctrl+P | Screenshot (saved to Pictures/Farplay) |
 | Ctrl+Q | Disconnect |
 
 ## If something doesn't work
@@ -109,7 +114,7 @@ The mouse moves a finger on the touchpad while its left button is held; the othe
 - **The console isn't found.** Press "Search again", which asks every address on your network directly. Check that the device is on the same network as the console (not a guest network), that Remote Play is enabled on the console, and on iPhone/iPad that Local Network access is allowed. You can always add the console by its IP address.
 - **Pairing fails.** The account signed in to Farplay has to be the one signed in on the console, and the 8-digit code is only valid while the console shows it.
 - **It won't connect away from home.** Phone hotspots and some mobile networks change the ports of outgoing connections. Turn on Settings > General > "Try harder over the internet" and try again; connecting takes a little longer with it.
-- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss points at the network, dropped frames at the device.
+- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss and lost frames point at the network ("Unstable connection" appears on screen when it happens), dropped frames at the device.
 - **Anything else.** Settings > General > Show log has the details; include it when reporting a problem (it never contains your password, but remove your console's name if you prefer).
 
 ## Building from source

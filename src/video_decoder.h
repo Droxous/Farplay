@@ -38,6 +38,7 @@ class VideoDecoder
 			uint64_t frames_dropped = 0; // decoded but replaced before being shown
 			uint64_t decode_errors = 0;
 			uint64_t frames_lost = 0; // never arrived whole from the network
+			uint64_t bytes = 0;       // video data received
 			double decode_ms = 0; // smoothed time per frame
 		};
 
@@ -58,6 +59,9 @@ class VideoDecoder
 
 		// Newest undisplayed picture or nullptr. The caller frees it with av_frame_free.
 		AVFrame *take_frame();
+		// Also ask the decoder for finished pictures whenever one is collected. Set by
+		// itself for decoders that need it.
+		void set_collect_on_take(bool on) { async_output_ = on; }
 
 		// e.g. "hevc (vaapi)" or "h264 (software)"
 		std::string description();
@@ -73,6 +77,9 @@ class VideoDecoder
 		bool open_software(const AVCodec *codec, const char *label);
 		void close_locked();
 		bool decode_locked(uint8_t *buf, size_t buf_size, bool header_only = false);
+		// Collects the pictures the decoder has ready. start: performance counter value from
+		// before the data was sent, for the decode time statistic, or 0.
+		bool collect_locked(uint64_t start);
 		void deliver(AVFrame *frame);
 		static enum AVPixelFormat get_format_cb(AVCodecContext *ctx, const enum AVPixelFormat *formats);
 
@@ -84,6 +91,8 @@ class VideoDecoder
 		AVBufferRef *hw_device_ = nullptr;
 		enum AVPixelFormat hw_pix_fmt_ = AV_PIX_FMT_NONE;
 		bool hardware_active_ = false;
+		// The decoder returns pictures some time after their data went in (Android's MediaCodec)
+		std::atomic<bool> async_output_{false};
 		bool hw_format_refused_ = false;
 		std::string description_;
 		AVPacket *packet_ = nullptr;

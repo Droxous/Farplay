@@ -4,6 +4,8 @@
 
 #include "test.h"
 
+#include "screenshot.h"
+#include "util.h"
 #include "video_decoder.h"
 #include "video_renderer.h"
 
@@ -273,6 +275,123 @@ TEST(decode_with_separate_header_h264)
 TEST(decode_with_separate_header_hevc)
 {
 	run_separate_header(AV_CODEC_ID_HEVC, CHIAKI_CODEC_H265, "HEVC");
+}
+
+TEST(decoder_collects_late_pictures)
+{
+	// Some hardware decoders finish a picture a little after its data went in. Then the
+	// picture is asked for again when the renderer comes for it. With a decoder that
+	// answers straight away that must change nothing: every picture once, none twice.
+	const int count = 6;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.set_collect_on_take(true);
+	CHECK(decoder.take_frame() == nullptr);
+	int pictures = 0;
+	for(const auto &sample : stream)
+	{
+		std::vector<uint8_t> copy = sample;
+		CHECK(decoder.push_sample(copy.data(), copy.size()));
+		AVFrame *frame = decoder.take_frame();
+		CHECK(frame != nullptr);
+		if(frame)
+		{
+			pictures++;
+			av_frame_free(&frame);
+		}
+		CHECK(decoder.take_frame() == nullptr);
+	}
+	CHECK_EQ(pictures, count);
+	CHECK_EQ(decoder.stats().frames_decoded, (uint64_t)count);
+	CHECK_EQ(decoder.stats().decode_errors, (uint64_t)0);
+	decoder.shutdown();
+	// Asking a decoder that is shut down is harmless too
+	decoder.set_collect_on_take(true);
+	CHECK(decoder.take_frame() == nullptr);
+}
+
+TEST(screenshot_png)
+{
+	// Left half white, right half black, a red bar along the top (BT.709, video range)
+	const int w = 64, h = 48;
+	AVFrame *frame = av_frame_alloc();
+	frame->format = AV_PIX_FMT_YUV420P;
+	frame->width = w;
+	frame->height = h;
+	frame->colorspace = AVCOL_SPC_BT709;
+	frame->color_range = AVCOL_RANGE_MPEG;
+	CHECK(av_frame_get_buffer(frame, 0) == 0);
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			frame->data[0][y * frame->linesize[0] + x] = y < 16 ? 63 : (x < w / 2 ? 235 : 16);
+	for(int y = 0; y < h / 2; y++)
+		for(int x = 0; x < w / 2; x++)
+		{
+			frame->data[1][y * frame->linesize[1] + x] = y < 8 ? 102 : 128;
+			frame->data[2][y * frame->linesize[2] + x] = y < 8 ? 240 : 128;
+		}
+
+	std::string path = pref_path() + "screenshot-test.png";
+	std::string error;
+	CHECK(save_frame_png(frame, path, error));
+	if(!error.empty())
+		std::printf("    %s\n", error.c_str());
+	SDL_Surface *loaded = SDL_LoadPNG(path.c_str());
+	CHECK(loaded != nullptr);
+	if(loaded)
+	{
+		CHECK_EQ(loaded->w, w);
+		CHECK_EQ(loaded->h, h);
+		auto pixel = [&](int x, int y, int &r, int &g, int &b) {
+			Uint8 r8 = 0, g8 = 0, b8 = 0, a8 = 0;
+			CHECK(SDL_ReadSurfacePixel(loaded, x, y, &r8, &g8, &b8, &a8));
+			r = r8;
+			g = g8;
+			b = b8;
+		};
+		int r, g, b;
+		pixel(8, 40, r, g, b); // white
+		CHECK(r > 248 && g > 248 && b > 248);
+		pixel(56, 40, r, g, b); // black
+		CHECK(r < 8 && g < 8 && b < 8);
+		pixel(32, 4, r, g, b); // red
+		CHECK(r > 240 && g < 16 && b < 16);
+		SDL_DestroySurface(loaded);
+	}
+	SDL_RemovePath(path.c_str());
+
+	// Nothing to save, or nowhere to save it: an error, not a crash
+	error.clear();
+	CHECK(!save_frame_png(nullptr, path, error));
+	CHECK(!error.empty());
+	error.clear();
+	CHECK(!save_frame_png(frame, pref_path() + "no-such-folder/x/y.png", error));
+	CHECK(!error.empty());
+	av_frame_free(&frame);
+
+	// The name for the next one is in a folder that exists, and is not taken
+	std::string next = next_screenshot_path();
+	CHECK(!next.empty());
+	if(!next.empty())
+	{
+		CHECK(next.size() > 4 && next.compare(next.size() - 4, 4, ".png") == 0);
+		CHECK(!SDL_GetPathInfo(next.c_str(), nullptr));
+		std::string dir = next.substr(0, next.find_last_of("/\\"));
+		SDL_PathInfo info;
+		CHECK(SDL_GetPathInfo(dir.c_str(), &info) && info.type == SDL_PATHTYPE_DIRECTORY);
+	}
 }
 
 TEST(decoder_falls_back_from_hardware)

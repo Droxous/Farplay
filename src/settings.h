@@ -45,6 +45,8 @@ enum class AspectMode { Fit = 0, Zoom = 1, Stretch = 2 };
 enum class DisconnectAction { Ask = 0, StayOn = 1, Sleep = 2 };
 enum class TouchControlsMode { Auto = 0, Always = 1, Never = 2 };
 enum class HapticsMode { Auto = 0, RumbleOnly = 1, Off = 2 };
+// What the mouse does during a stream: a finger on the touchpad, or the right stick (camera)
+enum class MouseMode { Touchpad = 0, Camera = 1, Off = 2 };
 
 struct VideoSettings
 {
@@ -102,7 +104,8 @@ struct Settings
 	int rumble_strength = 100; // percent
 	bool adaptive_triggers = true;
 	bool device_motion = true; // use the phone/tablet's own gyro when no pad provides one
-	bool mouse_touchpad = true;
+	MouseMode mouse_mode = MouseMode::Touchpad;
+	int mouse_sensitivity = 100; // percent, for MouseMode::Camera
 	bool swap_cross_circle = false;
 	int stick_deadzone = 0; // percent
 	std::map<int, PadInput> key_map = default_key_map(); // SDL scancode -> input
@@ -115,6 +118,7 @@ struct Settings
 	// --- Behaviour ---
 	DisconnectAction disconnect_action = DisconnectAction::Ask;
 	bool wake_on_connect = true;
+	bool auto_reconnect = true; // once, when a running stream is cut off
 	bool verbose_log = false;
 	bool port_guessing = false; // extra connection attempts for mobile hotspots and double NAT
 

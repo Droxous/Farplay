@@ -66,6 +66,7 @@ class StreamSession
 			int width = 0, height = 0;
 			int audio_queue_ms = 0;
 			double rtt_ms = 0;
+			int controller_battery = -1; // percent, -1 unknown or on a cable
 		};
 
 		StreamSession(const Settings &settings, Gamepads &gamepads, VideoRenderer &renderer);
@@ -110,6 +111,8 @@ class StreamSession
 
 		TouchControls &touch() { return touch_; }
 		Stats stats();
+		// Saves the picture currently shown as a PNG file
+		bool save_screenshot(const std::string &path, std::string &error);
 
 	private:
 		static void event_cb(ChiakiEvent *event, void *user);
@@ -180,6 +183,9 @@ class StreamSession
 		float rumble_accum_left_ = 0, rumble_accum_right_ = 0;
 		int rumble_accum_count_ = 0;
 		std::atomic<bool> rumble_active_{false};
+
+		// The picture on screen, kept for screenshots
+		AVFrame *shown_frame_ = nullptr;
 
 		// Frame rate measurement
 		Uint64 fps_window_start_ = 0;
