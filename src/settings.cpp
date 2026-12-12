@@ -86,6 +86,39 @@ const PadInputInfo kPadInputs[(int)PadInput::Count] = {
 	{"rs_right", "Right stick right"},
 };
 
+struct PadSourceInfo
+{
+	const char *id;
+	const char *name;
+	int target;
+};
+
+const PadSourceInfo kPadSources[(int)PadSource::Count] = {
+	{"south", "Bottom button (Cross, A)", (int)PadInput::Cross},
+	{"east", "Right button (Circle, B)", (int)PadInput::Circle},
+	{"west", "Left button (Square, X)", (int)PadInput::Square},
+	{"north", "Top button (Triangle, Y)", (int)PadInput::Triangle},
+	{"dpad_up", "D-pad up", (int)PadInput::DpadUp},
+	{"dpad_down", "D-pad down", (int)PadInput::DpadDown},
+	{"dpad_left", "D-pad left", (int)PadInput::DpadLeft},
+	{"dpad_right", "D-pad right", (int)PadInput::DpadRight},
+	{"left_shoulder", "Left shoulder (L1, LB)", (int)PadInput::L1},
+	{"right_shoulder", "Right shoulder (R1, RB)", (int)PadInput::R1},
+	{"left_trigger", "Left trigger (L2, LT)", (int)PadInput::L2},
+	{"right_trigger", "Right trigger (R2, RT)", (int)PadInput::R2},
+	{"left_stick", "Left stick click", (int)PadInput::L3},
+	{"right_stick", "Right stick click", (int)PadInput::R3},
+	{"start", "Start (Options, Menu)", (int)PadInput::Options},
+	{"back", "Back (Create, View)", (int)PadInput::Create},
+	{"guide", "Guide (PS, Home)", (int)PadInput::PS},
+	{"touchpad", "Touchpad click", (int)PadInput::Touchpad},
+	{"misc", "Extra button (mute, share, capture)", kPadTargetMic},
+	{"paddle_right1", "Back paddle, upper right", kPadTargetNone},
+	{"paddle_left1", "Back paddle, upper left", kPadTargetNone},
+	{"paddle_right2", "Back paddle, lower right", kPadTargetNone},
+	{"paddle_left2", "Back paddle, lower left", kPadTargetNone},
+};
+
 template<typename T>
 void get(const json &j, const char *key, T &out)
 {
@@ -157,6 +190,44 @@ const char *pad_input_id(PadInput input)
 {
 	int i = (int)input;
 	return (i >= 0 && i < (int)PadInput::Count) ? kPadInputs[i].id : "";
+}
+
+const char *pad_source_name(PadSource source)
+{
+	int i = (int)source;
+	return i >= 0 && i < (int)PadSource::Count ? kPadSources[i].name : "";
+}
+
+const char *pad_source_id(PadSource source)
+{
+	int i = (int)source;
+	return i >= 0 && i < (int)PadSource::Count ? kPadSources[i].id : "";
+}
+
+int default_pad_target(PadSource source)
+{
+	int i = (int)source;
+	return i >= 0 && i < (int)PadSource::Count ? kPadSources[i].target : kPadTargetNone;
+}
+
+std::array<int, (int)PadSource::Count> Settings::resolved_pad_map() const
+{
+	std::array<int, (int)PadSource::Count> out{};
+	for(int i = 0; i < (int)PadSource::Count; i++)
+		out[i] = kPadSources[i].target;
+	if(swap_cross_circle)
+	{
+		out[(int)PadSource::South] = (int)PadInput::Circle;
+		out[(int)PadSource::East] = (int)PadInput::Cross;
+	}
+	for(const auto &[source, target] : pad_map)
+	{
+		if(source < 0 || source >= (int)PadSource::Count)
+			continue;
+		if(target == kPadTargetNone || target == kPadTargetMic || (target >= 0 && target < kPadInputButtonCount))
+			out[source] = target;
+	}
+	return out;
 }
 
 std::map<int, PadInput> Settings::default_key_map()
@@ -273,6 +344,20 @@ std::string Settings::to_json() const
 	json keys = json::object();
 	for(const auto &[scancode, input] : key_map)
 		keys[std::to_string(scancode)] = pad_input_id(input);
+	json pads = json::object();
+	for(const auto &[source, target] : pad_map)
+	{
+		if(source < 0 || source >= (int)PadSource::Count)
+			continue;
+		pads[kPadSources[source].id] = target >= 0 && target < kPadInputButtonCount ? kPadInputs[target].id : target == kPadTargetMic ? "mic" : "none";
+	}
+	json layout = json::object();
+	for(const auto &[group, placement] : touch_layout)
+	{
+		if(placement.is_default())
+			continue;
+		layout[group] = {{"dx", placement.dx}, {"dy", placement.dy}, {"scale", placement.scale}, {"hidden", placement.hidden}};
+	}
 	j["controller"] = {
 		{"haptics", (int)haptics},
 		{"rumble_strength", rumble_strength},
@@ -281,13 +366,16 @@ std::string Settings::to_json() const
 		{"mouse_mode", (int)mouse_mode},
 		{"mouse_sensitivity", mouse_sensitivity},
 		{"swap_cross_circle", swap_cross_circle},
+		{"swap_sticks", swap_sticks},
 		{"stick_deadzone", stick_deadzone},
 		{"key_map", keys},
+		{"pad_map", pads},
 	};
 	j["touch"] = {
 		{"mode", (int)touch_controls},
 		{"opacity", touch_opacity},
 		{"scale", touch_scale},
+		{"layout", layout},
 	};
 	j["behaviour"] = {
 		{"disconnect_action", (int)disconnect_action},
@@ -295,6 +383,8 @@ std::string Settings::to_json() const
 		{"auto_reconnect", auto_reconnect},
 		{"verbose_log", verbose_log},
 		{"port_guessing", port_guessing},
+		{"console_keyboard", console_keyboard},
+		{"connect_on_start", connect_on_start},
 	};
 	j["window"] = {{"width", window_width}, {"height", window_height}};
 
@@ -396,6 +486,31 @@ bool Settings::from_json(const std::string &text)
 			}
 			key_map = loaded;
 		}
+		get(*it, "swap_sticks", swap_sticks);
+		if(auto pads = it->find("pad_map"); pads != it->end() && pads->is_object())
+		{
+			std::map<int, int> loaded;
+			for(auto k = pads->begin(); k != pads->end(); ++k)
+			{
+				if(!k.value().is_string())
+					continue;
+				int source = -1;
+				for(int i = 0; i < (int)PadSource::Count; i++)
+					if(k.key() == kPadSources[i].id)
+						source = i;
+				if(source < 0)
+					continue;
+				std::string id = k.value().get<std::string>();
+				if(id == "none")
+					loaded[source] = kPadTargetNone;
+				if(id == "mic")
+					loaded[source] = kPadTargetMic;
+				for(int i = 0; i < kPadInputButtonCount; i++)
+					if(id == kPadInputs[i].id)
+						loaded[source] = i;
+			}
+			pad_map = loaded;
+		}
 	}
 	if(auto it = j.find("touch"); it != j.end() && it->is_object())
 	{
@@ -404,6 +519,30 @@ bool Settings::from_json(const std::string &text)
 		touch_opacity = std::clamp(touch_opacity, 10, 100);
 		get(*it, "scale", touch_scale);
 		touch_scale = std::clamp(touch_scale, 60, 160);
+		if(auto layout = it->find("layout"); layout != it->end() && layout->is_object())
+		{
+			std::map<std::string, TouchPlacement> loaded;
+			for(auto g = layout->begin(); g != layout->end(); ++g)
+			{
+				if(!g.value().is_object() || g.key().empty() || g.key().size() > 32)
+					continue;
+				TouchPlacement placement;
+				get(g.value(), "dx", placement.dx);
+				get(g.value(), "dy", placement.dy);
+				get(g.value(), "scale", placement.scale);
+				get(g.value(), "hidden", placement.hidden);
+				// Anything a damaged file could hold still has to give a usable screen
+				if(!(placement.dx >= -1.0f && placement.dx <= 1.0f))
+					placement.dx = 0;
+				if(!(placement.dy >= -1.0f && placement.dy <= 1.0f))
+					placement.dy = 0;
+				if(!(placement.scale >= kTouchScaleMin && placement.scale <= kTouchScaleMax))
+					placement.scale = 1.0f;
+				if(!placement.is_default())
+					loaded[g.key()] = placement;
+			}
+			touch_layout = loaded;
+		}
 	}
 	if(auto it = j.find("behaviour"); it != j.end() && it->is_object())
 	{
@@ -412,6 +551,8 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "auto_reconnect", auto_reconnect);
 		get(*it, "verbose_log", verbose_log);
 		get(*it, "port_guessing", port_guessing);
+		get(*it, "console_keyboard", console_keyboard);
+		get(*it, "connect_on_start", connect_on_start);
 	}
 	if(auto it = j.find("window"); it != j.end() && it->is_object())
 	{

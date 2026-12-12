@@ -53,6 +53,11 @@ class StreamSession
 			std::function<void(bool incorrect)> login_pin_requested;
 			std::function<void(const RegisteredHost &host)> auto_registered;
 			std::function<void(const std::string &nickname)> nickname_received;
+			// The console wants text typed (only when Settings::console_keyboard is on).
+			// text: what the field holds already.
+			std::function<void(const std::string &text)> keyboard_opened;
+			// The console closed its text field by itself
+			std::function<void()> keyboard_closed;
 		};
 
 		struct Stats
@@ -81,6 +86,9 @@ class StreamSession
 		void sleep_console();
 		void go_home();
 		void set_login_pin(const std::string &pin);
+		// Text entry on the console: what the field should hold now, then accept or cancel
+		void keyboard_set_text(const std::string &text);
+		void keyboard_finish(bool accept);
 		void toggle_mic();
 		bool mic_muted() const { return mic_muted_; }
 		bool mic_allowed() const { return audio_ready_; }
@@ -121,7 +129,7 @@ class StreamSession
 		static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user);
 		static void cant_display_cb(void *user, bool cant_display);
 
-		void handle_event_main(const ChiakiEvent &event, const std::string &quit_message);
+		void handle_event_main(const ChiakiEvent &event, const std::string &text);
 		void psn_connect_thread(std::string duid, bool ps5);
 		void send_input(bool force);
 		void post(std::function<void()> fn);

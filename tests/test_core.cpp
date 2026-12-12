@@ -163,6 +163,21 @@ TEST(settings_round_trip)
 	s.touch_controls = TouchControlsMode::Always;
 	s.touch_opacity = 80;
 	s.touch_scale = 120;
+	s.swap_sticks = true;
+	s.pad_map[(int)PadSource::PaddleLeft1] = (int)PadInput::L3;
+	s.pad_map[(int)PadSource::Guide] = kPadTargetNone;
+	s.pad_map[(int)PadSource::North] = kPadTargetMic;
+	TouchPlacement moved;
+	moved.dx = 0.125f;
+	moved.dy = -0.25f;
+	moved.scale = 1.5f;
+	s.touch_layout["lstick"] = moved;
+	TouchPlacement gone;
+	gone.hidden = true;
+	s.touch_layout["l3"] = gone;
+	s.touch_layout["ps"] = TouchPlacement(); // nothing changed: not worth storing
+	s.console_keyboard = true;
+	s.connect_on_start = "Living Room PS5";
 	s.disconnect_action = DisconnectAction::Sleep;
 	s.wake_on_connect = false;
 	s.window_width = 1600;
@@ -210,6 +225,16 @@ TEST(settings_round_trip)
 	CHECK_EQ((int)r.touch_controls, (int)TouchControlsMode::Always);
 	CHECK_EQ(r.touch_opacity, 80);
 	CHECK_EQ(r.touch_scale, 120);
+	CHECK_EQ(r.swap_sticks, true);
+	CHECK(r.pad_map == s.pad_map);
+	CHECK_EQ(r.touch_layout.size(), (size_t)2);
+	CHECK_NEAR(r.touch_layout["lstick"].dx, 0.125f, 1e-6);
+	CHECK_NEAR(r.touch_layout["lstick"].dy, -0.25f, 1e-6);
+	CHECK_NEAR(r.touch_layout["lstick"].scale, 1.5f, 1e-6);
+	CHECK(!r.touch_layout["lstick"].hidden);
+	CHECK(r.touch_layout["l3"].hidden);
+	CHECK_EQ(r.console_keyboard, true);
+	CHECK_EQ(r.connect_on_start, std::string("Living Room PS5"));
 	CHECK_EQ((int)r.disconnect_action, (int)DisconnectAction::Sleep);
 	CHECK_EQ(r.wake_on_connect, false);
 	CHECK_EQ(r.window_width, 1600);
@@ -926,6 +951,392 @@ TEST(device_motion_remap)
 	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE, upright_landscape, out);
 	CHECK_NEAR(out[1], 0, 1e-6);
 	CHECK_NEAR(std::fabs(out[2]), 1, 1e-6);
+}
+
+TEST(pad_map_resolution)
+{
+	Settings s;
+	auto map = s.resolved_pad_map();
+	CHECK_EQ(map[(int)PadSource::South], (int)PadInput::Cross);
+	CHECK_EQ(map[(int)PadSource::East], (int)PadInput::Circle);
+	CHECK_EQ(map[(int)PadSource::LeftTrigger], (int)PadInput::L2);
+	CHECK_EQ(map[(int)PadSource::Back], (int)PadInput::Create);
+	CHECK_EQ(map[(int)PadSource::PaddleLeft2], kPadTargetNone);
+	CHECK_EQ(map[(int)PadSource::Misc], kPadTargetMic);
+	// Every source has a name and an id of its own
+	std::set<std::string> ids;
+	for(int i = 0; i < (int)PadSource::Count; i++)
+	{
+		CHECK(*pad_source_name((PadSource)i) != 0);
+		ids.insert(pad_source_id((PadSource)i));
+	}
+	CHECK_EQ(ids.size(), (size_t)PadSource::Count);
+
+	s.swap_cross_circle = true;
+	map = s.resolved_pad_map();
+	CHECK_EQ(map[(int)PadSource::South], (int)PadInput::Circle);
+	CHECK_EQ(map[(int)PadSource::East], (int)PadInput::Cross);
+	// What was chosen by hand wins over the switch
+	s.pad_map[(int)PadSource::South] = (int)PadInput::Triangle;
+	s.pad_map[(int)PadSource::PaddleRight1] = (int)PadInput::R3;
+	s.pad_map[(int)PadSource::Guide] = kPadTargetNone;
+	// Nonsense is left out: a stick direction is no button, and there is no such source
+	s.pad_map[(int)PadSource::West] = (int)PadInput::LeftStickUp;
+	s.pad_map[(int)PadSource::North] = 999;
+	s.pad_map[500] = (int)PadInput::Cross;
+	s.pad_map[-3] = (int)PadInput::Cross;
+	map = s.resolved_pad_map();
+	CHECK_EQ(map[(int)PadSource::South], (int)PadInput::Triangle);
+	CHECK_EQ(map[(int)PadSource::East], (int)PadInput::Cross);
+	CHECK_EQ(map[(int)PadSource::PaddleRight1], (int)PadInput::R3);
+	CHECK_EQ(map[(int)PadSource::Guide], kPadTargetNone);
+	CHECK_EQ(map[(int)PadSource::West], (int)PadInput::Square);
+	CHECK_EQ(map[(int)PadSource::North], (int)PadInput::Triangle);
+
+	// Unknown names in a settings file are skipped, known ones kept
+	Settings loaded;
+	CHECK(loaded.from_json("{\"controller\": {\"pad_map\": {\"south\": \"circle\", \"warp\": \"cross\", \"east\": \"hyperdrive\", "
+		"\"guide\": \"none\", \"misc\": 7, \"back\": \"ls_up\", \"paddle_left1\": \"mic\"}}}"));
+	CHECK_EQ(loaded.pad_map.size(), (size_t)3);
+	CHECK_EQ(loaded.pad_map[(int)PadSource::South], (int)PadInput::Circle);
+	CHECK_EQ(loaded.pad_map[(int)PadSource::Guide], kPadTargetNone);
+	CHECK_EQ(loaded.pad_map[(int)PadSource::PaddleLeft1], kPadTargetMic);
+
+	// Buttons have a controller bit, triggers and stick directions don't
+	CHECK_EQ(pad_input_button(PadInput::Cross), (uint32_t)CHIAKI_CONTROLLER_BUTTON_CROSS);
+	CHECK_EQ(pad_input_button(PadInput::Create), (uint32_t)CHIAKI_CONTROLLER_BUTTON_SHARE);
+	CHECK_EQ(pad_input_button(PadInput::L2), (uint32_t)0);
+	CHECK_EQ(pad_input_button(PadInput::RightStickUp), (uint32_t)0);
+	std::set<uint32_t> bits;
+	for(int i = 0; i < kPadInputButtonCount; i++)
+		if(uint32_t bit = pad_input_button((PadInput)i))
+			bits.insert(bit);
+	CHECK_EQ(bits.size(), (size_t)kPadInputButtonCount - 2);
+	CHECK_EQ(pad_source_from_sdl(SDL_GAMEPAD_BUTTON_SOUTH), (int)PadSource::South);
+	CHECK_EQ(pad_source_from_sdl(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2), (int)PadSource::PaddleLeft2);
+	CHECK_EQ(pad_source_from_sdl(SDL_GAMEPAD_BUTTON_MISC6), -1);
+}
+
+// A controller that exists only in software, for driving Gamepads the way a real one would
+struct VirtualPad
+{
+	SDL_JoystickID id = 0;
+	SDL_Joystick *joystick = nullptr;
+	bool ok = false;
+
+	VirtualPad()
+	{
+		if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+			return;
+		SDL_VirtualJoystickDesc desc;
+		SDL_INIT_INTERFACE(&desc);
+		desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+		desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+		desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+		desc.name = "Farplay test controller";
+		id = SDL_AttachVirtualJoystick(&desc);
+		if(!id)
+			return;
+		joystick = SDL_OpenJoystick(id);
+		ok = joystick != nullptr && SDL_IsGamepad(id);
+	}
+	~VirtualPad()
+	{
+		if(joystick)
+			SDL_CloseJoystick(joystick);
+		if(id)
+			SDL_DetachVirtualJoystick(id);
+		SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+	}
+	// Hands everything that happened to the controllers on
+	void pump(Gamepads &pads)
+	{
+		SDL_UpdateJoysticks();
+		SDL_UpdateGamepads();
+		SDL_Event e;
+		while(SDL_PollEvent(&e))
+			pads.handle_event(e);
+	}
+	void button(Gamepads &pads, SDL_GamepadButton b, bool down)
+	{
+		SDL_SetJoystickVirtualButton(joystick, b, down);
+		pump(pads);
+	}
+	void axis(Gamepads &pads, SDL_GamepadAxis a, Sint16 value)
+	{
+		SDL_SetJoystickVirtualAxis(joystick, a, value);
+		pump(pads);
+	}
+	// pull: 0 = released, 1 = all the way. A trigger's own axis runs over the whole range.
+	void trigger(Gamepads &pads, SDL_GamepadAxis a, float pull)
+	{
+		axis(pads, a, (Sint16)(-32768.0f + pull * 65535.0f));
+	}
+};
+
+TEST(gamepad_remapping)
+{
+	VirtualPad pad;
+	if(!pad.ok)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	Gamepads pads;
+	pad.pump(pads);
+	if(pads.count() == 0)
+	{
+		// The controller was there before the Gamepads object listened
+		SDL_Event added{};
+		added.type = SDL_EVENT_GAMEPAD_ADDED;
+		added.gdevice.which = pad.id;
+		pads.handle_event(added);
+	}
+	CHECK_EQ(pads.count(), 1);
+	if(pads.count() != 1)
+		return;
+
+	// As it comes
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+	CHECK_EQ((int)pads.state().l2_state, 0);
+	CHECK_EQ((int)pads.state().r2_state, 0);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, true);
+	CHECK_EQ(pads.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_CROSS);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 1);
+	CHECK_EQ((int)pads.state().r2_state, 0xff);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0.5f);
+	CHECK(pads.state().r2_state > 0x70 && pads.state().r2_state < 0x90);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+	CHECK_EQ((int)pads.state().r2_state, 0);
+	// A paddle does nothing until it is given a job
+	pad.button(pads, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, true);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+
+	Settings s;
+	s.pad_map[(int)PadSource::PaddleLeft1] = (int)PadInput::L3;
+	s.pad_map[(int)PadSource::South] = (int)PadInput::Circle;
+	s.pad_map[(int)PadSource::East] = (int)PadInput::Circle;
+	s.pad_map[(int)PadSource::West] = (int)PadInput::R2;
+	s.pad_map[(int)PadSource::LeftTrigger] = (int)PadInput::L1;
+	s.pad_map[(int)PadSource::Guide] = kPadTargetNone;
+	Gamepads::Options options;
+	options.map = s.resolved_pad_map();
+	pads.set_options(options);
+	// The paddle is still held: it takes up its new job at once
+	CHECK_EQ(pads.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_L3);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, false);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+
+	// Two buttons with the same job: it stays pressed until both are let go
+	pad.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, true);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_EAST, true);
+	CHECK_EQ(pads.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_MOON);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK_EQ(pads.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_MOON);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_EAST, false);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+
+	// A button as a trigger pulls it all the way; a trigger as a button needs a real pull
+	pad.button(pads, SDL_GAMEPAD_BUTTON_WEST, true);
+	CHECK_EQ((int)pads.state().r2_state, 0xff);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_WEST, false);
+	CHECK_EQ((int)pads.state().r2_state, 0);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0.1f);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+	CHECK_EQ((int)pads.state().l2_state, 0);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0.9f);
+	CHECK_EQ(pads.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_L1);
+	CHECK_EQ((int)pads.state().l2_state, 0);
+	pad.trigger(pads, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+
+	// Switched off
+	pad.button(pads, SDL_GAMEPAD_BUTTON_GUIDE, true);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+	pad.button(pads, SDL_GAMEPAD_BUTTON_GUIDE, false);
+
+	// Sticks: as they are, then swapped
+	pad.axis(pads, SDL_GAMEPAD_AXIS_LEFTX, 20000);
+	pad.axis(pads, SDL_GAMEPAD_AXIS_RIGHTY, -10000);
+	CHECK_EQ((int)pads.state().left_x, 20000);
+	CHECK_EQ((int)pads.state().right_y, -10000);
+	options.swap_sticks = true;
+	pads.set_options(options);
+	CHECK_EQ((int)pads.state().right_x, 20000);
+	CHECK_EQ((int)pads.state().left_y, -10000);
+	CHECK_EQ((int)pads.state().left_x, 0);
+	CHECK_EQ((int)pads.state().right_y, 0);
+
+	// Starting a stream forgets what was held before it
+	pad.button(pads, SDL_GAMEPAD_BUTTON_NORTH, true);
+	CHECK(pads.state().buttons != 0);
+	pads.set_streaming(true);
+	CHECK_EQ(pads.state().buttons, (uint32_t)0);
+	pads.set_streaming(false);
+}
+
+TEST(touch_controls_arranging)
+{
+	const float w = 1280, h = 720;
+	TouchControls plain;
+	plain.set_visible(true);
+	plain.layout(w, h, 40, 0, 40, 20);
+
+	// Every control belongs to a group that has a name, and every group has controls
+	for(const auto &c : plain.controls())
+		CHECK(*TouchControls::group_name(c.group) != 0);
+	for(const auto &g : TouchControls::groups())
+	{
+		SDL_FRect box;
+		CHECK(plain.group_bounds(g.id, box));
+		CHECK(box.w > 0 && box.h > 0);
+	}
+	SDL_FRect nothing;
+	CHECK(!plain.group_bounds("no-such-group", nothing));
+
+	// Without changes, and with changes that make no sense, the layout is the usual one
+	TouchControls tc;
+	tc.set_visible(true);
+	std::map<std::string, TouchPlacement> junk;
+	junk["no-such-group"].dx = 0.3f;
+	junk["ps"] = TouchPlacement();
+	tc.set_placements(junk);
+	CHECK(tc.placements().empty());
+	tc.layout(w, h, 40, 0, 40, 20);
+	CHECK_EQ(tc.controls().size(), plain.controls().size());
+	for(size_t i = 0; i < tc.controls().size() && i < plain.controls().size(); i++)
+	{
+		CHECK_NEAR(tc.controls()[i].x, plain.controls()[i].x, 1e-3);
+		CHECK_NEAR(tc.controls()[i].y, plain.controls()[i].y, 1e-3);
+		CHECK_NEAR(tc.controls()[i].w, plain.controls()[i].w, 1e-3);
+	}
+
+	// Moving: the group follows the finger, the others stay
+	SDL_FRect before, after, other_before, other_after;
+	tc.group_bounds("lstick", before);
+	tc.group_bounds("dpad", other_before);
+	tc.move_group("lstick", 100, -50);
+	tc.group_bounds("lstick", after);
+	tc.group_bounds("dpad", other_after);
+	CHECK_NEAR(after.x - before.x, 100, 0.01);
+	CHECK_NEAR(after.y - before.y, -50, 0.01);
+	CHECK_NEAR(after.w, before.w, 0.01);
+	CHECK_NEAR(other_after.x, other_before.x, 1e-3);
+	CHECK_EQ(tc.placements().size(), (size_t)1);
+	CHECK(std::string(tc.group_at(after.x + after.w / 2, after.y + after.h / 2)) == "lstick");
+	CHECK(tc.group_at(before.x + 2, before.y + before.h - 2) == nullptr);
+	// The four face buttons move as one
+	SDL_FRect face_before, face_after;
+	tc.group_bounds("face", face_before);
+	tc.move_group("face", -30, 0);
+	tc.group_bounds("face", face_after);
+	CHECK_NEAR(face_after.x - face_before.x, -30, 0.01);
+	CHECK_NEAR(face_after.w, face_before.w, 0.01);
+
+	// Not past the edge of the screen, and coming back needs no extra distance
+	tc.move_group("lstick", -5000, 5000);
+	tc.group_bounds("lstick", after);
+	CHECK_NEAR(after.x, 0, 0.01);
+	CHECK_NEAR(after.y + after.h, h, 0.01);
+	tc.move_group("lstick", 10, -10);
+	tc.group_bounds("lstick", after);
+	CHECK_NEAR(after.x, 10, 0.01);
+	CHECK_NEAR(after.y + after.h, h - 10, 0.01);
+
+	// Resizing keeps the centre, stays within limits, and steps back to exactly the usual size
+	tc.set_placements({});
+	tc.group_bounds("dpad", before);
+	tc.scale_group("dpad", 1.1f);
+	tc.group_bounds("dpad", after);
+	CHECK_NEAR(after.w, before.w * 1.1f, 0.01);
+	CHECK_NEAR(after.x + after.w / 2, before.x + before.w / 2, 0.01);
+	CHECK_NEAR(after.y + after.h / 2, before.y + before.h / 2, 0.01);
+	tc.scale_group("dpad", 1.0f / 1.1f);
+	CHECK(tc.placements().empty());
+	for(int i = 0; i < 40; i++)
+		tc.scale_group("dpad", 1.1f);
+	CHECK_NEAR(tc.placements().at("dpad").scale, kTouchScaleMax, 1e-6);
+	for(int i = 0; i < 80; i++)
+		tc.scale_group("dpad", 1.0f / 1.1f);
+	CHECK_NEAR(tc.placements().at("dpad").scale, kTouchScaleMin, 1e-6);
+	tc.scale_group("dpad", 0);
+	tc.scale_group("no-such-group", 2);
+	CHECK_EQ(tc.placements().size(), (size_t)1);
+
+	// Hidden: not there while playing, but still there to be picked up while arranging
+	tc.set_placements({});
+	int cross = -1;
+	for(size_t i = 0; i < tc.controls().size(); i++)
+		if(tc.controls()[i].button == CHIAKI_CONTROLLER_BUTTON_CROSS && tc.controls()[i].kind == TouchControls::Kind::Button)
+			cross = (int)i;
+	CHECK(cross >= 0);
+	if(cross < 0)
+		return;
+	float cx = tc.controls()[(size_t)cross].x, cy = tc.controls()[(size_t)cross].y;
+	CHECK_EQ(tc.hit_test(cx, cy), cross);
+	tc.set_group_hidden("face", true);
+	CHECK(tc.group_hidden("face"));
+	CHECK_EQ(tc.hit_test(cx, cy), -1);
+	SDL_FRect video{0, 0, w, h};
+	SDL_Event down{};
+	down.type = SDL_EVENT_FINGER_DOWN;
+	down.tfinger.fingerID = 7;
+	down.tfinger.x = cx / w;
+	down.tfinger.y = cy / h;
+	tc.handle_event(down, video);
+	// The touch falls through to the touchpad instead of pressing the button
+	CHECK_EQ(tc.state().buttons, (uint32_t)0);
+	CHECK(tc.state().touches[0].id >= 0 || tc.state().touches[1].id >= 0);
+	tc.reset();
+	tc.set_editing(true);
+	CHECK_EQ(tc.hit_test(cx, cy), cross);
+	CHECK(std::string(tc.group_at(cx, cy)) == "face");
+	tc.set_editing(false);
+	tc.set_group_hidden("face", false);
+	CHECK(tc.placements().empty());
+	// The way into the menu can't be hidden, not even by a settings file
+	tc.set_group_hidden("menu", true);
+	CHECK(!tc.group_hidden("menu"));
+	std::map<std::string, TouchPlacement> sneaky;
+	sneaky["menu"].hidden = true;
+	sneaky["menu"].dx = 0.1f;
+	tc.set_placements(sneaky);
+	CHECK(!tc.group_hidden("menu"));
+
+	// A layout made on one screen still fits on a much smaller one
+	std::map<std::string, TouchPlacement> far;
+	far["rstick"].dx = 0.9f;
+	far["rstick"].dy = 0.9f;
+	far["rstick"].scale = 2.0f;
+	far["l1"].dx = -0.9f;
+	far["l1"].dy = -0.9f;
+	tc.set_placements(far);
+	const float sizes[][2] = {{640, 360}, {390, 844}, {2732, 2048}};
+	for(const auto &size : sizes)
+	{
+		tc.layout(size[0], size[1], 0, 0, 0, 0);
+		for(const auto &g : TouchControls::groups())
+		{
+			SDL_FRect box;
+			CHECK(tc.group_bounds(g.id, box));
+			CHECK(box.x >= -0.01f && box.y >= -0.01f);
+			CHECK(box.x + box.w <= size[0] + 0.01f && box.y + box.h <= size[1] + 0.01f);
+		}
+	}
+
+	// Bad values in a settings file are dropped or limited
+	Settings loaded;
+	CHECK(loaded.from_json("{\"touch\": {\"layout\": {\"dpad\": {\"dx\": 55, \"dy\": \"up\", \"scale\": 900, \"hidden\": true}, "
+		"\"lstick\": 4, \"face\": {\"dx\": 0.25}}}}"));
+	CHECK_EQ(loaded.touch_layout.size(), (size_t)2);
+	CHECK_NEAR(loaded.touch_layout["dpad"].dx, 0, 1e-6);
+	CHECK_NEAR(loaded.touch_layout["dpad"].scale, 1.0f, 1e-6);
+	CHECK(loaded.touch_layout["dpad"].hidden);
+	CHECK_NEAR(loaded.touch_layout["face"].dx, 0.25f, 1e-6);
 }
 
 TEST(touch_controls_layout)

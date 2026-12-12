@@ -113,6 +113,9 @@ void App::draw_dialogs()
 		case Dialog::LoginPin:
 			draw_login_pin_dialog();
 			break;
+		case Dialog::ConsoleKeyboard:
+			draw_console_keyboard_dialog();
+			break;
 		case Dialog::Message:
 			draw_message_dialog();
 			break;
@@ -438,6 +441,16 @@ void App::draw_console_menu_dialog()
 			reg->login_pin = menu_login_pin_;
 			mark_settings_dirty();
 		}
+		ImGui::Dummy(ImVec2(0, dp(2)));
+		bool on_start = !settings.connect_on_start.empty() && to_lower(settings.connect_on_start) == to_lower(console.name);
+		if(toggle("onstart", &on_start))
+		{
+			settings.connect_on_start = on_start ? console.name : std::string();
+			mark_settings_dirty();
+		}
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Connect when Farplay starts");
 	}
 	ImGui::Dummy(ImVec2(0, dp(2)));
 	if(console.manual)
@@ -459,8 +472,10 @@ void App::draw_console_menu_dialog()
 		{
 			std::array<uint8_t, 6> mac = console.mac;
 			std::string name = console.name;
-			show_confirm("Forget " + name + "?", "This device will have to be paired with the console again before it can connect.", "Forget", [this, mac] {
+			show_confirm("Forget " + name + "?", "This device will have to be paired with the console again before it can connect.", "Forget", [this, mac, name] {
 				settings.remove_registered(mac.data());
+				if(to_lower(settings.connect_on_start) == to_lower(name))
+					settings.connect_on_start.clear();
 				std::string mac_hex = hex_encode(mac.data(), mac.size());
 				for(auto &m : settings.manual_hosts)
 					if(m.mac_hex == mac_hex)
@@ -521,6 +536,38 @@ void App::draw_login_pin_dialog()
 			session_->stop();
 	}
 	end_dialog(Dialog::LoginPin);
+}
+
+void App::draw_console_keyboard_dialog()
+{
+	if(!begin_dialog("Type for the console", 520))
+		return;
+	text_dim_wrapped("What you type here goes into the text field on the console.");
+	if(dialog_just_opened_)
+		ImGui::SetKeyboardFocusHere();
+	ImGui::SetNextItemWidth(-FLT_MIN);
+	bool enter = ImGui::InputText("##consoletext", console_keyboard_.text, sizeof(console_keyboard_.text), ImGuiInputTextFlags_EnterReturnsTrue);
+	// The console follows along as the text changes
+	if(console_keyboard_.sent != console_keyboard_.text)
+	{
+		console_keyboard_.sent = console_keyboard_.text;
+		if(session_)
+			session_->keyboard_set_text(console_keyboard_.sent);
+	}
+	int pressed = dialog_buttons("Cancel", "Done");
+	if(pressed == 2 || enter)
+	{
+		if(session_)
+			session_->keyboard_finish(true);
+		close_dialog();
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		if(session_)
+			session_->keyboard_finish(false);
+		close_dialog();
+	}
+	end_dialog(Dialog::ConsoleKeyboard);
 }
 
 void App::draw_message_dialog()

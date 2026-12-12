@@ -95,6 +95,19 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			return true;
 		}
 	}
+	if(event.type == SDL_EVENT_KEY_DOWN && (event.key.mod & SDL_KMOD_CTRL)
+		&& (event.key.scancode == SDL_SCANCODE_UP || event.key.scancode == SDL_SCANCODE_DOWN))
+	{
+		// Holding the key keeps going
+		int volume = SDL_clamp(settings.volume + (event.key.scancode == SDL_SCANCODE_UP ? 5 : -5), 0, 100);
+		if(volume != settings.volume)
+		{
+			settings.volume = volume;
+			apply_settings();
+		}
+		volume_shown_until_ms_ = SDL_GetTicks() + 1500;
+		return true;
+	}
 	// Keys held with Ctrl or Alt are shortcuts, not buttons
 	if((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))
 		&& event.type == SDL_EVENT_KEY_DOWN)
@@ -143,9 +156,16 @@ void App::draw_stats_overlay()
 	char battery[48] = "";
 	if(s.controller_battery >= 0)
 		SDL_snprintf(battery, sizeof(battery), "  controller %d%%", s.controller_battery);
+	// How long the stream has been running
+	Uint64 seconds = session_ && stream_connected_ms_ ? (SDL_GetTicks() - stream_connected_ms_) / 1000 : 83 * 60 + 7;
+	char time[32];
+	if(seconds >= 3600)
+		SDL_snprintf(time, sizeof(time), "%d:%02d:%02d", (int)(seconds / 3600), (int)(seconds / 60 % 60), (int)(seconds % 60));
+	else
+		SDL_snprintf(time, sizeof(time), "%d:%02d", (int)(seconds / 60), (int)(seconds % 60));
 	SDL_snprintf(text, sizeof(text),
-		"%dx%d  %.0f fps\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\nvideo data %s%s\n%s",
-		s.width, s.height, s.fps, s.bitrate_mbps, s.packet_loss * 100.0, s.rtt_ms, s.audio_queue_ms,
+		"%dx%d  %.0f fps  %s\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\nvideo data %s%s\n%s",
+		s.width, s.height, s.fps, time, s.bitrate_mbps, s.packet_loss * 100.0, s.rtt_ms, s.audio_queue_ms,
 		s.frames_lost, (int)s.decoder.frames_dropped, data, battery, s.decoder_name.c_str());
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
@@ -179,6 +199,7 @@ void App::draw_stream()
 		{
 			touch->set_opacity((float)settings.touch_opacity / 100.0f);
 			touch->set_scale((float)settings.touch_scale / 100.0f);
+			touch->set_placements(settings.touch_layout);
 		}
 		touch->layout(io.DisplaySize.x, io.DisplaySize.y, safe_min_.x, safe_min_.y,
 			io.DisplaySize.x - safe_max_.x, io.DisplaySize.y - safe_max_.y);
@@ -224,6 +245,21 @@ void App::draw_stream()
 		dl->AddCircleFilled(ImVec2(a.x + pad.x + dot * 0.5f, (a.y + b.y) * 0.5f), dot * 0.5f, IM_COL32(245, 180, 60, 255));
 		dl->AddText(ImVec2(a.x + pad.x + dot + dp(8), a.y + pad.y), IM_COL32(235, 238, 242, 255), text);
 		ImGui::PopFont();
+	}
+
+	if(volume_shown_until_ms_ > now && !stream_menu_open_)
+	{
+		char text[32];
+		if(settings.volume > 0)
+			SDL_snprintf(text, sizeof(text), "Volume %d%%", settings.volume);
+		else
+			SDL_strlcpy(text, "Sound off", sizeof(text));
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 pad(dp(16), dp(9));
+		ImVec2 a(center.x - ts.x * 0.5f - pad.x, safe_min_.y + dp(70));
+		ImVec2 b(center.x + ts.x * 0.5f + pad.x, a.y + ts.y + pad.y * 2);
+		dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 170), (b.y - a.y) * 0.5f);
+		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), IM_COL32(235, 238, 242, 255), text);
 	}
 
 	if(stream_hint_until_ms_ > now && !stream_menu_open_)

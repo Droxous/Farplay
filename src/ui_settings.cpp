@@ -246,6 +246,66 @@ void App::draw_settings()
 				end_rows();
 			}
 
+			section("Controller buttons");
+			text_dim_wrapped("Give a button of your controller another job: back paddles, a broken button, or a layout you like better.");
+			{
+				std::string connected;
+				for(const std::string &name : gamepads_.names())
+					connected += (connected.empty() ? "" : ", ") + name;
+				std::string pressed;
+				ChiakiControllerState pad_state = gamepads_.state();
+				for(int i = 0; i < kPadInputButtonCount; i++)
+				{
+					PadInput input = (PadInput)i;
+					bool down = input == PadInput::L2 ? pad_state.l2_state > 0x20 : input == PadInput::R2 ? pad_state.r2_state > 0x20
+						: (pad_state.buttons & pad_input_button(input)) != 0;
+					if(down)
+						pressed += (pressed.empty() ? "" : ", ") + std::string(pad_input_name(input));
+				}
+				std::string line = connected.empty() ? "No controller is connected."
+					: "Connected: " + connected + ". The console sees: " + (pressed.empty() ? "nothing pressed" : pressed) + ".";
+				text_dim_wrapped(line.c_str());
+			}
+			if(begin_rows("padmap"))
+			{
+				changed |= toggle_row("Swap the sticks", "The left stick does what the right one usually does, and the other way round.", &settings.swap_sticks);
+				std::vector<std::pair<int, const char *>> targets;
+				targets.push_back({kPadTargetNone, "Nothing"});
+				targets.push_back({kPadTargetMic, "Microphone on and off"});
+				for(int i = 0; i < kPadInputButtonCount; i++)
+					targets.push_back({i, pad_input_name((PadInput)i)});
+				// What every button does when nothing was changed here
+				Settings plain;
+				plain.swap_cross_circle = settings.swap_cross_circle;
+				auto defaults = plain.resolved_pad_map();
+				auto current = settings.resolved_pad_map();
+				for(int i = 0; i < (int)PadSource::Count; i++)
+				{
+					ImGui::PushID(i);
+					row(pad_source_name((PadSource)i));
+					int target = current[i];
+					if(choice<int>("##target", target, targets))
+					{
+						if(target == defaults[i])
+							settings.pad_map.erase(i);
+						else
+							settings.pad_map[i] = target;
+						changed = true;
+					}
+					ImGui::PopID();
+				}
+				end_rows();
+			}
+			if(!settings.pad_map.empty())
+			{
+				ImGui::Dummy(ImVec2(0, dp(4)));
+				if(ui::button("Restore the usual buttons"))
+				{
+					settings.pad_map.clear();
+					changed = true;
+				}
+			}
+
 			if(!is_mobile_platform())
 			{
 				section("Keyboard");
@@ -309,6 +369,11 @@ void App::draw_settings()
 				changed |= ImGui::SliderInt("##opacity", &settings.touch_opacity, 15, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
 				row("Size");
 				changed |= ImGui::SliderInt("##scale", &settings.touch_scale, 60, 150, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				std::string arranged = settings.touch_layout.empty() ? "Move every button to where your thumbs are, make it larger or smaller, or hide it."
+					: std::to_string(settings.touch_layout.size()) + (settings.touch_layout.size() == 1 ? " button was" : " buttons were") + " moved, resized or hidden.";
+				row("Layout", arranged.c_str());
+				if(ui::button("Arrange the buttons", ImVec2(-FLT_MIN, 0)))
+					open_touch_editor();
 				end_rows();
 			}
 			break;
@@ -341,6 +406,8 @@ void App::draw_settings()
 			{
 				changed |= toggle_row("Wake the console when connecting", "Without asking first when it is in rest mode.", &settings.wake_on_connect);
 				changed |= toggle_row("Reconnect by itself", "When a running stream is cut off, tries once to get it back without asking.", &settings.auto_reconnect);
+				changed |= toggle_row("Type for the console on this device", "Experimental. When the console asks for text, a text field opens here instead of the console's "
+					"on-screen keyboard. Turn it off again if text entry on the console stops working. Applies from the next connection.", &settings.console_keyboard);
 				changed |= toggle_row("Try harder over the internet", "Tries many more ports when connecting away from home. Helps on phone hotspots and some mobile networks; connecting takes longer.", &settings.port_guessing);
 				row("When closing a stream", "What happens to the console when the window is closed or the disconnect shortcut is used.");
 				changed |= choice<DisconnectAction>("##disconnect", settings.disconnect_action,

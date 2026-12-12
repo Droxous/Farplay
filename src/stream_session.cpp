@@ -97,6 +97,7 @@ void StreamSession::apply_settings()
 	keyboard_.set_ps5_touchpad(is_ps5());
 	touch_.set_opacity((float)settings_.touch_opacity / 100.0f);
 	touch_.set_scale((float)settings_.touch_scale / 100.0f);
+	touch_.set_placements(settings_.touch_layout);
 	touch_.set_ps5_touchpad(is_ps5());
 	if(settings_.touch_controls == TouchControlsMode::Always)
 		touch_.set_visible(true);
@@ -111,7 +112,8 @@ void StreamSession::apply_settings()
 		haptics_.close();
 
 	Gamepads::Options options;
-	options.swap_cross_circle = settings_.swap_cross_circle;
+	options.map = settings_.resolved_pad_map();
+	options.swap_sticks = settings_.swap_sticks;
 	options.stick_deadzone = settings_.stick_deadzone;
 	options.rumble_strength = settings_.rumble_strength;
 	options.adaptive_triggers = settings_.adaptive_triggers;
@@ -165,7 +167,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	info.host = params_.address.c_str();
 	info.video_profile = profile;
 	info.video_profile_auto_downgrade = true;
-	info.enable_keyboard = false;
+	info.enable_keyboard = settings_.console_keyboard;
 	info.enable_dualsense = true;
 	info.audio_video_disabled = CHIAKI_NONE_DISABLED;
 	info.auto_regist = params_.auto_regist;
@@ -378,6 +380,22 @@ void StreamSession::set_login_pin(const std::string &pin)
 		chiaki_session_set_login_pin(&session_, (const uint8_t *)pin.data(), pin.size());
 }
 
+void StreamSession::keyboard_set_text(const std::string &text)
+{
+	if(session_started_ && connected_ && !quit_received_)
+		chiaki_session_keyboard_set_text(&session_, text.c_str());
+}
+
+void StreamSession::keyboard_finish(bool accept)
+{
+	if(!session_started_ || !connected_ || quit_received_)
+		return;
+	if(accept)
+		chiaki_session_keyboard_accept(&session_);
+	else
+		chiaki_session_keyboard_reject(&session_);
+}
+
 void StreamSession::toggle_mic()
 {
 	if(!audio_ready_ || !session_started_ || quit_received_)
@@ -582,20 +600,26 @@ void StreamSession::event_cb(ChiakiEvent *event, void *user)
 {
 	StreamSession *self = (StreamSession *)user;
 	ChiakiEvent copy = *event;
-	std::string quit_message;
+	// The strings an event points to are gone when this returns
+	std::string text;
 	if(event->type == CHIAKI_EVENT_QUIT)
 	{
 		if(event->quit.reason_str)
-			quit_message = event->quit.reason_str;
+			text = event->quit.reason_str;
 		copy.quit.reason_str = nullptr;
 	}
 	else if(event->type == CHIAKI_EVENT_KEYBOARD_OPEN || event->type == CHIAKI_EVENT_KEYBOARD_TEXT_CHANGE)
+	{
+		if(event->keyboard.text_str)
+			text = event->keyboard.text_str;
 		copy.keyboard.text_str = nullptr;
-	self->post([self, copy, quit_message] { self->handle_event_main(copy, quit_message); });
+	}
+	self->post([self, copy, text] { self->handle_event_main(copy, text); });
 }
 
-void StreamSession::handle_event_main(const ChiakiEvent &event, const std::string &quit_message)
+void StreamSession::handle_event_main(const ChiakiEvent &event, const std::string &text)
 {
+	const std::string &quit_message = text;
 	switch(event.type)
 	{
 		case CHIAKI_EVENT_CONNECTED:
@@ -625,6 +649,15 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
 			if(callbacks_.login_pin_requested)
 				callbacks_.login_pin_requested(event.login_pin_request.pin_incorrect);
+			break;
+		case CHIAKI_EVENT_KEYBOARD_OPEN:
+			LOGI("The console asks for text");
+			if(callbacks_.keyboard_opened)
+				callbacks_.keyboard_opened(text);
+			break;
+		case CHIAKI_EVENT_KEYBOARD_REMOTE_CLOSE:
+			if(callbacks_.keyboard_closed)
+				callbacks_.keyboard_closed();
 			break;
 		case CHIAKI_EVENT_HOLEPUNCH:
 			status_ = event.data_holepunch.finished ? "Path open, starting the stream..." : "Opening a path for video and audio...";

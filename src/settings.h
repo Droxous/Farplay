@@ -74,6 +74,38 @@ enum class PadInput
 };
 const char *pad_input_name(PadInput input);
 const char *pad_input_id(PadInput input);
+// The inputs up to here are buttons; the rest are stick directions
+constexpr int kPadInputButtonCount = (int)PadInput::LeftStickUp;
+
+// A button or trigger of a physical controller, whatever is printed on it
+enum class PadSource
+{
+	South, East, West, North,
+	DpadUp, DpadDown, DpadLeft, DpadRight,
+	LeftShoulder, RightShoulder, LeftTrigger, RightTrigger,
+	LeftStick, RightStick,
+	Start, Back, Guide, Touchpad,
+	Misc, PaddleRight1, PaddleLeft1, PaddleRight2, PaddleLeft2,
+	Count
+};
+const char *pad_source_name(PadSource source);
+const char *pad_source_id(PadSource source);
+constexpr int kPadTargetNone = -1;
+// Not a controller button: turns the microphone on and off
+constexpr int kPadTargetMic = -2;
+// What a controller button does unless it was changed: a PadInput, kPadTargetNone or kPadTargetMic
+int default_pad_target(PadSource source);
+
+// Where the user moved a group of on-screen controls
+struct TouchPlacement
+{
+	float dx = 0, dy = 0; // offset, as a fraction of the screen's width and height
+	float scale = 1.0f;
+	bool hidden = false;
+	bool is_default() const { return dx == 0 && dy == 0 && scale == 1.0f && !hidden; }
+};
+constexpr float kTouchScaleMin = 0.5f;
+constexpr float kTouchScaleMax = 2.0f;
 
 struct Settings
 {
@@ -107,13 +139,19 @@ struct Settings
 	MouseMode mouse_mode = MouseMode::Touchpad;
 	int mouse_sensitivity = 100; // percent, for MouseMode::Camera
 	bool swap_cross_circle = false;
+	bool swap_sticks = false;
 	int stick_deadzone = 0; // percent
+	// Controller buttons that do something else than usual: PadSource -> PadInput (buttons
+	// only), kPadTargetNone or kPadTargetMic
+	std::map<int, int> pad_map;
 	std::map<int, PadInput> key_map = default_key_map(); // SDL scancode -> input
 
 	// --- Touch controls ---
 	TouchControlsMode touch_controls = TouchControlsMode::Auto;
 	int touch_opacity = 55; // percent
 	int touch_scale = 100;  // percent
+	// Moved, resized or hidden controls, by group name (see TouchControls)
+	std::map<std::string, TouchPlacement> touch_layout;
 
 	// --- Behaviour ---
 	DisconnectAction disconnect_action = DisconnectAction::Ask;
@@ -121,6 +159,11 @@ struct Settings
 	bool auto_reconnect = true; // once, when a running stream is cut off
 	bool verbose_log = false;
 	bool port_guessing = false; // extra connection attempts for mobile hotspots and double NAT
+	// Text fields on the console are filled in from this device instead of with the
+	// console's on-screen keyboard. Experimental: untested by the streaming core's authors on PS5.
+	bool console_keyboard = false;
+	// Name of the console to connect to when the app starts ("" = none)
+	std::string connect_on_start;
 
 	// --- Window ---
 	int window_width = 1280;
@@ -131,6 +174,8 @@ struct Settings
 	std::vector<ManualHost> manual_hosts;
 
 	static std::map<int, PadInput> default_key_map();
+	// pad_map and swap_cross_circle put together: the target of every PadSource
+	std::array<int, (int)PadSource::Count> resolved_pad_map() const;
 
 	RegisteredHost *find_registered(const uint8_t mac[6]);
 	RegisteredHost *find_registered_by_nickname(const std::string &nickname);

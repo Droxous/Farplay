@@ -231,6 +231,7 @@ add_library(farplay_core STATIC
 	src/ui_dialogs.cpp
 	src/ui_settings.cpp
 	src/ui_stream.cpp
+	src/ui_touch_editor.cpp
 	src/app.cpp
 	${EMBEDDED_SOURCES})
 target_include_directories(farplay_core PUBLIC src)

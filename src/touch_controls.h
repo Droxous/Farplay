@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "settings.h"
+
 #include <chiaki/controller.h>
 
 #include <SDL3/SDL.h>
 
 #include <map>
+#include <string>
 #include <vector>
 
 struct ImDrawList;
@@ -24,6 +27,31 @@ class TouchControls
 		void set_ps5_touchpad(bool ps5) { ps5_touchpad_ = ps5; }
 		void set_visible(bool visible);
 		bool visible() const { return visible_; }
+
+		// --- Arranging the controls ---
+		// Controls are moved, resized and hidden in groups: every control is a group of its
+		// own, except the four face buttons, which stay together.
+		struct Group
+		{
+			const char *id;
+			const char *name;
+		};
+		static const std::vector<Group> &groups();
+		static const char *group_name(const std::string &id);
+		void set_placements(const std::map<std::string, TouchPlacement> &placements);
+		const std::map<std::string, TouchPlacement> &placements() const { return placements_; }
+		// While editing, hidden controls are shown faintly and can be picked up
+		void set_editing(bool editing) { editing_ = editing; }
+		// Group of the control at a point, or nullptr
+		const char *group_at(float x, float y) const;
+		// Where a group is on screen after the last layout(); false if there is no such group
+		bool group_bounds(const std::string &group, SDL_FRect &bounds) const;
+		// Moves a group by a distance on screen, as far as the screen's edges allow
+		void move_group(const std::string &group, float dx, float dy);
+		void scale_group(const std::string &group, float factor);
+		// The menu button can't be hidden
+		void set_group_hidden(const std::string &group, bool hidden);
+		bool group_hidden(const std::string &group) const;
 
 		// Positions the controls for a window of the given size (in the units touches are reported in),
 		// keeping clear of the given margins (notch, rounded corners, home indicator)
@@ -49,6 +77,9 @@ class TouchControls
 			float w = 0, h = 0;  // size for rectangles; w is the radius for round ones
 			bool round = true;
 			const char *label = "";
+			const char *group = "";
+			float scale = 1.0f;  // of its group, for line widths and text
+			bool hidden = false;
 		};
 		const std::vector<Control> &controls() const { return controls_; }
 		// Index of the control at a point, or -1
@@ -63,10 +94,17 @@ class TouchControls
 		};
 
 		void rebuild_state();
+		void apply_placements();
+		void relayout();
 
 		std::vector<Control> controls_;
 		std::map<SDL_FingerID, Finger> fingers_;
 		ChiakiControllerState state_;
+		std::map<std::string, TouchPlacement> placements_;
+		// Each group's place before it was moved (but after resizing), for keeping it on screen
+		std::map<std::string, SDL_FRect> base_bounds_;
+		bool editing_ = false;
+		float inset_[4]{};
 		float width_ = 0, height_ = 0;
 		float unit_ = 1.0f;
 		float scale_ = 1.0f;

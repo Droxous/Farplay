@@ -16,12 +16,15 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away
 - Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
 - DualSense and DualShock 4 support: touchpad, motion sensors, rumble, and on PS5 adaptive triggers and haptic feedback; any other controller SDL knows works too
+- Every controller button can be given another job, back paddles included; sticks can be swapped; a DualSense's mute button switches the microphone
 - Keyboard and mouse as a controller, with keys you can rebind; the mouse can be the touchpad or move the camera like in a PC game
-- On-screen controls for touch screens, with adjustable size and opacity; the phone's own motion sensors can stand in for the controller's
+- On-screen controls for touch screens that you can arrange yourself: move, resize or hide every button; the phone's own motion sensors can stand in for the controller's
 - Microphone for voice chat
 - Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
 - Reconnects by itself when the connection drops for a moment, and shows a small sign when the network can't keep up
 - Screenshots of the game as PNG files, and a warning when the controller's battery runs low
+- Can connect to your console as soon as the app starts
+- Experimental: type into the console's text fields with this device's keyboard
 
 ## Getting the app
 
@@ -87,6 +90,10 @@ On a touch screen the on-screen controller appears by itself when no gamepad is 
 
 With a controller, L1 + R1 + L3 + R3 together open the stream menu.
 
+**Arranging the on-screen controls.** Settings > Touch controls > "Arrange the buttons" shows the on-screen controller on its own. Drag a button to where your thumb is, then make it larger or smaller or hide it. The four face buttons move together. "Reset everything" brings the usual layout back. Opened from the stream menu's Settings, the game's picture stays in the background.
+
+**Changing what controller buttons do.** Settings > Controller > "Controller buttons" lists every button and trigger of your controller with the PlayStation button it stands for. Change any of them, for example to put L3 and R3 on back paddles, or set one to "Nothing". The line above the list shows what the console would see while you press buttons, so you can check the result without starting a game. The extra button (mute on a DualSense, share or capture on others) turns the microphone on and off unless you give it another job.
+
 Keyboard, by default (rebind in Settings > Controller):
 
 | Key | Button | Key | Button |
@@ -107,7 +114,12 @@ The mouse moves a finger on the touchpad while its left button is held; the othe
 | F11 or Alt+Enter | Fullscreen |
 | Ctrl+S | Statistics |
 | F12 or Ctrl+P | Screenshot (saved to Pictures/Farplay) |
+| Ctrl+Up / Ctrl+Down | Volume |
 | Ctrl+Q | Disconnect |
+
+To connect as soon as Farplay starts, open a paired console's menu (the three dots on its card) and turn on "Connect when Farplay starts".
+
+**Typing (experimental).** With Settings > General > "Type for the console on this device" turned on, a text field opens in Farplay whenever the console asks for text, so you can use your keyboard, or your phone's, instead of picking letters with the controller. This part of the Remote Play protocol is not used by other open clients on PS5 and has not been tested on a console yet: if text entry misbehaves with it, turn it off again.
 
 ## If something doesn't work
 

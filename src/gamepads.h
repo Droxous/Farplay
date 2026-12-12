@@ -2,11 +2,13 @@
 #pragma once
 
 #include "motion.h"
+#include "settings.h"
 
 #include <chiaki/controller.h>
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -50,7 +52,11 @@ class Gamepads
 	public:
 		struct Options
 		{
-			bool swap_cross_circle = false;
+			Options();
+			// What each button and trigger of the controller does: a PadInput (buttons only)
+			// or kPadTargetNone, indexed by PadSource
+			std::array<int, (int)PadSource::Count> map;
+			bool swap_sticks = false;
 			int stick_deadzone = 0;    // percent
 			int rumble_strength = 100; // percent
 			bool adaptive_triggers = true;
@@ -62,7 +68,7 @@ class Gamepads
 		Gamepads(const Gamepads &) = delete;
 		Gamepads &operator=(const Gamepads &) = delete;
 
-		void set_options(const Options &options) { options_ = options; }
+		void set_options(const Options &options);
 		// Motion sensors drain controller batteries, so they are only on while streaming
 		void set_streaming(bool streaming);
 
@@ -98,6 +104,9 @@ class Gamepads
 			SDL_JoystickID id = 0;
 			SDL_Gamepad *gamepad = nullptr;
 			ChiakiControllerState state{};
+			// What is physically held, before any remapping
+			uint32_t held = 0;      // one bit per PadSource
+			uint8_t triggers[2]{};  // left, right
 			bool dualsense = false;
 			bool dualsense_edge = false;
 			uint16_t firmware = 0;
@@ -109,6 +118,8 @@ class Gamepads
 		void remove(SDL_JoystickID id);
 		Pad *find(SDL_JoystickID id);
 		void enable_sensors(Pad &pad, bool enabled);
+		// Works out the buttons and triggers of pad.state from what is held
+		void rebuild_buttons(Pad &pad) const;
 		void dualsense_rumble(Pad &pad, uint8_t left, uint8_t right);
 
 		std::vector<std::unique_ptr<Pad>> pads_;
@@ -121,5 +132,10 @@ class Gamepads
 // Scales a stick position so that everything inside the dead zone reads as centred
 // and the rest still reaches full deflection. deadzone is a fraction of full scale.
 void apply_radial_deadzone(int16_t &x, int16_t &y, float deadzone);
+
+// The controller button a PadInput stands for (0 for the triggers and stick directions)
+uint32_t pad_input_button(PadInput input);
+// Which PadSource an SDL gamepad button is, or -1
+int pad_source_from_sdl(int sdl_gamepad_button);
 
 } // namespace fp

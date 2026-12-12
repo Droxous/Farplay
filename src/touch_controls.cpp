@@ -3,7 +3,9 @@
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace fp {
 
@@ -46,10 +48,172 @@ bool TouchControls::take_menu_request()
 	return r;
 }
 
+const std::vector<TouchControls::Group> &TouchControls::groups()
+{
+	static const std::vector<Group> list = {
+		{"l2", "L2"}, {"l1", "L1"}, {"r2", "R2"}, {"r1", "R1"},
+		{"create", "Create"}, {"menu", "Menu button"}, {"options", "Options"},
+		{"l3", "L3"}, {"ps", "PS button"}, {"touchpad", "Touchpad button"}, {"r3", "R3"},
+		{"dpad", "D-pad"}, {"lstick", "Left stick"}, {"face", "Face buttons"}, {"rstick", "Right stick"},
+	};
+	return list;
+}
+
+const char *TouchControls::group_name(const std::string &id)
+{
+	for(const Group &g : groups())
+		if(id == g.id)
+			return g.name;
+	return "";
+}
+
+void TouchControls::set_placements(const std::map<std::string, TouchPlacement> &placements)
+{
+	placements_.clear();
+	for(const auto &[id, placement] : placements)
+	{
+		// Only groups that exist, and nothing that would lock the user out of the menu
+		if(!*group_name(id) || placement.is_default())
+			continue;
+		TouchPlacement p = placement;
+		p.scale = SDL_clamp(p.scale, kTouchScaleMin, kTouchScaleMax);
+		if(id == "menu")
+			p.hidden = false;
+		placements_[id] = p;
+	}
+	relayout();
+}
+
+void TouchControls::relayout()
+{
+	if(width_ > 0 && height_ > 0)
+		layout(width_, height_, inset_[0], inset_[1], inset_[2], inset_[3]);
+}
+
+const char *TouchControls::group_at(float x, float y) const
+{
+	int index = hit_test(x, y);
+	return index >= 0 ? controls_[index].group : nullptr;
+}
+
+bool TouchControls::group_bounds(const std::string &group, SDL_FRect &bounds) const
+{
+	bool found = false;
+	float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+	for(const Control &c : controls_)
+	{
+		if(group != c.group)
+			continue;
+		float hw = c.round ? c.w : c.w / 2, hh = c.round ? c.w : c.h / 2;
+		if(!found || c.x - hw < x0) x0 = c.x - hw;
+		if(!found || c.y - hh < y0) y0 = c.y - hh;
+		if(!found || c.x + hw > x1) x1 = c.x + hw;
+		if(!found || c.y + hh > y1) y1 = c.y + hh;
+		found = true;
+	}
+	bounds = SDL_FRect{x0, y0, x1 - x0, y1 - y0};
+	return found;
+}
+
+void TouchControls::move_group(const std::string &group, float dx, float dy)
+{
+	auto found = base_bounds_.find(group);
+	if(found == base_bounds_.end() || width_ <= 0 || height_ <= 0 || !std::isfinite(dx) || !std::isfinite(dy))
+		return;
+	// A copy: laying out again below makes the table anew. Moving doesn't change the size,
+	// so the place it would have without an offset stays the same.
+	const SDL_FRect base = found->second;
+	TouchPlacement &p = placements_[group];
+	// Start from where the group really is: a stored offset may reach past the screen's edge
+	SDL_FRect now;
+	if(group_bounds(group, now))
+	{
+		p.dx = (now.x - base.x) / width_;
+		p.dy = (now.y - base.y) / height_;
+	}
+	p.dx += dx / width_;
+	p.dy += dy / height_;
+	relayout();
+	if(group_bounds(group, now))
+	{
+		p.dx = (now.x - base.x) / width_;
+		p.dy = (now.y - base.y) / height_;
+	}
+	if(p.is_default())
+		placements_.erase(group);
+}
+
+void TouchControls::scale_group(const std::string &group, float factor)
+{
+	if(!*group_name(group) || !(factor > 0))
+		return;
+	TouchPlacement &p = placements_[group];
+	p.scale = SDL_clamp(p.scale * factor, kTouchScaleMin, kTouchScaleMax);
+	// Steps up and down again end exactly where they started
+	if(std::fabs(p.scale - 1.0f) < 0.02f)
+		p.scale = 1.0f;
+	if(p.is_default())
+		placements_.erase(group);
+	relayout();
+}
+
+void TouchControls::set_group_hidden(const std::string &group, bool hidden)
+{
+	if(!*group_name(group) || group == "menu")
+		return;
+	TouchPlacement &p = placements_[group];
+	p.hidden = hidden;
+	if(p.is_default())
+		placements_.erase(group);
+	relayout();
+}
+
+bool TouchControls::group_hidden(const std::string &group) const
+{
+	auto it = placements_.find(group);
+	return it != placements_.end() && it->second.hidden;
+}
+
+void TouchControls::apply_placements()
+{
+	base_bounds_.clear();
+	for(const Group &g : groups())
+	{
+		SDL_FRect box;
+		if(!group_bounds(g.id, box))
+			continue;
+		TouchPlacement p;
+		if(auto it = placements_.find(g.id); it != placements_.end())
+			p = it->second;
+		float cx = box.x + box.w / 2, cy = box.y + box.h / 2;
+		box = SDL_FRect{cx - box.w * p.scale / 2, cy - box.h * p.scale / 2, box.w * p.scale, box.h * p.scale};
+		base_bounds_[g.id] = box;
+		// Wherever it was put, on whatever screen that was: it stays reachable on this one
+		float ox = p.dx * width_, oy = p.dy * height_;
+		ox = box.w >= width_ ? width_ / 2 - cx : SDL_clamp(ox, -box.x, width_ - box.x - box.w);
+		oy = box.h >= height_ ? height_ / 2 - cy : SDL_clamp(oy, -box.y, height_ - box.y - box.h);
+		for(Control &c : controls_)
+		{
+			if(std::strcmp(c.group, g.id) != 0)
+				continue;
+			c.x = cx + (c.x - cx) * p.scale + ox;
+			c.y = cy + (c.y - cy) * p.scale + oy;
+			c.w *= p.scale;
+			c.h *= p.scale;
+			c.scale = p.scale;
+			c.hidden = p.hidden;
+		}
+	}
+}
+
 void TouchControls::layout(float width, float height, float inset_left, float inset_top, float inset_right, float inset_bottom)
 {
 	width_ = width;
 	height_ = height;
+	inset_[0] = inset_left;
+	inset_[1] = inset_top;
+	inset_[2] = inset_right;
+	inset_[3] = inset_bottom;
 	controls_.clear();
 	float w = width - inset_left - inset_right;
 	float h = height - inset_top - inset_bottom;
@@ -61,6 +225,7 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 
 	auto round_button = [&](uint32_t button, float x, float y, float r, const char *label) {
 		Control c;
+		c.group = "face";
 		c.kind = Kind::Button;
 		c.button = button;
 		c.x = x;
@@ -69,8 +234,9 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 		c.label = label;
 		controls_.push_back(c);
 	};
-	auto rect_button = [&](Kind kind, uint32_t button, float x, float y, float bw, float bh, const char *label) {
+	auto rect_button = [&](Kind kind, uint32_t button, float x, float y, float bw, float bh, const char *label, const char *group) {
 		Control c;
+		c.group = group;
 		c.kind = kind;
 		c.button = button;
 		c.x = x;
@@ -83,26 +249,27 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 	};
 
 	// Shoulder buttons along the top corners
-	rect_button(Kind::Trigger, CHIAKI_CONTROLLER_ANALOG_BUTTON_L2, 14 * u, 8 * u, 20 * u, 10 * u, "L2");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_L1, 37 * u, 8 * u, 20 * u, 10 * u, "L1");
-	rect_button(Kind::Trigger, CHIAKI_CONTROLLER_ANALOG_BUTTON_R2, w - 14 * u, 8 * u, 20 * u, 10 * u, "R2");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_R1, w - 37 * u, 8 * u, 20 * u, 10 * u, "R1");
+	rect_button(Kind::Trigger, CHIAKI_CONTROLLER_ANALOG_BUTTON_L2, 14 * u, 8 * u, 20 * u, 10 * u, "L2", "l2");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_L1, 37 * u, 8 * u, 20 * u, 10 * u, "L1", "l1");
+	rect_button(Kind::Trigger, CHIAKI_CONTROLLER_ANALOG_BUTTON_R2, w - 14 * u, 8 * u, 20 * u, 10 * u, "R2", "r2");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_R1, w - 37 * u, 8 * u, 20 * u, 10 * u, "R1", "r1");
 
 	// Top centre: Create, app menu, Options
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_SHARE, w / 2 - 20 * u, 6 * u, 15 * u, 7 * u, "Create");
-	rect_button(Kind::Menu, 0, w / 2, 6 * u, 15 * u, 7 * u, "Menu");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_OPTIONS, w / 2 + 20 * u, 6 * u, 15 * u, 7 * u, "Options");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_SHARE, w / 2 - 20 * u, 6 * u, 15 * u, 7 * u, "Create", "create");
+	rect_button(Kind::Menu, 0, w / 2, 6 * u, 15 * u, 7 * u, "Menu", "menu");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_OPTIONS, w / 2 + 20 * u, 6 * u, 15 * u, 7 * u, "Options", "options");
 
 	// Bottom centre: L3, PS, touchpad click, R3
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_L3, w / 2 - 27 * u, h - 7 * u, 12 * u, 8 * u, "L3");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_PS, w / 2 - 9 * u, h - 7 * u, 12 * u, 8 * u, "PS");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_TOUCHPAD, w / 2 + 9 * u, h - 7 * u, 18 * u, 8 * u, "Touchpad");
-	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_R3, w / 2 + 27 * u, h - 7 * u, 12 * u, 8 * u, "R3");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_L3, w / 2 - 27 * u, h - 7 * u, 12 * u, 8 * u, "L3", "l3");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_PS, w / 2 - 9 * u, h - 7 * u, 12 * u, 8 * u, "PS", "ps");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_TOUCHPAD, w / 2 + 9 * u, h - 7 * u, 18 * u, 8 * u, "Touchpad", "touchpad");
+	rect_button(Kind::Button, CHIAKI_CONTROLLER_BUTTON_R3, w / 2 + 27 * u, h - 7 * u, 12 * u, 8 * u, "R3", "r3");
 
 	// Left hand: D-pad above, stick below and further in
 	{
 		Control c;
 		c.kind = Kind::Dpad;
+		c.group = "dpad";
 		c.x = 20 * u;
 		c.y = h - 56 * u;
 		c.w = 15 * u;
@@ -111,6 +278,7 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 	{
 		Control c;
 		c.kind = Kind::Stick;
+		c.group = "lstick";
 		c.x = 44 * u;
 		c.y = h - 22 * u;
 		c.w = 13 * u;
@@ -126,6 +294,7 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 	{
 		Control c;
 		c.kind = Kind::Stick;
+		c.group = "rstick";
 		c.right_stick = true;
 		c.x = w - 44 * u;
 		c.y = h - 22 * u;
@@ -139,6 +308,7 @@ void TouchControls::layout(float width, float height, float inset_left, float in
 		c.x += inset_left;
 		c.y += inset_top;
 	}
+	apply_placements();
 }
 
 int TouchControls::hit_test(float x, float y) const
@@ -148,6 +318,8 @@ int TouchControls::hit_test(float x, float y) const
 	for(size_t i = 0; i < controls_.size(); i++)
 	{
 		const Control &c = controls_[i];
+		if(c.hidden && !editing_)
+			continue;
 		float dx = x - c.x, dy = y - c.y;
 		bool inside;
 		if(c.round)
@@ -332,19 +504,22 @@ void TouchControls::draw(ImDrawList *dl) const
 {
 	if(!visible_ || !dl)
 		return;
-	float a = opacity_;
-	ImU32 fill = ImGui::GetColorU32(ImVec4(0.06f, 0.07f, 0.10f, 0.45f * a));
-	ImU32 fill_active = ImGui::GetColorU32(ImVec4(0.25f, 0.55f, 1.0f, 0.75f * a));
-	ImU32 line = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.85f * a));
-	ImU32 text = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.95f * a));
-	float u = unit_;
-	float thickness = u * 0.45f < 1.5f ? 1.5f : u * 0.45f;
 	ImFont *font = ImGui::GetFont();
-	float font_size = 3.6f * u;
 
 	for(size_t i = 0; i < controls_.size(); i++)
 	{
 		const Control &c = controls_[i];
+		if(c.hidden && !editing_)
+			continue;
+		// While arranging, everything is clearly visible and what is hidden is faint
+		float a = editing_ ? (c.hidden ? 0.28f : 0.9f) : opacity_;
+		ImU32 fill = ImGui::GetColorU32(ImVec4(0.06f, 0.07f, 0.10f, 0.45f * a));
+		ImU32 fill_active = ImGui::GetColorU32(ImVec4(0.25f, 0.55f, 1.0f, 0.75f * a));
+		ImU32 line = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.85f * a));
+		ImU32 text = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.95f * a));
+		float u = unit_ * c.scale;
+		float thickness = u * 0.45f < 1.5f ? 1.5f : u * 0.45f;
+		float font_size = 3.6f * u;
 		const Finger *held = nullptr;
 		for(const auto &[id, finger] : fingers_)
 			if(finger.control == (int)i)

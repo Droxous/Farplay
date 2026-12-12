@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace fp {
 
@@ -38,6 +39,101 @@ void apply_radial_deadzone(int16_t &x, int16_t &y, float deadzone)
 	float factor = scaled / magnitude;
 	x = (int16_t)SDL_clamp(fx * factor * 32767.0f, -32767.0f, 32767.0f);
 	y = (int16_t)SDL_clamp(fy * factor * 32767.0f, -32767.0f, 32767.0f);
+}
+
+uint32_t pad_input_button(PadInput input)
+{
+	switch(input)
+	{
+		case PadInput::Cross: return CHIAKI_CONTROLLER_BUTTON_CROSS;
+		case PadInput::Circle: return CHIAKI_CONTROLLER_BUTTON_MOON;
+		case PadInput::Square: return CHIAKI_CONTROLLER_BUTTON_BOX;
+		case PadInput::Triangle: return CHIAKI_CONTROLLER_BUTTON_PYRAMID;
+		case PadInput::DpadUp: return CHIAKI_CONTROLLER_BUTTON_DPAD_UP;
+		case PadInput::DpadDown: return CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
+		case PadInput::DpadLeft: return CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT;
+		case PadInput::DpadRight: return CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT;
+		case PadInput::L1: return CHIAKI_CONTROLLER_BUTTON_L1;
+		case PadInput::R1: return CHIAKI_CONTROLLER_BUTTON_R1;
+		case PadInput::L3: return CHIAKI_CONTROLLER_BUTTON_L3;
+		case PadInput::R3: return CHIAKI_CONTROLLER_BUTTON_R3;
+		case PadInput::Options: return CHIAKI_CONTROLLER_BUTTON_OPTIONS;
+		case PadInput::Create: return CHIAKI_CONTROLLER_BUTTON_SHARE;
+		case PadInput::Touchpad: return CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+		case PadInput::PS: return CHIAKI_CONTROLLER_BUTTON_PS;
+		default: return 0;
+	}
+}
+
+int pad_source_from_sdl(int sdl_gamepad_button)
+{
+	switch(sdl_gamepad_button)
+	{
+		case SDL_GAMEPAD_BUTTON_SOUTH: return (int)PadSource::South;
+		case SDL_GAMEPAD_BUTTON_EAST: return (int)PadSource::East;
+		case SDL_GAMEPAD_BUTTON_WEST: return (int)PadSource::West;
+		case SDL_GAMEPAD_BUTTON_NORTH: return (int)PadSource::North;
+		case SDL_GAMEPAD_BUTTON_DPAD_UP: return (int)PadSource::DpadUp;
+		case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return (int)PadSource::DpadDown;
+		case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return (int)PadSource::DpadLeft;
+		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return (int)PadSource::DpadRight;
+		case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return (int)PadSource::LeftShoulder;
+		case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return (int)PadSource::RightShoulder;
+		case SDL_GAMEPAD_BUTTON_LEFT_STICK: return (int)PadSource::LeftStick;
+		case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return (int)PadSource::RightStick;
+		case SDL_GAMEPAD_BUTTON_START: return (int)PadSource::Start;
+		case SDL_GAMEPAD_BUTTON_BACK: return (int)PadSource::Back;
+		case SDL_GAMEPAD_BUTTON_GUIDE: return (int)PadSource::Guide;
+		case SDL_GAMEPAD_BUTTON_TOUCHPAD: return (int)PadSource::Touchpad;
+		case SDL_GAMEPAD_BUTTON_MISC1: return (int)PadSource::Misc;
+		case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1: return (int)PadSource::PaddleRight1;
+		case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1: return (int)PadSource::PaddleLeft1;
+		case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: return (int)PadSource::PaddleRight2;
+		case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2: return (int)PadSource::PaddleLeft2;
+		default: return -1;
+	}
+}
+
+Gamepads::Options::Options()
+{
+	for(int i = 0; i < (int)PadSource::Count; i++)
+		map[i] = default_pad_target((PadSource)i);
+}
+
+void Gamepads::set_options(const Options &options)
+{
+	options_ = options;
+	// Buttons that are held right now follow the new assignment
+	for(auto &pad : pads_)
+		rebuild_buttons(*pad);
+}
+
+void Gamepads::rebuild_buttons(Pad &pad) const
+{
+	// A trigger given a button's job presses it from this far in
+	const uint8_t trigger_as_button = 0x50;
+	uint32_t buttons = 0;
+	uint8_t l2 = 0, r2 = 0;
+	for(int i = 0; i < (int)PadSource::Count; i++)
+	{
+		int target = options_.map[i];
+		if(target < 0 || target >= kPadInputButtonCount)
+			continue;
+		bool analog = i == (int)PadSource::LeftTrigger || i == (int)PadSource::RightTrigger;
+		uint8_t value = analog ? pad.triggers[i == (int)PadSource::LeftTrigger ? 0 : 1]
+			: ((pad.held >> i) & 1) ? 0xff : 0;
+		if(value == 0)
+			continue;
+		if(target == (int)PadInput::L2)
+			l2 = SDL_max(l2, value);
+		else if(target == (int)PadInput::R2)
+			r2 = SDL_max(r2, value);
+		else if(!analog || value >= trigger_as_button)
+			buttons |= pad_input_button((PadInput)target);
+	}
+	pad.state.buttons = buttons;
+	pad.state.l2_state = l2;
+	pad.state.r2_state = r2;
 }
 
 Gamepads::~Gamepads()
@@ -118,6 +214,8 @@ void Gamepads::set_streaming(bool streaming)
 		{
 			// Forget anything held from before the stream started
 			chiaki_controller_state_set_idle(&pad->state);
+			pad->held = 0;
+			pad->triggers[0] = pad->triggers[1] = 0;
 			pad->touches.clear();
 			pad->motion.reset_all();
 		}
@@ -142,31 +240,14 @@ bool Gamepads::handle_event(const SDL_Event &event)
 			Pad *pad = find(event.gbutton.which);
 			if(!pad)
 				return false;
-			uint32_t button = 0;
-			switch(event.gbutton.button)
-			{
-				case SDL_GAMEPAD_BUTTON_SOUTH: button = options_.swap_cross_circle ? CHIAKI_CONTROLLER_BUTTON_MOON : CHIAKI_CONTROLLER_BUTTON_CROSS; break;
-				case SDL_GAMEPAD_BUTTON_EAST: button = options_.swap_cross_circle ? CHIAKI_CONTROLLER_BUTTON_CROSS : CHIAKI_CONTROLLER_BUTTON_MOON; break;
-				case SDL_GAMEPAD_BUTTON_WEST: button = CHIAKI_CONTROLLER_BUTTON_BOX; break;
-				case SDL_GAMEPAD_BUTTON_NORTH: button = CHIAKI_CONTROLLER_BUTTON_PYRAMID; break;
-				case SDL_GAMEPAD_BUTTON_DPAD_LEFT: button = CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT; break;
-				case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: button = CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT; break;
-				case SDL_GAMEPAD_BUTTON_DPAD_UP: button = CHIAKI_CONTROLLER_BUTTON_DPAD_UP; break;
-				case SDL_GAMEPAD_BUTTON_DPAD_DOWN: button = CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN; break;
-				case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: button = CHIAKI_CONTROLLER_BUTTON_L1; break;
-				case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: button = CHIAKI_CONTROLLER_BUTTON_R1; break;
-				case SDL_GAMEPAD_BUTTON_LEFT_STICK: button = CHIAKI_CONTROLLER_BUTTON_L3; break;
-				case SDL_GAMEPAD_BUTTON_RIGHT_STICK: button = CHIAKI_CONTROLLER_BUTTON_R3; break;
-				case SDL_GAMEPAD_BUTTON_START: button = CHIAKI_CONTROLLER_BUTTON_OPTIONS; break;
-				case SDL_GAMEPAD_BUTTON_BACK: button = CHIAKI_CONTROLLER_BUTTON_SHARE; break;
-				case SDL_GAMEPAD_BUTTON_GUIDE: button = CHIAKI_CONTROLLER_BUTTON_PS; break;
-				case SDL_GAMEPAD_BUTTON_TOUCHPAD: button = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD; break;
-				default: return false;
-			}
+			int source = pad_source_from_sdl(event.gbutton.button);
+			if(source < 0)
+				return false;
 			if(event.gbutton.down)
-				pad->state.buttons |= button;
+				pad->held |= 1u << source;
 			else
-				pad->state.buttons &= ~button;
+				pad->held &= ~(1u << source);
+			rebuild_buttons(*pad);
 			return true;
 		}
 		case SDL_EVENT_GAMEPAD_AXIS_MOTION:
@@ -176,8 +257,14 @@ bool Gamepads::handle_event(const SDL_Event &event)
 				return false;
 			switch(event.gaxis.axis)
 			{
-				case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: pad->state.l2_state = (uint8_t)(event.gaxis.value >> 7); break;
-				case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: pad->state.r2_state = (uint8_t)(event.gaxis.value >> 7); break;
+				case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
+					pad->triggers[0] = (uint8_t)(SDL_max(event.gaxis.value, 0) >> 7);
+					rebuild_buttons(*pad);
+					break;
+				case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
+					pad->triggers[1] = (uint8_t)(SDL_max(event.gaxis.value, 0) >> 7);
+					rebuild_buttons(*pad);
+					break;
 				case SDL_GAMEPAD_AXIS_LEFTX: pad->state.left_x = event.gaxis.value; break;
 				case SDL_GAMEPAD_AXIS_LEFTY: pad->state.left_y = event.gaxis.value; break;
 				case SDL_GAMEPAD_AXIS_RIGHTX: pad->state.right_x = event.gaxis.value; break;
@@ -250,6 +337,11 @@ ChiakiControllerState Gamepads::state() const
 		ChiakiControllerState s = pad->state;
 		apply_radial_deadzone(s.left_x, s.left_y, deadzone);
 		apply_radial_deadzone(s.right_x, s.right_y, deadzone);
+		if(options_.swap_sticks)
+		{
+			std::swap(s.left_x, s.right_x);
+			std::swap(s.left_y, s.right_y);
+		}
 		ChiakiControllerState merged;
 		chiaki_controller_state_or(&merged, &out, &s);
 		out = merged;

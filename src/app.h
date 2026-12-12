@@ -74,8 +74,8 @@ class App
 		void shutdown();
 
 		// --- used by the screens ---
-		enum class Screen { Home, Settings, Connecting, Stream };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, Message, Confirm, Log, About };
+		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, Message, Confirm, Log, About };
 
 		Settings settings;
 		void save_settings();
@@ -86,6 +86,7 @@ class App
 		// app.cpp
 		void apply_ui_scale();
 		void apply_settings();
+		void apply_gamepad_options();
 		void refresh_consoles();
 		void update_discovery_hosts();
 		void start_discovery();
@@ -148,6 +149,7 @@ class App
 		void draw_manual_host_dialog();
 		void draw_console_menu_dialog();
 		void draw_login_pin_dialog();
+		void draw_console_keyboard_dialog();
 		void draw_message_dialog();
 		void draw_confirm_dialog();
 		void draw_log_dialog();
@@ -159,6 +161,12 @@ class App
 		// ui_settings.cpp
 		void draw_settings();
 		void draw_video_settings(const char *id, VideoSettings &video, bool &changed);
+
+		// ui_touch_editor.cpp
+		void open_touch_editor();
+		void close_touch_editor();
+		void touch_editor_changed();
+		void draw_touch_editor();
 
 		// ui_stream.cpp
 		void draw_connecting();
@@ -191,6 +199,13 @@ class App
 		bool auto_scanned_ = false;
 		std::vector<DiscoveredHost> demo_hosts_;
 		std::unique_ptr<TouchControls> demo_touch_;
+		// Arranging the on-screen controls
+		std::unique_ptr<TouchControls> editor_touch_;
+		std::string editor_group_;
+		bool editor_dragging_ = false;
+		bool editor_moved_ = false;
+		ImVec2 editor_last_{0, 0};
+		ImVec2 editor_bar_min_{0, 0}, editor_bar_max_{0, 0};
 		int frame_count_ = 0;
 		float ui_scale_ = 1.0f;
 		float applied_scale_ = 0.0f;
@@ -202,6 +217,8 @@ class App
 		std::string demo_mode_;
 		// Console (name or address) to connect to right after starting, from --connect
 		std::string auto_connect_;
+		// ...taken from the settings rather than asked for on the command line
+		bool auto_connect_from_settings_ = false;
 
 		ImFont *font_regular_ = nullptr;
 		ImFont *font_bold_ = nullptr;
@@ -260,6 +277,8 @@ class App
 		bool stream_menu_open_ = false;
 		bool was_fullscreen_before_stream_ = false;
 		Uint64 stream_hint_until_ms_ = 0;
+		Uint64 stream_connected_ms_ = 0;
+		Uint64 volume_shown_until_ms_ = 0;
 		// The pointer is held by the stream (mouse as camera)
 		bool mouse_captured_ = false;
 		Uint64 last_auto_reconnect_ms_ = 0;
@@ -319,6 +338,14 @@ class App
 			bool remember = false;
 		};
 		LoginPinState login_pin_;
+
+		// Text asked for by the console, typed here
+		struct ConsoleKeyboardState
+		{
+			char text[1024] = "";
+			std::string sent;
+		};
+		ConsoleKeyboardState console_keyboard_;
 
 		// Settings screen
 		int settings_tab_ = 0;

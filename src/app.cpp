@@ -388,6 +388,12 @@ bool App::init(int argc, char **argv)
 	if(verbose)
 		settings.verbose_log = true;
 	log_set_verbose(settings.verbose_log);
+	apply_gamepad_options();
+	if(auto_connect_.empty() && demo_mode_.empty() && !settings.connect_on_start.empty())
+	{
+		auto_connect_ = settings.connect_on_start;
+		auto_connect_from_settings_ = true;
+	}
 
 	ChiakiErrorCode err = chiaki_lib_init();
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -548,7 +554,22 @@ void App::apply_settings()
 	log_set_verbose(settings.verbose_log);
 	if(session_)
 		session_->apply_settings();
+	else
+		apply_gamepad_options();
 	mark_settings_dirty();
+}
+
+void App::apply_gamepad_options()
+{
+	// A session sets these itself, knowing which console it talks to. Outside of one they
+	// only matter for what the settings screen shows of the controller.
+	Gamepads::Options options;
+	options.map = settings.resolved_pad_map();
+	options.swap_sticks = settings.swap_sticks;
+	options.stick_deadzone = settings.stick_deadzone;
+	options.rumble_strength = settings.rumble_strength;
+	options.adaptive_triggers = settings.adaptive_triggers;
+	gamepads_.set_options(options);
 }
 
 void App::update_discovery_hosts()
@@ -858,6 +879,7 @@ void App::start_session(const StreamSession::Params &params)
 		stream_menu_open_ = false;
 		stream_hint_until_ms_ = SDL_GetTicks() + 5000;
 		last_mouse_activity_ms_ = SDL_GetTicks();
+		stream_connected_ms_ = SDL_GetTicks();
 		health_checked_ms_ = 0;
 		health_frames_lost_ = 0;
 		unstable_until_ms_ = 0;
@@ -873,6 +895,23 @@ void App::start_session(const StreamSession::Params &params)
 	};
 	cbs.quit = [this](ChiakiQuitReason reason, const std::string &message, bool error) {
 		on_session_quit(reason, message, error);
+	};
+	cbs.keyboard_opened = [this](const std::string &text) {
+		// Never over a dialog that is waiting for an answer of its own
+		if(dialog_ != Dialog::None && dialog_ != Dialog::ConsoleKeyboard)
+		{
+			if(session_)
+				session_->keyboard_finish(false);
+			return;
+		}
+		SDL_strlcpy(console_keyboard_.text, text.c_str(), sizeof(console_keyboard_.text));
+		console_keyboard_.sent = console_keyboard_.text;
+		stream_menu_open_ = false;
+		open_dialog(Dialog::ConsoleKeyboard);
+	};
+	cbs.keyboard_closed = [this] {
+		if(dialog_ == Dialog::ConsoleKeyboard)
+			close_dialog();
 	};
 	cbs.login_pin_requested = [this](bool incorrect) {
 		const ConsoleEntry &console = flow_.console;
@@ -941,7 +980,7 @@ void App::end_session()
 		pending_session_delete_ = true;
 	flow_.phase = ConnectPhase::Idle;
 	stream_menu_open_ = false;
-	if(dialog_ == Dialog::LoginPin)
+	if(dialog_ == Dialog::LoginPin || dialog_ == Dialog::ConsoleKeyboard)
 		close_dialog();
 	if(screen_ == Screen::Stream || screen_ == Screen::Connecting)
 		screen_ = Screen::Home;
@@ -1499,6 +1538,16 @@ void App::handle_event(const SDL_Event &event)
 		bool changed = gamepads_.handle_event(event);
 		if(session_ && changed)
 			session_->gamepads_changed();
+		// A button given the microphone's job (a DualSense's mute button, unless changed)
+		if(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && streaming_input())
+		{
+			int source = pad_source_from_sdl(event.gbutton.button);
+			if(source >= 0 && settings.resolved_pad_map()[source] == kPadTargetMic && session_->mic_allowed())
+			{
+				session_->toggle_mic();
+				toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
+			}
+		}
 	}
 
 	if(streaming_input())
@@ -1569,6 +1618,8 @@ void App::handle_event(const SDL_Event &event)
 						save_settings();
 					screen_ = settings_return_;
 				}
+				else if(screen_ == Screen::TouchEditor)
+					close_touch_editor();
 				else if(screen_ == Screen::Connecting)
 					cancel_connect();
 #if defined(SDL_PLATFORM_ANDROID)
@@ -1650,7 +1701,10 @@ bool App::iterate()
 		}
 		else if(!match && waited > 10000)
 		{
-			show_message("Console not found", "No console called \"" + auto_connect_ + "\" is known. Pair with it first, or check the name.");
+			if(auto_connect_from_settings_)
+				toast("\"" + auto_connect_ + "\" wasn't found, so it wasn't connected to");
+			else
+				show_message("Console not found", "No console called \"" + auto_connect_ + "\" is known. Pair with it first, or check the name.");
 			auto_connect_.clear();
 		}
 	}
@@ -1701,7 +1755,7 @@ bool App::iterate()
 	if(!screenshot_path_.empty())
 		request_redraw();
 	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy
-		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || settings.show_stats))
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats))
 		|| (screen_ == Screen::Home && consoles_.empty());
 	// Animations don't need more than the display can show, with or without vsync
 	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
@@ -1733,6 +1787,43 @@ void App::render()
 
 	ImGui_ImplSDLRenderer3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
+	if(demo_mode_ == "console-keyboard" && dialog_ == Dialog::ConsoleKeyboard)
+	{
+		// Scripted typing, to see that the console would be sent every change
+		if(frame_count_ == 5)
+			io.AddKeyEvent(ImGuiKey_End, true);
+		else if(frame_count_ == 6)
+		{
+			io.AddKeyEvent(ImGuiKey_End, false);
+			io.AddInputCharactersUTF8(" tonight");
+		}
+		else if(frame_count_ == 9)
+			LOGI("Demo: the console was sent \"%s\"", console_keyboard_.sent.c_str());
+	}
+	if(demo_mode_ == "touch-editor-drag" && editor_touch_)
+	{
+		// A scripted finger for checking the editor without a person: picks up the D-pad,
+		// drags it right and down, lets go
+		SDL_FRect box;
+		static ImVec2 finger;
+		if(frame_count_ == 3 && editor_touch_->group_bounds("dpad", box))
+		{
+			finger = ImVec2(box.x + box.w / 2, box.y + box.h * 0.2f);
+			io.AddMousePosEvent(finger.x, finger.y);
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+		}
+		else if(frame_count_ >= 4 && frame_count_ <= 6)
+		{
+			finger.x += 60;
+			finger.y += 25;
+			io.AddMousePosEvent(finger.x, finger.y);
+		}
+		else if(frame_count_ == 7)
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+		else if(frame_count_ == 9)
+			for(const auto &[group, placement] : settings.touch_layout)
+				LOGI("Demo: %s moved by %.3f, %.3f", group.c_str(), placement.dx, placement.dy);
+	}
 	ImGui::NewFrame();
 
 	safe_min_ = ImVec2(0, 0);
@@ -1758,12 +1849,16 @@ void App::render()
 		case Screen::Stream:
 			draw_stream();
 			break;
+		case Screen::TouchEditor:
+			draw_touch_editor();
+			break;
 	}
 	draw_dialogs();
 	draw_toasts();
 	ImGui::Render();
 
-	bool stream = screen_ == Screen::Stream;
+	// The picture also lies behind the on-screen controls while they are being arranged
+	bool stream = screen_ == Screen::Stream || (screen_ == Screen::TouchEditor && session_);
 	if(stream)
 		SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
 	else
@@ -1912,6 +2007,37 @@ void App::setup_demo()
 	{
 		screen_ = Screen::Settings;
 		settings_tab_ = 2;
+	}
+	else if(demo_mode_ == "settings-touch")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 3;
+	}
+	else if(demo_mode_ == "settings-general")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 4;
+	}
+	else if(demo_mode_ == "console-keyboard")
+	{
+		SDL_strlcpy(console_keyboard_.text, "Looking for a squad", sizeof(console_keyboard_.text));
+		console_keyboard_.sent = console_keyboard_.text;
+		open_dialog(Dialog::ConsoleKeyboard);
+	}
+	else if(demo_mode_ == "touch-editor-drag")
+		open_touch_editor();
+	else if(demo_mode_ == "touch-editor")
+	{
+		TouchPlacement moved;
+		moved.dx = 0.12f;
+		moved.dy = -0.1f;
+		moved.scale = 1.21f;
+		settings.touch_layout["lstick"] = moved;
+		TouchPlacement hidden;
+		hidden.hidden = true;
+		settings.touch_layout["l3"] = hidden;
+		open_touch_editor();
+		editor_group_ = "lstick";
 	}
 	else if(demo_mode_ == "pair")
 	{
