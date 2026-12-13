@@ -7,6 +7,7 @@
 #include "ui.h"
 #include "screenshot.h"
 #include "shortcuts.h"
+#include "stream_tuning.h"
 #include "util.h"
 
 #include <imgui_impl_sdl3.h>
@@ -72,6 +73,8 @@ const Uint64 kRetryWindowMs = 25000;
 const int kMaxAttempts = 3;
 const Uint64 kCancelForceMs = 6000;
 const Uint64 kSettingsSaveDelayMs = 800;
+// Pictures of a running stream are never further apart than this (30 a second is 33 ms)
+const Uint64 kPictureFlowMs = 50;
 
 int state_rank(const ConsoleEntry &c)
 {
@@ -369,6 +372,8 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 	SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+	// Sound goes to the device in small portions (about 10 ms), so less of it is on its way at any time
+	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
 
 	if(!wake_target_.empty())
 	{
@@ -930,6 +935,9 @@ void App::start_session(const StreamSession::Params &params)
 		health_seconds_ = 0;
 		health_unstable_seconds_ = 0;
 		SDL_DisableScreenSaver();
+		stream_tuning_begin();
+		frame_pacer_.reset();
+		last_picture_ms_ = 0;
 		if(discovery_)
 			discovery_->set_active(false);
 		// At home the console can be asked which game it is running, for the profiles
@@ -1058,6 +1066,7 @@ void App::end_session()
 	if(screen_ == Screen::Stream || screen_ == Screen::Connecting)
 		screen_ = Screen::Home;
 	SDL_EnableScreenSaver();
+	stream_tuning_end();
 	if(window_ && !is_mobile_platform())
 	{
 		bool is_fullscreen = SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN;
@@ -1763,6 +1772,8 @@ bool App::iterate()
 	{
 		session_->set_input_blocked(!streaming_input());
 		new_picture = session_->update();
+		if(new_picture)
+			last_picture_ms_ = now;
 		if(screen_ == Screen::Stream)
 		{
 			// L1 + R1 + L3 + R3 opens the menu from a controller
@@ -1868,12 +1879,18 @@ bool App::iterate()
 	// Animations don't need more than the display can show, with or without vsync
 	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
 
-	if(!background_ && (new_picture || redraw_frames_ > 0 || animation_due))
+	// While pictures keep coming, the interface is drawn together with the next one. A frame
+	// of its own in between would take that picture's turn on the display and make it late.
+	bool with_next_picture = !new_picture && screen_ == Screen::Stream && session_ && last_picture_ms_
+		&& now - last_picture_ms_ < kPictureFlowMs;
+	if(!background_ && (new_picture || (!with_next_picture && (redraw_frames_ > 0 || animation_due))))
 	{
 		if(redraw_frames_ > 0)
 			redraw_frames_--;
 		render();
 		last_render_ms_ = SDL_GetTicks();
+		if(new_picture)
+			pace_picture(last_render_ms_);
 	}
 	else
 	{
@@ -1999,7 +2016,32 @@ void App::render()
 		take_screenshot();
 		quit_ = true;
 	}
+	Uint64 before = SDL_GetPerformanceCounter();
 	SDL_RenderPresent(renderer_);
+	last_present_wait_ms_ = (double)(SDL_GetPerformanceCounter() - before) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+}
+
+void App::pace_picture(Uint64 now)
+{
+#if defined(SDL_PLATFORM_IOS)
+	// The system calls the app once per screen refresh there, so nothing can queue up
+	(void)now;
+#else
+	if(!settings.vsync || !session_ || screen_ != Screen::Stream)
+		return;
+	if(!refresh_checked_ms_ || now - refresh_checked_ms_ > 2000)
+	{
+		refresh_checked_ms_ = now;
+		const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
+		frame_pacer_.set_refresh_rate(mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0);
+	}
+	frame_pacer_.shown(last_present_wait_ms_, now);
+	if(frame_pacer_.take_skip())
+	{
+		LOGI("Pictures were waiting for the display: leaving one out to get rid of the delay");
+		session_->skip_next_picture();
+	}
+#endif
 }
 
 void App::watch_stream_health(Uint64 now)

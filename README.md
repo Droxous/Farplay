@@ -30,6 +30,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Button help: buttons that stay held after one press, and rapid fire; one-handed layouts for the on-screen controls
 - Connection test that measures how quickly and evenly the console answers and suggests a resolution; optionally the resolution adjusts itself from one stream to the next
 - Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
+- Stays smooth by itself: sound keeps in step with the picture after a hiccup in the network (it catches up instead of cutting out), the picture doesn't fall a screen refresh behind, and on Windows the Wi-Fi adapter doesn't search for other networks while you play
 - Sharpening for a crisper picture at lower resolutions
 - Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
@@ -155,7 +156,7 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 - **The console isn't found.** Press "Search again", which asks every address on your network directly. Check that the device is on the same network as the console (not a guest network), that Remote Play is enabled on the console, and on iPhone/iPad that Local Network access is allowed. You can always add the console by its IP address.
 - **Pairing fails.** The account signed in to Farplay has to be the one signed in on the console, and the 8-digit code is only valid while the console shows it.
 - **It won't connect away from home.** Phone hotspots and some mobile networks change the ports of outgoing connections. Turn on Settings > General > "Try harder over the internet" and try again; connecting takes a little longer with it.
-- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss and lost frames point at the network ("Unstable connection" appears on screen when it happens), dropped frames at the device.
+- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss and lost frames point at the network ("Unstable connection" appears on screen when it happens), dropped frames at the device. A dropped frame every now and then is normal: when pictures start queuing up for the display, one is left out to keep the delay short.
 - **Anything else.** Settings > General > Show log has the details; include it when reporting a problem (it never contains your password, but remove your console's name if you prefer).
 
 ## Building from source

@@ -10,8 +10,7 @@ namespace fp {
 
 namespace {
 
-// More queued sound than this means playback has fallen behind the picture
-constexpr int kMaxQueuedMs = 160;
+constexpr int kAudioEmptyMs = 2;
 constexpr int kHapticsRate = 3000;
 constexpr int kHapticsMaxQueuedMs = 60;
 
@@ -95,6 +94,8 @@ bool AudioOutput::open(const std::string &device_name, int channels, int rate)
 	stream_ = stream;
 	channels_ = channels;
 	rate_ = rate;
+	pacer_.reset();
+	ratio_ = 1.0f;
 	LOGI("Audio output opened: %d channels at %d Hz", channels, rate);
 	return true;
 }
@@ -114,15 +115,29 @@ void AudioOutput::close()
 void AudioOutput::push(const int16_t *samples, size_t frames)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if(!stream_ || !frames)
+	if(!stream_ || !frames || rate_ <= 0 || channels_ <= 0)
 		return;
 	int bytes_per_ms = rate_ * channels_ * (int)sizeof(int16_t) / 1000;
-	if(bytes_per_ms > 0 && SDL_GetAudioStreamQueued(stream_) > kMaxQueuedMs * bytes_per_ms)
+	if(bytes_per_ms <= 0)
+		return;
+	int queued_ms = SDL_GetAudioStreamQueued(stream_) / bytes_per_ms;
+	// A last sliver the device hasn't collected yet is as good as nothing
+	if(queued_ms < kAudioEmptyMs)
+		queued_ms = 0;
+	AudioPacer::Step step = pacer_.push(queued_ms, (int)(frames * 1000 / (size_t)rate_));
+	if(step.clear)
 	{
-		// Catch up after a network stall instead of staying late forever
+		// Catch up after a long network stall instead of staying late
 		SDL_ClearAudioStream(stream_);
 	}
-	SDL_PutAudioStreamData(stream_, samples, (int)(frames * channels_ * sizeof(int16_t)));
+	if(step.silence_ms > 0)
+	{
+		silence_.assign((size_t)step.silence_ms * (size_t)rate_ / 1000 * (size_t)channels_, 0);
+		SDL_PutAudioStreamData(stream_, silence_.data(), (int)(silence_.size() * sizeof(int16_t)));
+	}
+	if(step.ratio != ratio_ && SDL_SetAudioStreamFrequencyRatio(stream_, step.ratio))
+		ratio_ = step.ratio;
+	SDL_PutAudioStreamData(stream_, samples, (int)(frames * (size_t)channels_ * sizeof(int16_t)));
 }
 
 void AudioOutput::set_volume(float gain)
@@ -139,6 +154,12 @@ int AudioOutput::queued_ms()
 		return 0;
 	int bytes_per_ms = rate_ * channels_ * (int)sizeof(int16_t) / 1000;
 	return bytes_per_ms > 0 ? SDL_GetAudioStreamQueued(stream_) / bytes_per_ms : 0;
+}
+
+uint64_t AudioOutput::underruns()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return pacer_.underruns();
 }
 
 // --- MicInput --------------------------------------------------------------

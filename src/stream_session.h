@@ -73,6 +73,8 @@ class StreamSession
 			double packet_loss = 0; // 0..1
 			double fps = 0;
 			int frames_lost = 0;
+			// Pictures left out on purpose to get rid of a delay
+			int frames_skipped = 0;
 			VideoDecoder::Stats decoder;
 			std::string decoder_name;
 			int width = 0, height = 0;
@@ -120,6 +122,8 @@ class StreamSession
 		// Per loop iteration: uploads a new picture if there is one, sends input.
 		// Returns true if a new picture was uploaded.
 		bool update();
+		// Leaves the next picture out, once. See FramePacer.
+		void skip_next_picture() { skip_next_picture_ = true; }
 		// Re-reads volume, key map and similar from the settings
 		void apply_settings();
 		// Where the picture is on screen, in the coordinates mouse events use
@@ -140,6 +144,7 @@ class StreamSession
 		void finish_captures();
 
 	private:
+		friend struct StreamSessionTestAccess;
 		static void event_cb(ChiakiEvent *event, void *user);
 		static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user);
 		static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user);
@@ -222,6 +227,8 @@ class StreamSession
 		// Frame rate measurement
 		Uint64 fps_window_start_ = 0;
 		int fps_window_frames_ = 0;
+		bool skip_next_picture_ = false;
+		int frames_skipped_ = 0;
 		double fps_ = 0;
 };
 

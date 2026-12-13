@@ -34,12 +34,30 @@ typedef socklen_t test_socklen;
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fp {
+
+// As if the console had done these things
+struct StreamSessionTestAccess
+{
+	static void connected(StreamSession &session)
+	{
+		ChiakiEvent event = {};
+		event.type = CHIAKI_EVENT_CONNECTED;
+		session.handle_event_main(event, std::string());
+	}
+	static bool video(StreamSession &session, std::vector<uint8_t> &sample)
+	{
+		return StreamSession::video_sample_cb(sample.data(), sample.size(), 0, false, &session);
+	}
+};
 
 // The door the app leaves open for tests
 struct AppTestAccess
 {
+	static int frames_drawn(App &app) { return app.frame_count_; }
+	static void redraw(App &app) { app.request_redraw(); }
 	static StreamSession *session(App &app) { return app.session_.get(); }
 	static bool session_going(App &app) { return app.pending_session_delete_; }
 	static bool pending(App &app) { return app.pending_connect_.active; }
@@ -140,6 +158,76 @@ class ConsoleStub
 		std::atomic<bool> stop_{false};
 		std::thread thread_;
 };
+
+// Takes the connection a session opens to the console and never answers, so the session
+// stays busy waiting instead of failing at once
+class SilentSessionPort
+{
+	public:
+		SilentSessionPort()
+		{
+			sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			if(sock_ == TEST_BAD_SOCKET)
+				return;
+			int yes = 1;
+			setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+			struct sockaddr_in addr = {};
+			addr.sin_family = AF_INET;
+			addr.sin_port = htons(9295);
+			addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			if(bind(sock_, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(sock_, 4) != 0)
+			{
+				TEST_CLOSE(sock_);
+				sock_ = TEST_BAD_SOCKET;
+				return;
+			}
+			thread_ = std::thread([this] {
+				while(!stop_)
+				{
+					fd_set set;
+					FD_ZERO(&set);
+					FD_SET(sock_, &set);
+					struct timeval timeout = {0, 100 * 1000};
+					if(select((int)sock_ + 1, &set, nullptr, nullptr, &timeout) <= 0)
+						continue;
+					test_socket client = accept(sock_, nullptr, nullptr);
+					if(client != TEST_BAD_SOCKET)
+						clients_.push_back(client);
+				}
+			});
+		}
+		~SilentSessionPort()
+		{
+			stop_ = true;
+			if(thread_.joinable())
+				thread_.join();
+			for(test_socket client : clients_)
+				TEST_CLOSE(client);
+			if(sock_ != TEST_BAD_SOCKET)
+				TEST_CLOSE(sock_);
+		}
+		bool ok() const { return sock_ != TEST_BAD_SOCKET; }
+
+	private:
+		test_socket sock_ = TEST_BAD_SOCKET;
+		std::atomic<bool> stop_{false};
+		std::thread thread_;
+		std::vector<test_socket> clients_;
+};
+
+// Runs the app's loop for a while
+void run_for(App &app, Uint64 until_ms, bool keep_asking_for_redraws = false)
+{
+	while(SDL_GetTicks() < until_ms)
+	{
+		SDL_Event event;
+		while(SDL_PollEvent(&event))
+			app.handle_event(event);
+		if(keep_asking_for_redraws)
+			AppTestAccess::redraw(app);
+		app.iterate();
+	}
+}
 
 // Runs the app's loop until the condition holds
 bool run_until(App &app, int timeout_ms, const std::function<bool()> &condition)
@@ -262,6 +350,133 @@ TEST(app_reconnects_after_a_dropped_stream)
 			CHECK(AppTestAccess::dialog(app) == App::Dialog::None);
 		}
 		app.shutdown();
+	}
+	SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+	SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+	SDL_ResetHint(SDL_HINT_RENDER_DRIVER);
+	SDL_RemovePath(path.c_str());
+}
+
+// From test_video.cpp
+std::vector<std::vector<uint8_t>> encode_test_stream(bool hevc, int count, bool separate_header);
+
+TEST(app_shows_each_stream_picture_once)
+{
+	const int count = 45;
+	auto stream = encode_test_stream(false, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	ConsoleStub stub;
+	SilentSessionPort port;
+	CHECK(stub.ok());
+	CHECK(port.ok());
+	if(!stub.ok() || !port.ok())
+		return;
+
+	std::string path = pref_path() + "farplay-test-app-stream-settings.json";
+	{
+		Settings s;
+		RegisteredHost host;
+		host.nickname = "Test PS5";
+		host.mac = {0x00, 0x1f, 0xa7, 0x01, 0x02, 0x03};
+		SDL_strlcpy(host.regist_key.data(), "1a2b3c4d", host.regist_key.size());
+		host.rp_key.fill(0x42);
+		host.rp_key_type = 2;
+		host.last_address = "127.0.0.1";
+		s.registered_hosts.push_back(host);
+		s.auto_reconnect = false;
+		s.wake_on_connect = false;
+		s.auto_profiles = false;
+		s.hardware_decoding = false;
+		for(VideoSettings *video : {&s.video_local, &s.video_remote})
+		{
+			video->codec = CHIAKI_CODEC_H264;
+			video->resolution = 360;
+		}
+		CHECK(s.save(path));
+	}
+
+	SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+	SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+	SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+	{
+		App app;
+		const char *args[] = {"farplay", "--settings", path.c_str(), "--size", "640x360"};
+		bool started = app.init(5, (char **)args);
+		CHECK(started);
+		const ConsoleEntry *console = nullptr;
+		if(started)
+		{
+			CHECK(run_until(app, 15000, [&] { return AppTestAccess::console(app, "Test PS5") != nullptr; }));
+			console = AppTestAccess::console(app, "Test PS5");
+		}
+		StreamSession *session = nullptr;
+		if(console)
+		{
+			AppTestAccess::connect(app, *console);
+			CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+			session = AppTestAccess::session(app);
+		}
+		if(session)
+		{
+			// The console "accepts", and pictures start to arrive: 30 a second, so on this
+			// 60 Hz "display" there is room for another frame between any two of them
+			StreamSessionTestAccess::connected(*session);
+			CHECK(session->connected());
+			CHECK(AppTestAccess::screen(app) == App::Screen::Stream);
+			run_for(app, SDL_GetTicks() + 100);
+			CHECK(StreamSessionTestAccess::video(*session, stream[0])); // the header: nothing to show yet
+
+			// While they arrive the interface asks to be redrawn all the time, as it does with
+			// the statistics on screen or a moving mouse. It is drawn with the pictures: one
+			// frame per picture, none in between that would make the next picture wait.
+			const int first_part = 30;
+			const Uint64 interval = 33;
+			int before = AppTestAccess::frames_drawn(app);
+			Uint64 start = SDL_GetTicks();
+			int late = 0;
+			for(int i = 0; i < first_part; i++)
+			{
+				if(SDL_GetTicks() > start + (Uint64)i * interval + 15)
+					late++; // the machine running this was busy: a gap in the pictures
+				CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)i + 1]));
+				run_for(app, start + (Uint64)(i + 1) * interval, true);
+			}
+			int drawn = AppTestAccess::frames_drawn(app) - before;
+			CHECK(drawn >= first_part);
+			CHECK(drawn <= first_part + 1 + 2 * late);
+			CHECK_EQ(session->stats().frames_skipped, 0);
+			CHECK_EQ(session->stats().decoder.frames_decoded, (uint64_t)first_part);
+			CHECK_EQ(session->stats().decoder.frames_dropped, (uint64_t)0);
+
+			// A picture that is to be left out is not shown...
+			session->skip_next_picture();
+			before = AppTestAccess::frames_drawn(app);
+			CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)first_part + 1]));
+			run_for(app, SDL_GetTicks() + 16);
+			CHECK_EQ(AppTestAccess::frames_drawn(app), before);
+			CHECK_EQ(session->stats().frames_skipped, 1);
+			// ...and the one after it is, as usual
+			CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)first_part + 2]));
+			run_for(app, SDL_GetTicks() + 16);
+			CHECK_EQ(AppTestAccess::frames_drawn(app), before + 1);
+			CHECK_EQ(session->stats().frames_skipped, 1);
+
+			// When no pictures come, the interface is drawn by itself again
+			run_for(app, SDL_GetTicks() + 120);
+			before = AppTestAccess::frames_drawn(app);
+			AppTestAccess::redraw(app);
+			run_for(app, SDL_GetTicks() + 50);
+			CHECK(AppTestAccess::frames_drawn(app) > before);
+
+			AppTestAccess::cancel(app);
+			CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+		}
+		if(started)
+			app.shutdown();
 	}
 	SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
 	SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);

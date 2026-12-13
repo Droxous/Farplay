@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "pacing.h"
+
 #include <SDL3/SDL.h>
 
 #include <atomic>
@@ -28,6 +30,8 @@ class AudioOutput
 		void set_volume(float gain);
 		// How much sound is waiting to be played
 		int queued_ms();
+		// Times the sound ran dry since the device was opened
+		uint64_t underruns();
 		int channels() const { return channels_; }
 		int rate() const { return rate_; }
 
@@ -35,6 +39,10 @@ class AudioOutput
 		SDL_AudioStream *stream_ = nullptr;
 		int channels_ = 0;
 		int rate_ = 0;
+		// Keeps the queue short without letting it run dry, see pacing.h
+		AudioPacer pacer_;
+		float ratio_ = 1.0f;
+		std::vector<int16_t> silence_;
 		std::mutex mutex_;
 };
 

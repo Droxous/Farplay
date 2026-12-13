@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+// Sound and picture pacing, run against small models of a sound device and a display.
+
+#include "test.h"
+
+#include "audio.h"
+#include "pacing.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+using namespace fp;
+
+namespace {
+
+// Repeatable "random" numbers
+struct Rng
+{
+	uint32_t state = 12345;
+	// 0 <= value < 1
+	double next()
+	{
+		state = state * 1664525u + 1013904223u;
+		return (double)(state >> 8) / (double)(1u << 24);
+	}
+};
+
+// A sound device that takes a fixed amount of sound at fixed intervals, fed by blocks from
+// the network. Times in milliseconds.
+struct AudioSim
+{
+	AudioPacer pacer;
+	// The device's clock compared to the console's: 1.001 plays a little too fast
+	double device_speed = 1.0;
+	int device_period_ms = 10;
+
+	double queue_ms = 0;
+	double ratio = 1.0;
+	bool started = false;
+	// Time the device had nothing to play, after the first sound
+	double dry_ms = 0;
+	double max_queue_ms = 0;
+	double min_ratio = 1.0, max_ratio = 1.0;
+
+	void block(int block_ms = 10)
+	{
+		AudioPacer::Step step = pacer.push((int)queue_ms, block_ms);
+		if(step.clear)
+			queue_ms = 0;
+		queue_ms += step.silence_ms + block_ms;
+		ratio = step.ratio;
+		min_ratio = std::min(min_ratio, ratio);
+		max_ratio = std::max(max_ratio, ratio);
+		max_queue_ms = std::max(max_queue_ms, queue_ms);
+		started = true;
+	}
+
+	void device_takes()
+	{
+		double want = device_period_ms * ratio * device_speed;
+		if(queue_ms >= want)
+			queue_ms -= want;
+		else
+		{
+			if(started)
+				dry_ms += (want - queue_ms) / (ratio * device_speed);
+			queue_ms = 0;
+		}
+	}
+
+	// Runs from from_ms to to_ms. delay(i) is how late block i (due at i * 10 ms) arrives.
+	template<typename Delay> void run(int from_ms, int to_ms, Delay delay)
+	{
+		for(int t = from_ms; t < to_ms; t++)
+		{
+			while(true)
+			{
+				double arrival = next_block_ * 10.0 + delay(next_block_);
+				// Blocks never overtake each other
+				arrival = std::max(arrival, last_arrival_);
+				if(arrival > t)
+					break;
+				last_arrival_ = arrival;
+				next_block_++;
+				block();
+			}
+			if(t % device_period_ms == 0)
+				device_takes();
+		}
+	}
+
+	void forget_measurements()
+	{
+		dry_ms = 0;
+		max_queue_ms = queue_ms;
+		min_ratio = max_ratio = ratio;
+	}
+
+	private:
+		int next_block_ = 0;
+		double last_arrival_ = 0;
+};
+
+double no_delay(int)
+{
+	return 0;
+}
+
+// A display that shows one picture per refresh and lets at most one wait for its turn
+struct DisplaySim
+{
+	double period_ms = 1000.0 / 60.0;
+	double queued_until = -1;
+
+	// Hands a picture to the display at time t. Returns when the call comes back;
+	// on_screen is when the picture becomes visible.
+	double present(double t, double &on_screen)
+	{
+		double back = t;
+		if(queued_until > t)
+			back = queued_until; // the one before has to go out first
+		on_screen = (std::floor(back / period_ms + 1e-9) + 1.0) * period_ms;
+		queued_until = on_screen;
+		return back;
+	}
+};
+
+struct FrameRun
+{
+	int shown = 0;
+	int replaced = 0; // a newer picture arrived before this one could be shown
+	int skipped = 0;
+	double delay_sum = 0;
+	// Average time from arrival to being visible, over the last pictures of the run
+	double late_delay = 0;
+	double average_delay() const { return shown ? delay_sum / shown : 0; }
+};
+
+// The app's loop: a picture is shown as soon as it has arrived and the last one was handed over
+FrameRun run_frames(const std::vector<double> &arrivals, DisplaySim display, FramePacer *pacer, double extra_wait_ms = 0)
+{
+	FrameRun run;
+	std::vector<double> delays;
+	double free_at = 0;
+	for(size_t i = 0; i < arrivals.size(); i++)
+	{
+		double t = std::max(arrivals[i], free_at);
+		while(i + 1 < arrivals.size() && arrivals[i + 1] <= t)
+		{
+			i++;
+			run.replaced++;
+		}
+		if(pacer && pacer->take_skip())
+		{
+			run.skipped++;
+			continue;
+		}
+		double on_screen = 0;
+		double back = display.present(t, on_screen) + extra_wait_ms;
+		if(pacer)
+			pacer->shown(back - t, (uint64_t)back);
+		free_at = back;
+		run.shown++;
+		run.delay_sum += on_screen - arrivals[i];
+		delays.push_back(on_screen - arrivals[i]);
+	}
+	size_t tail = std::min<size_t>(delays.size(), 60);
+	for(size_t i = delays.size() - tail; i < delays.size(); i++)
+		run.late_delay += delays[i] / (double)tail;
+	return run;
+}
+
+std::vector<double> steady_arrivals(int count, double interval_ms, double phase_ms)
+{
+	std::vector<double> out;
+	for(int i = 0; i < count; i++)
+		out.push_back(phase_ms + i * interval_ms);
+	return out;
+}
+
+} // namespace
+
+TEST(audio_pacer_starts_with_a_cushion)
+{
+	AudioPacer pacer;
+	AudioPacer::Step first = pacer.push(0, 10);
+	CHECK(!first.clear);
+	CHECK_EQ(first.silence_ms, AudioPacer::kCushionMinMs);
+	CHECK_NEAR(first.ratio, 1.0f, 1e-6f);
+	// The very first block is not sound running dry
+	CHECK_EQ(pacer.underruns(), (uint64_t)0);
+	AudioPacer::Step second = pacer.push(40, 10);
+	CHECK_EQ(second.silence_ms, 0);
+	CHECK(!second.clear);
+}
+
+TEST(audio_pacer_is_quiet_on_a_steady_stream)
+{
+	AudioSim sim;
+	sim.run(0, 120000, no_delay);
+	CHECK_EQ(sim.pacer.underruns(), (uint64_t)0);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+	CHECK_NEAR(sim.min_ratio, 1.0, 1e-6);
+	CHECK_NEAR(sim.max_ratio, 1.0, 1e-6);
+	CHECK(sim.max_queue_ms <= AudioPacer::kCushionMinMs + 25);
+}
+
+TEST(audio_pacer_follows_a_slow_sound_device)
+{
+	// The device plays 0.2 % too slowly: 2 ms more piles up every second
+	AudioSim sim;
+	sim.device_speed = 0.998;
+	sim.run(0, 600000, no_delay);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK_EQ(sim.pacer.underruns(), (uint64_t)0);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+	// Sound never trails the picture by much, in ten minutes
+	CHECK(sim.max_queue_ms < 90);
+	CHECK(sim.max_ratio > 1.0);
+	CHECK(sim.max_ratio <= 1.03 + 1e-6);
+}
+
+TEST(audio_pacer_follows_a_fast_sound_device)
+{
+	// The device plays 0.2 % too fast: the queue would be empty within seconds
+	AudioSim sim;
+	sim.device_speed = 1.002;
+	sim.run(0, 600000, no_delay);
+	CHECK_EQ(sim.pacer.underruns(), (uint64_t)0);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+	CHECK(sim.min_ratio < 1.0);
+	CHECK(sim.min_ratio >= 0.98);
+	CHECK_EQ(sim.pacer.cushion_ms(), (int)AudioPacer::kCushionMinMs);
+}
+
+TEST(audio_pacer_catches_up_after_a_short_stall)
+{
+	AudioSim sim;
+	// Blocks 500..511 (due from 5.00 s) all arrive together at 5.12 s
+	auto delay = [](int i) { return i >= 500 && i < 512 ? 5120.0 - i * 10.0 : 0.0; };
+	sim.run(0, 5200, delay);
+	// The stall itself can be heard, once; nothing is thrown away
+	CHECK_EQ(sim.pacer.underruns(), (uint64_t)1);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK(sim.queue_ms > 100);
+	sim.run(5200, 6200, delay);
+	CHECK(sim.ratio > 1.0);
+	// A few seconds later the sound is back in step with the picture, without a cut
+	sim.run(6200, 12000, delay);
+	sim.forget_measurements();
+	sim.run(12000, 20000, delay);
+	CHECK(sim.max_queue_ms <= AudioPacer::kCushionMinMs + 45);
+	CHECK_NEAR(sim.ratio, 1.0, 1e-6);
+	CHECK_EQ(sim.pacer.underruns(), (uint64_t)1);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+}
+
+TEST(audio_pacer_drops_what_is_far_too_old)
+{
+	AudioSim sim;
+	// Nothing for 0.8 s, then everything at once
+	auto delay = [](int i) { return i >= 500 && i < 580 ? 5800.0 - i * 10.0 : 0.0; };
+	sim.run(0, 5810, delay);
+	CHECK(sim.pacer.clears() >= 1);
+	// Not 800 ms behind: what is left is the newest part
+	CHECK(sim.queue_ms <= AudioPacer::kCushionMaxMs + 130 + 20);
+	sim.run(5810, 12000, delay);
+	sim.forget_measurements();
+	sim.run(12000, 20000, delay);
+	CHECK(sim.max_queue_ms <= AudioPacer::kCushionMaxMs);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+}
+
+TEST(audio_pacer_rides_out_blocks_that_are_always_a_bit_late)
+{
+	// Every block up to 45 ms late. Keeping the queue's low point up is enough for this.
+	AudioSim sim;
+	Rng rng;
+	std::vector<double> delays(30000);
+	for(double &d : delays)
+		d = rng.next() * 45.0;
+	auto delay = [&](int i) { return delays[(size_t)i]; };
+	sim.run(0, 20000, delay);
+	sim.forget_measurements();
+	uint64_t before = sim.pacer.underruns();
+	sim.run(20000, 290000, delay);
+	CHECK_EQ(sim.pacer.underruns(), before);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK(sim.max_queue_ms < 160);
+}
+
+TEST(audio_pacer_grows_the_cushion_on_an_uneven_network)
+{
+	// Every 2.5 seconds the network holds everything back for 75 ms: more than the
+	// starting cushion covers
+	AudioSim sim;
+	auto delay = [](int i) { return i < 24000 && i % 250 == 249 ? 75.0 : 0.0; };
+	sim.run(0, 60000, delay);
+	CHECK(sim.pacer.cushion_ms() > AudioPacer::kCushionMinMs);
+	CHECK(sim.pacer.underruns() >= 2);
+	CHECK(sim.pacer.underruns() <= 6);
+	// Once the cushion fits the network the sound stops running dry at every hold-up,
+	// of which there are 72 in these three minutes
+	sim.forget_measurements();
+	uint64_t before = sim.pacer.underruns();
+	sim.run(60000, 240000, delay);
+	CHECK(sim.pacer.underruns() - before <= 3);
+	CHECK(sim.dry_ms < 60);
+	CHECK(sim.pacer.cushion_ms() <= AudioPacer::kCushionMaxMs);
+	// And when the network is calm again the cushion shrinks back, to keep the delay small
+	sim.run(240000, 1500000, delay);
+	CHECK_EQ(sim.pacer.cushion_ms(), (int)AudioPacer::kCushionMinMs);
+	sim.forget_measurements();
+	sim.run(1500000, 1560000, delay);
+	CHECK(sim.max_queue_ms <= AudioPacer::kCushionMinMs + 45);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+}
+
+TEST(audio_pacer_handles_blocks_arriving_in_bundles)
+{
+	// Wi-Fi often delivers three blocks together every 30 ms
+	AudioSim sim;
+	sim.device_period_ms = 21;
+	auto delay = [](int i) { return (double)((2 - i % 3) * 10); };
+	sim.run(0, 30000, delay);
+	sim.forget_measurements();
+	uint64_t before = sim.pacer.underruns();
+	sim.run(30000, 300000, delay);
+	CHECK_EQ(sim.pacer.underruns(), before);
+	CHECK_NEAR(sim.dry_ms, 0.0, 1e-9);
+	CHECK_EQ(sim.pacer.clears(), (uint64_t)0);
+	CHECK(sim.max_queue_ms < 140);
+}
+
+TEST(frame_pacer_display_model_stays_late_after_a_hiccup)
+{
+	// What the pacer is for: without it, one late picture leaves every later one a refresh late
+	const double period = 1000.0 / 60.0;
+	std::vector<double> arrivals = steady_arrivals(600, period, 5.0);
+	FrameRun before = run_frames(arrivals, DisplaySim(), nullptr);
+	CHECK_NEAR(before.late_delay, period - 5.0, 0.01);
+	CHECK_EQ(before.replaced, 0);
+
+	arrivals[120] += 14.0; // now two pictures fall into the same refresh
+	FrameRun after = run_frames(arrivals, DisplaySim(), nullptr);
+	CHECK_NEAR(after.late_delay, 2 * period - 5.0, 0.01);
+}
+
+TEST(frame_pacer_recovers_after_a_hiccup)
+{
+	const double period = 1000.0 / 60.0;
+	std::vector<double> arrivals = steady_arrivals(600, period, 5.0);
+	arrivals[120] += 14.0;
+	FramePacer pacer;
+	pacer.set_refresh_rate(60.0);
+	FrameRun run = run_frames(arrivals, DisplaySim(), &pacer);
+	CHECK_EQ(run.skipped, 1);
+	CHECK_EQ(pacer.skips(), (uint64_t)1);
+	CHECK_NEAR(run.late_delay, period - 5.0, 0.01);
+	CHECK_EQ(run.shown, 599);
+}
+
+TEST(frame_pacer_leaves_a_steady_stream_alone)
+{
+	const double period = 1000.0 / 60.0;
+	for(double phase : {0.5, 5.0, 10.0, 16.0})
+	{
+		FramePacer pacer;
+		pacer.set_refresh_rate(60.0);
+		FrameRun run = run_frames(steady_arrivals(36000, period, phase), DisplaySim(), &pacer);
+		CHECK_EQ(run.skipped, 0);
+		CHECK_EQ(run.shown, 36000);
+	}
+}
+
+TEST(frame_pacer_is_idle_on_fast_displays)
+{
+	// 60 pictures a second on a 120 Hz or 144 Hz display never have to queue, hiccup or not
+	for(double hz : {120.0, 144.0})
+	{
+		std::vector<double> arrivals = steady_arrivals(7200, 1000.0 / 60.0, 3.0);
+		Rng rng;
+		for(double &a : arrivals)
+			a += rng.next() * 6.0;
+		std::sort(arrivals.begin(), arrivals.end());
+		FramePacer pacer;
+		pacer.set_refresh_rate(hz);
+		DisplaySim display;
+		display.period_ms = 1000.0 / hz;
+		FrameRun run = run_frames(arrivals, display, &pacer);
+		CHECK_EQ(run.skipped, 0);
+	}
+}
+
+TEST(frame_pacer_backs_off_when_skipping_does_not_help)
+{
+	// A late picture every two seconds: the pictures queue up again right after every skip
+	const double period = 1000.0 / 60.0;
+	std::vector<double> arrivals = steady_arrivals(60 * 600, period, 5.0);
+	for(size_t i = 60; i < arrivals.size(); i += 120)
+		arrivals[i] += 14.0;
+	FramePacer pacer;
+	pacer.set_refresh_rate(60.0);
+	FrameRun run = run_frames(arrivals, DisplaySim(), &pacer);
+	// Ten minutes: at 10 s, then 20, 40, 80 s apart, not every two seconds
+	CHECK(run.skipped >= 5);
+	CHECK(run.skipped <= 11);
+
+	// Pictures arriving all over the place: never more often than that either
+	std::vector<double> uneven = steady_arrivals(60 * 600, period, 2.0);
+	Rng rng;
+	for(double &a : uneven)
+		a += rng.next() * 24.0;
+	std::sort(uneven.begin(), uneven.end());
+	FramePacer second;
+	second.set_refresh_rate(60.0);
+	CHECK(run_frames(uneven, DisplaySim(), &second).skipped <= 11);
+
+	// The same when showing a picture is simply slow on this device, with nothing queued
+	FramePacer slow;
+	slow.set_refresh_rate(60.0);
+	DisplaySim fast_display;
+	fast_display.period_ms = 0.001; // never makes anything wait
+	FrameRun slow_run = run_frames(steady_arrivals(60 * 600, period, 2.0), fast_display, &slow, 9.0);
+	CHECK(slow_run.skipped >= 1);
+	CHECK(slow_run.skipped <= 11);
+}
+
+TEST(frame_pacer_keeps_up_with_a_slightly_slower_display)
+{
+	// 60 pictures a second on a 59.94 Hz display: one picture too many every 17 seconds.
+	// Without the pacer the stream runs a refresh or two late nearly all the time.
+	DisplaySim display;
+	display.period_ms = 1000.0 / 59.94;
+	std::vector<double> arrivals = steady_arrivals(60 * 300, 1000.0 / 60.0, 4.0);
+	FrameRun without = run_frames(arrivals, display, nullptr);
+	FramePacer pacer;
+	pacer.set_refresh_rate(59.94);
+	FrameRun with = run_frames(arrivals, display, &pacer);
+	CHECK(with.average_delay() < without.average_delay() - 8.0);
+	// No more pictures are lost than the display could not have shown anyway (about 18), give or take
+	CHECK(with.skipped + with.replaced <= without.replaced + 4);
+	CHECK(with.skipped <= 22);
+}
+
+TEST(frame_pacer_reset_keeps_the_refresh_rate)
+{
+	FramePacer pacer;
+	pacer.set_refresh_rate(60.0);
+	for(int i = 0; i < 100; i++)
+		pacer.shown(12.0, (uint64_t)(i * 17));
+	CHECK(pacer.take_skip());
+	CHECK(!pacer.take_skip());
+	pacer.reset();
+	CHECK_EQ(pacer.skips(), (uint64_t)0);
+	CHECK(!pacer.waiting());
+	// Still judged against a 60 Hz refresh: 5 ms would not count on a slower display
+	for(int i = 0; i < 39; i++)
+		pacer.shown(6.5, (uint64_t)(i * 17));
+	CHECK(pacer.waiting());
+	CHECK(!pacer.take_skip());
+	pacer.shown(6.5, 700);
+	CHECK(pacer.take_skip());
+}
+
+// The real sound code, on SDL's device that plays into nothing. That device takes 1024
+// samples every 21 ms, which makes it 1.6 % fast: a clock that is off, as real ones are
+// by less.
+namespace {
+
+struct DummyAudio
+{
+	bool ok;
+	DummyAudio()
+	{
+		SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+		ok = SDL_InitSubSystem(SDL_INIT_AUDIO);
+	}
+	~DummyAudio()
+	{
+		if(ok)
+			SDL_QuitSubSystem(SDL_INIT_AUDIO);
+		SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+	}
+};
+
+// Pushes 10 ms of sound every 10 ms from block from to block to (counted from start).
+// Returns the queue levels found right before each push. late counts the pushes that came
+// much too late because the machine running the test was busy with something else.
+std::vector<int> feed(AudioOutput &out, Uint64 start, int from, int to, int *late = nullptr)
+{
+	std::vector<int16_t> block(480 * 2, 1000);
+	std::vector<int> levels;
+	for(int i = from; i < to; i++)
+	{
+		Uint64 due = start + (Uint64)(i + 1) * 10000000ull;
+		Uint64 now = SDL_GetTicksNS();
+		if(due > now)
+			SDL_DelayPrecise(due - now);
+		if(late && SDL_GetTicksNS() > due + 15000000ull)
+			(*late)++;
+		levels.push_back(out.queued_ms());
+		out.push(block.data(), 480);
+	}
+	return levels;
+}
+
+} // namespace
+
+TEST(audio_output_catches_up_without_a_cut)
+{
+	DummyAudio audio;
+	CHECK(audio.ok);
+	AudioOutput out;
+	CHECK(out.open("", 2, 48000));
+	// For comparison: the same sound on the same device, queued as it comes
+	SDL_AudioSpec spec;
+	spec.format = SDL_AUDIO_S16;
+	spec.channels = 2;
+	spec.freq = 48000;
+	SDL_AudioStream *plain = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+	CHECK(plain != nullptr);
+	if(!plain)
+		return;
+	SDL_ResumeAudioStreamDevice(plain);
+	const int bytes_per_ms = 48000 * 2 * 2 / 1000;
+	std::vector<int16_t> block(480 * 2, 1000); // 10 ms
+
+	// 120 ms arrive at once, as after a hold-up in the network
+	for(int i = 0; i < 12; i++)
+	{
+		out.push(block.data(), 480);
+		SDL_PutAudioStreamData(plain, block.data(), 480 * 4);
+	}
+	int after_burst = out.queued_ms();
+	CHECK(after_burst >= 110);
+	CHECK(after_burst <= 120 + AudioPacer::kCushionMinMs);
+	int ahead_before = after_burst - SDL_GetAudioStreamQueued(plain) / bytes_per_ms;
+
+	// Then 10 ms every 10 ms, for three seconds
+	Uint64 start = SDL_GetTicksNS();
+	for(int i = 0; i < 300; i++)
+	{
+		Uint64 due = start + (Uint64)(i + 1) * 10000000ull;
+		Uint64 now = SDL_GetTicksNS();
+		if(due > now)
+			SDL_DelayPrecise(due - now);
+		out.push(block.data(), 480);
+		SDL_PutAudioStreamData(plain, block.data(), 480 * 4);
+	}
+	int after = out.queued_ms();
+	int ahead_after = after - SDL_GetAudioStreamQueued(plain) / bytes_per_ms;
+	// The paced sound has been played off faster than the device alone did it, by more
+	// than the device takes in one go, and without anything being thrown away
+	CHECK(ahead_after <= ahead_before - 25);
+	CHECK(after >= 10);
+	CHECK_EQ(out.underruns(), (uint64_t)0);
+	SDL_DestroyAudioStream(plain);
+}
+
+TEST(audio_output_does_not_run_dry_on_a_fast_device)
+{
+	DummyAudio audio;
+	CHECK(audio.ok);
+	AudioOutput out;
+	CHECK(out.open("", 2, 48000));
+	// Left alone, this device has emptied the queue after two and a half seconds, and
+	// again after five. (One is allowed for the machine running this being busy.)
+	int late = 0;
+	feed(out, SDL_GetTicksNS(), 0, 800, &late);
+	CHECK(out.underruns() <= (uint64_t)late + 1);
+}

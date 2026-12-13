@@ -3,6 +3,7 @@
 
 #include "discovery.h"
 #include "gamepads.h"
+#include "pacing.h"
 #include "psn.h"
 #include "registration.h"
 #include "settings.h"
@@ -123,6 +124,8 @@ class App
 		void toggle_stream_menu();
 		void request_redraw(int frames = 3) { if(redraw_frames_ < frames) redraw_frames_ = frames; }
 		void render();
+		// After a new picture of the stream went to the display: keeps it from running late
+		void pace_picture(Uint64 now);
 		void set_fullscreen(bool fullscreen);
 		void toast(const std::string &text);
 		void show_message(const std::string &title, const std::string &text);
@@ -236,6 +239,11 @@ class App
 		float applied_scale_ = 0.0f;
 		int redraw_frames_ = 3;
 		Uint64 last_render_ms_ = 0;
+		// When the stream last had a new picture, and how long the display took to accept the last frame
+		Uint64 last_picture_ms_ = 0;
+		double last_present_wait_ms_ = 0;
+		FramePacer frame_pacer_;
+		Uint64 refresh_checked_ms_ = 0;
 		std::string settings_path_;
 		std::string screenshot_path_;
 		int screenshot_after_frames_ = 0;

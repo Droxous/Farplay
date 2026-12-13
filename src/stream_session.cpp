@@ -3,6 +3,7 @@
 #include "log.h"
 #include "main_queue.h"
 #include "screenshot.h"
+#include "stream_tuning.h"
 #include "util.h"
 
 #include <chiaki/videoreceiver.h>
@@ -568,11 +569,15 @@ bool StreamSession::update()
 			callbacks_.capture_finished(file);
 
 	bool new_picture = false;
-	if(params_.controller_only)
+	// Nothing to show in controller-only mode
+	AVFrame *frame = params_.controller_only ? nullptr : decoder_.take_frame();
+	if(frame && skip_next_picture_)
 	{
-		// Nothing to show
+		skip_next_picture_ = false;
+		frames_skipped_++;
+		av_frame_free(&frame);
 	}
-	else if(AVFrame *frame = decoder_.take_frame())
+	if(frame)
 	{
 		new_picture = renderer_.upload(frame);
 		av_frame_free(&shown_frame_);
@@ -620,6 +625,7 @@ StreamSession::Stats StreamSession::stats()
 	// Counted by the decoder as frames come in: the receiver itself is freed by the
 	// streaming thread when the stream ends
 	s.frames_lost = (int)s.decoder.frames_lost;
+	s.frames_skipped = frames_skipped_;
 	return s;
 }
 
@@ -811,6 +817,8 @@ void StreamSession::audio_settings_cb(uint32_t channels, uint32_t rate, void *us
 bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
 	StreamSession *self = (StreamSession *)user;
+	// The thread the stream arrives on shouldn't have to wait behind background work
+	stream_thread_raise_priority();
 	if(self->params_.controller_only)
 		return true;
 	self->recorder_.on_video(buf, buf_size, frames_lost);

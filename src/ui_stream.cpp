@@ -176,7 +176,7 @@ void App::draw_stats_overlay()
 	SDL_snprintf(text, sizeof(text),
 		"%dx%d  %.0f fps  %s\n%.1f Mbit/s  loss %.1f%%\nping %.0f ms  audio %d ms\nlost frames %d  dropped %d\nvideo data %s%s\n%s",
 		s.width, s.height, s.fps, time, s.bitrate_mbps, s.packet_loss * 100.0, s.rtt_ms, s.audio_queue_ms,
-		s.frames_lost, (int)s.decoder.frames_dropped, data, battery, s.decoder_name.c_str());
+		s.frames_lost, (int)s.decoder.frames_dropped + s.frames_skipped, data, battery, s.decoder_name.c_str());
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
 	ImVec2 ts = ImGui::CalcTextSize(text);
