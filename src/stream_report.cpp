@@ -296,6 +296,22 @@ StreamReport::Summary StreamReport::summary_locked() const
 		else
 			s.longest_standstill_ms = std::max(s.longest_standstill_ms, (double)row.gap_max);
 	}
+	// How many pictures the console sent in a second: over whole seconds only, and not
+	// those around a pause, in which it wasn't sending for reasons of its own
+	{
+		uint64_t sent = 0, counted = 0;
+		for(size_t i = 1; i + 1 < rows_.size(); i++)
+		{
+			const Row &row = rows_[i];
+			const Row &next = rows_[i + 1];
+			if(row.arrived == 0 || row.gap_max >= kPauseMs || next.gap_max >= kPauseMs || (next.arrived == 0 && i + 2 < rows_.size()))
+				continue;
+			sent += row.arrived + row.lost;
+			counted++;
+		}
+		if(counted >= 30)
+			s.sent_per_second = (double)sent / (double)counted;
+	}
 	s.audio_speed_low = audio_speed_low_;
 	s.audio_speed_high = audio_speed_high_;
 	s.audio_dry = last_reading_.audio_dry_total;
@@ -343,6 +359,15 @@ StreamReport::Summary StreamReport::summary_locked() const
 		s.findings.push_back(fmt("%s the console sent no picture for more than a second while the sound went on (the longest: %.1f s). "
 			"Nothing was lost, so this was the console itself, as when a game starts or its screen changes over, and not the network.",
 			Times(s.pauses_with_sound).c_str(), s.longest_pause_ms / 1000.0));
+	const double fps = (double)std::max(setup_.fps, 1);
+	if(s.sent_per_second > 0 && s.sent_per_second < 0.99 * fps)
+	{
+		if(s.sent_per_second < 0.95 * fps)
+			s.trouble = true;
+		s.findings.push_back(fmt("The console sent fewer pictures than the %d a second it was asked for: %.1f on average, with none of the missing ones lost on the way. "
+			"It leaves pictures out when it can't get the data across fast enough. A lower bitrate in Settings > Video usually cures that.",
+			setup_.fps, s.sent_per_second));
+	}
 	if(s.gap.p99 > 2.5 * frame_ms)
 	{
 		s.trouble = true;
@@ -443,6 +468,8 @@ std::string StreamReport::text(size_t max_rows) const
 	out += spread_line("drawing", s.draw);
 	out += spread_line("waiting for display", s.display_wait);
 	out += spread_line("in the app in total", s.in_app);
+	if(s.sent_per_second > 0)
+		out += fmt("Sent by the console: %.1f pictures a second\n", s.sent_per_second);
 	out += fmt("Pictures: %llu arrived, %llu shown, %llu lost on the way, %llu replaced by a newer one, %llu left out, %llu not decodable\n",
 		(unsigned long long)s.arrived, (unsigned long long)s.shown, (unsigned long long)s.lost, (unsigned long long)s.replaced,
 		(unsigned long long)s.skipped, (unsigned long long)s.decode_errors);

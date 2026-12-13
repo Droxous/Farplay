@@ -90,6 +90,9 @@ class StreamReport
 			double loss_avg = 0, loss_worst = 0; // 0..1
 			// Video data as it arrived: over the whole stream, and in its busiest second
 			double mbit_avg = 0, mbit_peak = 0;
+			// Pictures the console sent each second (arrived or lost), over the seconds
+			// in which it was sending at all. 0 when there were too few of those.
+			double sent_per_second = 0;
 			// Times no picture came for more than a second, how many of those while the sound
 			// went on (the console held the picture back), and the longest of either kind
 			uint64_t pauses = 0, pauses_with_sound = 0;

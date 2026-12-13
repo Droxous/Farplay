@@ -39,6 +39,8 @@ struct Scenario
 	// Every so many pictures drawing one takes this much longer
 	int draw_stall_every = 0;
 	double draw_stall_ms = 0;
+	// Every so many pictures the console leaves one out (nothing is lost)
+	int unsent_every = 0;
 	std::string decoder = "hevc (d3d11va)";
 	std::string direct_video;
 };
@@ -78,6 +80,8 @@ void run(StreamReport &report, const Scenario &sc)
 			dry_pending = sc.pause_dry;
 		}
 		uint64_t arrival = t0 + shift + (uint64_t)i * frame_ns;
+		if(sc.unsent_every && i % sc.unsent_every == sc.unsent_every - 1)
+			continue;
 		if(sc.lost_every && i % sc.lost_every == sc.lost_every - 1)
 		{
 			reading.lost_total++;
@@ -153,6 +157,8 @@ TEST(report_of_a_clean_stream)
 	CHECK_NEAR(s.mbit_peak, 14.4, 0.3);
 	CHECK_NEAR(s.draw.typical, 1.0, 0.26);
 	CHECK_EQ(s.pauses, (uint64_t)0);
+	CHECK_NEAR(s.sent_per_second, 60.0, 0.05);
+	CHECK(!mentions(s, "sent fewer pictures"));
 	CHECK_EQ(s.audio_typical_ms, 45);
 	CHECK(!s.trouble);
 	CHECK(mentions(s, "Nothing stood out"));
@@ -193,6 +199,9 @@ TEST(report_names_the_network)
 	CHECK_EQ(s.arrived, (uint64_t)3600 - 72);
 	CHECK(s.gap.p99 > 60);
 	CHECK(mentions(s, "The network lost data"));
+	// What was lost had been sent
+	CHECK_NEAR(s.sent_per_second, 60.0, 0.05);
+	CHECK(!mentions(s, "sent fewer pictures"));
 	CHECK(mentions(s, "arrived unevenly"));
 	CHECK(mentions(s, "The sound ran dry 11 times"));
 	CHECK(mentions(s, "That is the network as well."));
@@ -304,6 +313,50 @@ TEST(report_shows_when_drawing_stalled)
 	s = busy.summary();
 	CHECK(s.trouble);
 	CHECK(mentions(s, "Drawing took long"));
+}
+
+TEST(report_says_when_the_console_sent_fewer_pictures)
+{
+	// One picture in forty is left out by the console: 58.5 a second instead of 60
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 120;
+	sc.unsent_every = 40;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.lost, (uint64_t)0);
+	CHECK_NEAR(s.sent_per_second, 58.5, 0.1);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "The console sent fewer pictures than the 60 a second it was asked for: 58.5 on average"));
+	CHECK(!mentions(s, "arrived unevenly"));
+	CHECK(report.text().find("Sent by the console: 58.5 pictures a second") != std::string::npos);
+
+	// One in ten: that shows
+	StreamReport many;
+	sc.unsent_every = 10;
+	run(many, sc);
+	s = many.summary();
+	CHECK_NEAR(s.sent_per_second, 54.0, 0.1);
+	CHECK(s.trouble);
+
+	// A pause of the console is not counted as pictures left out
+	StreamReport paused;
+	sc.unsent_every = 0;
+	sc.pause_at_s = 40;
+	sc.pause_ms = 2000;
+	run(paused, sc);
+	s = paused.summary();
+	CHECK_NEAR(s.sent_per_second, 60.0, 0.05);
+	CHECK(!mentions(s, "sent fewer pictures"));
+
+	// Too short to say
+	StreamReport brief;
+	sc = Scenario();
+	sc.seconds = 20;
+	sc.unsent_every = 10;
+	run(brief, sc);
+	CHECK_NEAR(brief.summary().sent_per_second, 0.0, 0.001);
+	CHECK(!mentions(brief.summary(), "sent fewer pictures"));
 }
 
 TEST(report_says_whether_direct_video_was_used)

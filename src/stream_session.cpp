@@ -194,6 +194,10 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		direct_why_.clear();
 		if(direct_asked_ && !settings_.hardware_decoding)
 			direct_why_ = "hardware decoding is switched off";
+		else if(direct_asked_ && settings_.sharpen != 0)
+			// Sharpening needs every picture in memory. Fetching it from the device that
+			// is also busy drawing is slower than the usual decoding, so that is used.
+			direct_why_ = "sharpening was on when the stream began, and the two don't go together";
 		else if(direct_asked_)
 			direct_device = renderer_.direct_device(&direct_why_);
 		const bool direct_tried = direct_device != nullptr;
