@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "audio.h"
+#include "log.h"
+#include "util.h"
+
+#include <cmath>
+#include <cstring>
+
+namespace fp {
+
+namespace {
+
+// More queued sound than this means playback has fallen behind the picture
+constexpr int kMaxQueuedMs = 160;
+constexpr int kHapticsRate = 3000;
+constexpr int kHapticsMaxQueuedMs = 60;
+
+std::vector<std::string> device_names(bool recording)
+{
+	std::vector<std::string> out;
+	int count = 0;
+	SDL_AudioDeviceID *ids = recording ? SDL_GetAudioRecordingDevices(&count) : SDL_GetAudioPlaybackDevices(&count);
+	for(int i = 0; ids && i < count; i++)
+	{
+		const char *name = SDL_GetAudioDeviceName(ids[i]);
+		if(name && *name)
+			out.push_back(name);
+	}
+	SDL_free(ids);
+	return out;
+}
+
+SDL_AudioDeviceID find_device(const std::string &name, bool recording)
+{
+	SDL_AudioDeviceID fallback = recording ? SDL_AUDIO_DEVICE_DEFAULT_RECORDING : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+	if(name.empty())
+		return fallback;
+	int count = 0;
+	SDL_AudioDeviceID *ids = recording ? SDL_GetAudioRecordingDevices(&count) : SDL_GetAudioPlaybackDevices(&count);
+	SDL_AudioDeviceID found = 0;
+	for(int i = 0; ids && i < count; i++)
+	{
+		const char *n = SDL_GetAudioDeviceName(ids[i]);
+		if(n && name == n)
+		{
+			found = ids[i];
+			break;
+		}
+	}
+	SDL_free(ids);
+	if(!found)
+	{
+		LOGW("Audio device \"%s\" is not connected, using the system default", name.c_str());
+		return fallback;
+	}
+	return found;
+}
+
+} // namespace
+
+std::vector<std::string> audio_playback_device_names()
+{
+	return device_names(false);
+}
+
+std::vector<std::string> audio_recording_device_names()
+{
+	return device_names(true);
+}
+
+// --- AudioOutput -----------------------------------------------------------
+
+AudioOutput::~AudioOutput()
+{
+	close();
+}
+
+bool AudioOutput::open(const std::string &device_name, int channels, int rate)
+{
+	close();
+	SDL_AudioSpec spec;
+	spec.format = SDL_AUDIO_S16;
+	spec.channels = channels;
+	spec.freq = rate;
+	SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(find_device(device_name, false), &spec, nullptr, nullptr);
+	if(!stream && !device_name.empty())
+		stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+	if(!stream)
+	{
+		LOGE("Could not open an audio output: %s", SDL_GetError());
+		return false;
+	}
+	SDL_ResumeAudioStreamDevice(stream);
+	std::lock_guard<std::mutex> lock(mutex_);
+	stream_ = stream;
+	channels_ = channels;
+	rate_ = rate;
+	LOGI("Audio output opened: %d channels at %d Hz", channels, rate);
+	return true;
+}
+
+void AudioOutput::close()
+{
+	SDL_AudioStream *stream;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		stream = stream_;
+		stream_ = nullptr;
+	}
+	if(stream)
+		SDL_DestroyAudioStream(stream);
+}
+
+void AudioOutput::push(const int16_t *samples, size_t frames)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(!stream_ || !frames)
+		return;
+	int bytes_per_ms = rate_ * channels_ * (int)sizeof(int16_t) / 1000;
+	if(bytes_per_ms > 0 && SDL_GetAudioStreamQueued(stream_) > kMaxQueuedMs * bytes_per_ms)
+	{
+		// Catch up after a network stall instead of staying late forever
+		SDL_ClearAudioStream(stream_);
+	}
+	SDL_PutAudioStreamData(stream_, samples, (int)(frames * channels_ * sizeof(int16_t)));
+}
+
+void AudioOutput::set_volume(float gain)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(stream_)
+		SDL_SetAudioStreamGain(stream_, gain < 0 ? 0 : gain);
+}
+
+int AudioOutput::queued_ms()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(!stream_)
+		return 0;
+	int bytes_per_ms = rate_ * channels_ * (int)sizeof(int16_t) / 1000;
+	return bytes_per_ms > 0 ? SDL_GetAudioStreamQueued(stream_) / bytes_per_ms : 0;
+}
+
+// --- MicInput --------------------------------------------------------------
+
+MicInput::~MicInput()
+{
+	close();
+}
+
+bool MicInput::open(const std::string &device_name, int channels, int rate, size_t frames_per_block, FrameCallback cb)
+{
+	close();
+	cb_ = std::move(cb);
+	block_.assign(frames_per_block * channels, 0);
+	block_bytes_ = block_.size() * sizeof(int16_t);
+	SDL_AudioSpec spec;
+	spec.format = SDL_AUDIO_S16;
+	spec.channels = channels;
+	spec.freq = rate;
+	stream_ = SDL_OpenAudioDeviceStream(find_device(device_name, true), &spec, stream_cb, this);
+	if(!stream_ && !device_name.empty())
+		stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, stream_cb, this);
+	if(!stream_)
+	{
+		LOGE("Could not open a microphone: %s", SDL_GetError());
+		return false;
+	}
+	LOGI("Microphone opened: %d channels at %d Hz", channels, rate);
+	return true;
+}
+
+void MicInput::close()
+{
+	if(stream_)
+		SDL_DestroyAudioStream(stream_);
+	stream_ = nullptr;
+}
+
+void MicInput::set_paused(bool paused)
+{
+	if(!stream_)
+		return;
+	if(paused)
+	{
+		SDL_PauseAudioStreamDevice(stream_);
+		SDL_ClearAudioStream(stream_);
+	}
+	else
+		SDL_ResumeAudioStreamDevice(stream_);
+}
+
+void SDLCALL MicInput::stream_cb(void *userdata, SDL_AudioStream *stream, int additional, int total)
+{
+	MicInput *self = (MicInput *)userdata;
+	while(SDL_GetAudioStreamAvailable(stream) >= (int)self->block_bytes_)
+	{
+		int got = SDL_GetAudioStreamData(stream, self->block_.data(), (int)self->block_bytes_);
+		if(got != (int)self->block_bytes_)
+			break;
+		if(self->cb_)
+			self->cb_(self->block_.data(), self->block_.size());
+	}
+}
+
+// --- HapticsOutput ---------------------------------------------------------
+
+HapticsOutput::~HapticsOutput()
+{
+	close();
+}
+
+bool HapticsOutput::open()
+{
+	close();
+	int count = 0;
+	SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&count);
+	SDL_AudioDeviceID found = 0;
+	std::string found_name;
+	for(int i = 0; ids && i < count; i++)
+	{
+		const char *name = SDL_GetAudioDeviceName(ids[i]);
+		if(!name)
+			continue;
+		// "DualSense Wireless Controller" on Linux and macOS, "Wireless Controller" on Windows
+		if(contains_ci(name, "DualSense") || contains_ci(name, "Wireless Controller"))
+		{
+			found = ids[i];
+			found_name = name;
+			break;
+		}
+	}
+	SDL_free(ids);
+	if(!found)
+		return false;
+
+	SDL_AudioSpec spec;
+	spec.format = SDL_AUDIO_S16;
+	spec.channels = 4;
+	spec.freq = kHapticsRate;
+	SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(found, &spec, nullptr, nullptr);
+	if(!stream)
+	{
+		LOGW("Could not open \"%s\" for haptics: %s", found_name.c_str(), SDL_GetError());
+		return false;
+	}
+	SDL_AudioSpec device_spec;
+	if(SDL_GetAudioStreamFormat(stream, nullptr, &device_spec) && device_spec.channels < 4)
+	{
+		// Without the rear channels the haptics would come out of the controller's speaker
+		LOGW("\"%s\" is set up with %d channels; haptics need it configured as a 4 channel (quadraphonic) device",
+			found_name.c_str(), device_spec.channels);
+		SDL_DestroyAudioStream(stream);
+		return false;
+	}
+	SDL_ResumeAudioStreamDevice(stream);
+	std::lock_guard<std::mutex> lock(mutex_);
+	stream_ = stream;
+	open_ = true;
+	LOGI("Haptics output opened on \"%s\"", found_name.c_str());
+	return true;
+}
+
+void HapticsOutput::close()
+{
+	SDL_AudioStream *stream;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		stream = stream_;
+		stream_ = nullptr;
+		open_ = false;
+	}
+	if(stream)
+		SDL_DestroyAudioStream(stream);
+}
+
+void HapticsOutput::push(const uint8_t *buf, size_t size, float gain)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(!stream_ || size < 4)
+		return;
+	size_t frames = size / 4;
+	scratch_.resize(frames * 4);
+	for(size_t i = 0; i < frames; i++)
+	{
+		int16_t l, r;
+		memcpy(&l, buf + i * 4, 2);
+		memcpy(&r, buf + i * 4 + 2, 2);
+		float fl = (float)l * gain;
+		float fr = (float)r * gain;
+		// Front channels are the speaker and stay silent, rear channels drive the actuators
+		scratch_[i * 4] = 0;
+		scratch_[i * 4 + 1] = 0;
+		scratch_[i * 4 + 2] = (int16_t)SDL_clamp(fl, -32768.0f, 32767.0f);
+		scratch_[i * 4 + 3] = (int16_t)SDL_clamp(fr, -32768.0f, 32767.0f);
+	}
+	int bytes_per_ms = kHapticsRate * 4 * (int)sizeof(int16_t) / 1000;
+	if(SDL_GetAudioStreamQueued(stream_) > kHapticsMaxQueuedMs * bytes_per_ms)
+		SDL_ClearAudioStream(stream_);
+	SDL_PutAudioStreamData(stream_, scratch_.data(), (int)(scratch_.size() * sizeof(int16_t)));
+}
+
+void haptics_amplitude(const uint8_t *buf, size_t size, float &left, float &right)
+{
+	left = right = 0;
+	size_t frames = size / 4;
+	if(!frames)
+		return;
+	uint64_t sum_l = 0, sum_r = 0;
+	for(size_t i = 0; i < frames; i++)
+	{
+		int16_t l, r;
+		memcpy(&l, buf + i * 4, 2);
+		memcpy(&r, buf + i * 4 + 2, 2);
+		sum_l += (uint64_t)(l < 0 ? -(int)l : (int)l);
+		sum_r += (uint64_t)(r < 0 ? -(int)r : (int)r);
+	}
+	left = (float)sum_l / (float)frames / 32768.0f;
+	right = (float)sum_r / (float)frames / 32768.0f;
+}
+
+} // namespace fp

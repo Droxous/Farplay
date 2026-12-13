@@ -1,0 +1,2517 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "app.h"
+
+#include "http.h"
+#include "log.h"
+#include "main_queue.h"
+#include "ui.h"
+#include "screenshot.h"
+#include "shortcuts.h"
+#include "util.h"
+
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_sdlrenderer3.h>
+
+extern "C" {
+#include <libavutil/frame.h>
+}
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <thread>
+
+extern "C" {
+extern const unsigned char icon_png[];
+extern const size_t icon_png_size;
+}
+
+#ifndef FARPLAY_VERSION
+#define FARPLAY_VERSION "dev"
+#endif
+
+#ifdef FARPLAY_EMBED_CA_BUNDLE
+extern "C" {
+extern const unsigned char ca_bundle_pem[];
+extern const size_t ca_bundle_pem_size;
+}
+#endif
+
+namespace fp {
+
+namespace {
+
+// Phones give apps no certificate file to verify HTTPS servers with, so the app brings
+// its own: as a file for the streaming core's requests, in memory for ours.
+void install_ca_bundle()
+{
+#ifdef FARPLAY_EMBED_CA_BUNDLE
+	std::string pem((const char *)ca_bundle_pem, ca_bundle_pem_size);
+	http_set_ca_bundle(pem);
+	std::string path = pref_path() + "cacert.pem";
+	size_t existing_size = 0;
+	void *existing = SDL_LoadFile(path.c_str(), &existing_size);
+	bool same = existing && existing_size == pem.size() && memcmp(existing, pem.data(), pem.size()) == 0;
+	SDL_free(existing);
+	if(!same && !SDL_SaveFile(path.c_str(), pem.data(), pem.size()))
+	{
+		LOGE("Writing %s failed: %s", path.c_str(), SDL_GetError());
+		return;
+	}
+	SDL_setenv_unsafe("SSL_CERT_FILE", path.c_str(), 1);
+#endif
+}
+
+const Uint64 kWakeResendMs = 2000;
+const Uint64 kWakeResendForMs = 20000;
+const Uint64 kWakeTimeoutMs = 90000;
+const Uint64 kReadyGraceMs = 1500;
+const Uint64 kRetryDelayMs = 1500;
+const Uint64 kRetryWindowMs = 25000;
+const int kMaxAttempts = 3;
+const Uint64 kCancelForceMs = 6000;
+const Uint64 kSettingsSaveDelayMs = 800;
+
+int state_rank(const ConsoleEntry &c)
+{
+	if(c.ready())
+		return 0;
+	if(c.standby())
+		return 1;
+	if(c.discovered)
+		return 2;
+	if(c.psn)
+		return 3;
+	return 4;
+}
+
+} // namespace
+
+std::string ConsoleEntry::key() const
+{
+	if(has_mac)
+		return "mac:" + hex_encode(mac.data(), mac.size());
+	if(discovered)
+		return "addr:" + host.addr;
+	if(manual)
+		return "manual:" + manual_address;
+	return "psn:" + duid;
+}
+
+std::vector<ConsoleEntry> merge_consoles(const std::vector<DiscoveredHost> &discovered,
+	const Settings &settings, const std::vector<psn::Device> &psn_devices)
+{
+	std::vector<ConsoleEntry> out;
+	auto find_by_mac = [&out](const std::array<uint8_t, 6> &mac) -> ConsoleEntry * {
+		for(auto &e : out)
+			if(e.has_mac && e.mac == mac)
+				return &e;
+		return nullptr;
+	};
+	// Which entry answered at each typed-in address
+	std::map<std::string, size_t> by_manual_address;
+
+	for(const auto &h : discovered)
+	{
+		ConsoleEntry *e = h.mac_valid ? find_by_mac(h.mac) : nullptr;
+		if(!e && !h.mac_valid)
+		{
+			for(auto &c : out)
+				if(c.discovered && !c.has_mac && c.host.addr == h.addr)
+					e = &c;
+		}
+		if(e)
+		{
+			// Seen twice (e.g. by broadcast and at a typed-in address): keep the more useful answer
+			bool better = (h.state == CHIAKI_DISCOVERY_HOST_STATE_READY && !e->ready()) || (e->host.manual && !h.manual && h.state == e->host.state);
+			if(better)
+			{
+				e->host = h;
+				e->address = h.addr;
+			}
+		}
+		else
+		{
+			ConsoleEntry n;
+			n.name = h.name.empty() ? h.addr : h.name;
+			n.ps5 = h.ps5;
+			n.discovered = true;
+			n.host = h;
+			n.has_mac = h.mac_valid;
+			n.mac = h.mac;
+			n.address = h.addr;
+			out.push_back(std::move(n));
+			e = &out.back();
+		}
+		if(!h.manual_host.empty())
+			by_manual_address[h.manual_host] = (size_t)(e - out.data());
+	}
+
+	for(const auto &r : settings.registered_hosts)
+	{
+		ConsoleEntry *e = find_by_mac(r.mac);
+		if(!e)
+		{
+			ConsoleEntry n;
+			n.name = r.nickname.empty() ? (r.is_ps5() ? "PS5" : "PS4") : r.nickname;
+			n.ps5 = r.is_ps5();
+			n.has_mac = true;
+			n.mac = r.mac;
+			out.push_back(std::move(n));
+			e = &out.back();
+		}
+		e->registered = true;
+		if(!r.duid.empty())
+			e->duid = r.duid;
+	}
+
+	for(const auto &m : settings.manual_hosts)
+	{
+		ConsoleEntry *e = nullptr;
+		std::vector<uint8_t> mac;
+		if(!m.mac_hex.empty() && hex_decode(m.mac_hex, mac) && mac.size() == 6)
+		{
+			std::array<uint8_t, 6> arr{};
+			std::copy(mac.begin(), mac.end(), arr.begin());
+			e = find_by_mac(arr);
+		}
+		if(!e)
+		{
+			auto it = by_manual_address.find(m.address);
+			if(it != by_manual_address.end())
+				e = &out[it->second];
+		}
+		if(!e)
+		{
+			for(auto &c : out)
+			{
+				if(c.discovered && c.host.addr == m.address)
+				{
+					e = &c;
+					break;
+				}
+			}
+		}
+		if(!e)
+		{
+			ConsoleEntry n;
+			n.name = m.address;
+			out.push_back(std::move(n));
+			e = &out.back();
+		}
+		e->manual = true;
+		e->manual_address = m.address;
+		if(e->address.empty())
+			e->address = m.address;
+	}
+
+	for(const auto &d : psn_devices)
+	{
+		if(!d.remoteplay_enabled)
+			continue;
+		ConsoleEntry *e = nullptr;
+		for(auto &c : out)
+		{
+			if(!c.duid.empty() && c.duid == d.duid)
+			{
+				e = &c;
+				break;
+			}
+		}
+		if(!e)
+		{
+			// The account's console list has no MAC address; the name is all there is to go by
+			for(auto &c : out)
+			{
+				if(!c.psn && c.duid.empty() && c.ps5 == d.ps5 && (c.registered || c.discovered) && c.name == d.name)
+				{
+					e = &c;
+					break;
+				}
+			}
+		}
+		if(!e)
+		{
+			ConsoleEntry n;
+			n.name = d.name.empty() ? (d.ps5 ? "PS5" : "PS4") : d.name;
+			n.ps5 = d.ps5;
+			out.push_back(std::move(n));
+			e = &out.back();
+		}
+		e->psn = true;
+		e->duid = d.duid;
+	}
+
+	std::stable_sort(out.begin(), out.end(), [](const ConsoleEntry &a, const ConsoleEntry &b) {
+		int ra = state_rank(a), rb = state_rank(b);
+		if(ra != rb)
+			return ra < rb;
+		return to_lower(a.name) < to_lower(b.name);
+	});
+	return out;
+}
+
+bool quit_reason_is_retryable(ChiakiQuitReason reason)
+{
+	switch(reason)
+	{
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN:
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED:
+		case CHIAKI_QUIT_REASON_CTRL_UNKNOWN:
+		case CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED:
+		case CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED:
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN:
+			return true;
+		default:
+			return false;
+	}
+}
+
+std::string describe_quit_reason(ChiakiQuitReason reason, const std::string &detail, bool psn)
+{
+	std::string text;
+	switch(reason)
+	{
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED:
+		case CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED:
+			text = "The console refused the connection. Check that it is on and that Remote Play is enabled "
+				"(Settings > System > Remote Play).";
+			break;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE:
+			text = "Remote Play is already in use on this console. Disconnect the other device first.";
+			break;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_CRASH:
+			text = "Remote Play on the console stopped working. Restart the console and try again.";
+			break;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH:
+			text = "The console's system software and this version of Farplay don't match. "
+				"Update Farplay, or pair with the console again after a system software update.";
+			break;
+		case CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED:
+		case CHIAKI_QUIT_REASON_CTRL_UNKNOWN:
+			text = psn ? "The console couldn't be reached over the internet. Some routers and mobile networks block the "
+					"direct path Remote Play needs; try another network."
+				: "The console couldn't be reached. Check that it is on and on the same network as this device.";
+			break;
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN:
+			text = "The connection to the console was lost.";
+			break;
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED:
+			text = "The console ended the session.";
+			break;
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN:
+			text = "The console was turned off or put into rest mode.";
+			break;
+		case CHIAKI_QUIT_REASON_PSN_REGIST_FAILED:
+			text = "Linking this device with the console through PlayStation Network failed. "
+				"Pair with the console on your home network once, then try again.";
+			break;
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN:
+			text = psn ? "The connection through PlayStation Network couldn't be set up."
+				: "The console didn't accept the session. If you recently reset the console or changed accounts, pair with it again.";
+			break;
+		default:
+			text = "The session ended unexpectedly.";
+			break;
+	}
+	if(!detail.empty() && detail != chiaki_quit_reason_string(reason))
+		text += "\n\nDetails: " + detail;
+	return text;
+}
+
+App::App() = default;
+
+App::~App()
+{
+	shutdown();
+}
+
+bool App::init(int argc, char **argv)
+{
+	int window_w = 0, window_h = 0;
+	bool verbose = false;
+	for(int i = 1; i < argc; i++)
+	{
+		std::string arg = argv[i];
+		auto next = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
+		if(arg == "--settings")
+			settings_path_ = next();
+		else if(arg == "--screenshot")
+			screenshot_path_ = next();
+		else if(arg == "--frames")
+			screenshot_after_frames_ = atoi(next().c_str());
+		else if(arg == "--demo")
+			demo_mode_ = next();
+		else if(arg == "--scale")
+			scale_override_ = (float)atof(next().c_str());
+		else if(arg == "--size")
+		{
+			std::string size = next();
+			if(sscanf(size.c_str(), "%dx%d", &window_w, &window_h) != 2)
+				window_w = window_h = 0;
+		}
+		else if(arg == "--connect")
+			auto_connect_ = next();
+		else if(arg == "--wake")
+			wake_target_ = next();
+		else if(arg == "--headless")
+			headless_ = true;
+		else if(arg == "--verbose")
+			verbose = true;
+	}
+	if(!screenshot_path_.empty() && screenshot_after_frames_ <= 0)
+		screenshot_after_frames_ = 10;
+
+	SDL_SetAppMetadata("Farplay", FARPLAY_VERSION, "io.github.farplay");
+	SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
+	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+	SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+
+	if(!wake_target_.empty())
+	{
+		// Nothing but the wake-up signal: no window, and gone again right away
+		if(settings_path_.empty())
+			settings_path_ = pref_path() + "settings.json";
+		settings.load(settings_path_);
+		finished_ = true;
+		if(chiaki_lib_init() != CHIAKI_ERR_SUCCESS)
+			return false;
+		run_wake();
+		return true;
+	}
+
+	log_init(demo_mode_.empty() ? pref_path() + "farplay.log" : std::string());
+	LOGI("Farplay %s on %s", FARPLAY_VERSION, SDL_GetPlatform());
+
+	if(!SDL_Init(SDL_INIT_VIDEO))
+	{
+		LOGE("Starting the video system failed: %s", SDL_GetError());
+		return false;
+	}
+	if(!SDL_InitSubSystem(SDL_INIT_AUDIO))
+		LOGW("No sound: %s", SDL_GetError());
+	if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+		LOGW("No game controller support: %s", SDL_GetError());
+	if(!SDL_InitSubSystem(SDL_INIT_SENSOR))
+		LOGW("No motion sensor support: %s", SDL_GetError());
+
+	if(settings_path_.empty())
+		settings_path_ = pref_path() + "settings.json";
+	if(demo_mode_.empty() || demo_mode_ == "saved")
+		settings.load(settings_path_);
+	if(verbose)
+		settings.verbose_log = true;
+	log_set_verbose(settings.verbose_log);
+	apply_gamepad_options();
+	if(auto_connect_.empty() && demo_mode_.empty() && !settings.connect_on_start.empty())
+	{
+		auto_connect_ = settings.connect_on_start;
+		auto_connect_from_settings_ = true;
+	}
+
+	ChiakiErrorCode err = chiaki_lib_init();
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		LOGE("Starting the streaming core failed: %s", chiaki_error_string(err));
+		return false;
+	}
+	install_ca_bundle();
+	http_global_init();
+
+	bool mobile = is_mobile_platform();
+	SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+	if(headless_)
+		flags |= SDL_WINDOW_HIDDEN;
+	if(mobile)
+		flags |= SDL_WINDOW_FULLSCREEN;
+	if(window_w <= 0 || window_h <= 0)
+	{
+		window_w = std::clamp(settings.window_width, 640, 16384);
+		window_h = std::clamp(settings.window_height, 360, 16384);
+	}
+	window_ = SDL_CreateWindow("Farplay", window_w, window_h, flags);
+	if(!window_)
+	{
+		LOGE("Creating the window failed: %s", SDL_GetError());
+		return false;
+	}
+	if(!mobile)
+	{
+		SDL_SetWindowMinimumSize(window_, 640, 360);
+#if !defined(SDL_PLATFORM_APPLE)
+		// Apple platforms take the icon from the app bundle
+		if(SDL_Surface *icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_png, icon_png_size), true))
+		{
+			SDL_SetWindowIcon(window_, icon);
+			SDL_DestroySurface(icon);
+		}
+#endif
+	}
+
+#if defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_APPLE)
+	if(settings.hdr_output && demo_mode_.empty())
+	{
+		// A renderer that can show more than standard brightness, where the display does
+		SDL_PropertiesID props = SDL_CreateProperties();
+		SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window_);
+		SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB_LINEAR);
+		renderer_ = SDL_CreateRendererWithProperties(props);
+		SDL_DestroyProperties(props);
+		if(renderer_)
+			LOGI("HDR output: the display has HDR %s", SDL_GetBooleanProperty(SDL_GetRendererProperties(renderer_),
+				SDL_PROP_RENDERER_HDR_ENABLED_BOOLEAN, false) ? "on" : "off");
+		else
+			LOGW("HDR output isn't available here (%s); showing the normal picture", SDL_GetError());
+	}
+#endif
+	if(!renderer_)
+		renderer_ = SDL_CreateRenderer(window_, nullptr);
+	if(!renderer_)
+	{
+		LOGE("Creating the renderer failed: %s", SDL_GetError());
+		return false;
+	}
+	if(!SDL_SetRenderVSync(renderer_, settings.vsync ? 1 : 0) && settings.vsync)
+		LOGW("VSync isn't available: %s", SDL_GetError());
+	LOGI("Renderer: %s", SDL_GetRendererName(renderer_) ? SDL_GetRendererName(renderer_) : "unknown");
+
+	IMGUI_CHECKVERSION();
+	ImGui::CreateContext();
+	ImGuiIO &io = ImGui::GetIO();
+	io.IniFilename = nullptr;
+	io.LogFilename = nullptr;
+	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+	io.ConfigInputTextCursorBlink = false; // would need redraws while nothing happens
+	io.ConfigWindowsMoveFromTitleBarOnly = true;
+	ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
+	ImGui_ImplSDLRenderer3_Init(renderer_);
+	ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+	setup_fonts();
+	apply_ui_scale();
+	ui::g_prefer_onscreen_keys = mobile;
+
+	video_ = std::make_unique<VideoRenderer>(renderer_);
+	video_->set_sharpen(settings.sharpen);
+
+	std::weak_ptr<bool> alive = alive_;
+	discovery_ = std::make_unique<Discovery>([this, alive] {
+		post_to_main([this, alive] {
+			if(alive.expired())
+				return;
+			consoles_dirty_ = true;
+		});
+	});
+
+	initialized_ = true;
+	if(!demo_mode_.empty())
+		setup_demo();
+	else
+	{
+		update_discovery_hosts();
+		start_discovery();
+		if(settings.psn_signed_in() && !settings.psn_refresh_token.empty())
+			psn_refresh_devices();
+	}
+	if(!headless_)
+		SDL_ShowWindow(window_);
+	return true;
+}
+
+void App::shutdown()
+{
+	if(!initialized_)
+		return;
+	initialized_ = false;
+	alive_.reset();
+	if(session_ && settings.disconnect_action == DisconnectAction::Sleep && session_->connected())
+		session_->sleep_console();
+	title_probe_.reset();
+	test_.probe.reset();
+	session_.reset();
+	registration_.reset();
+	discovery_.reset();
+	if(demo_mode_.empty() || demo_mode_ == "saved")
+		settings.save(settings_path_);
+	video_.reset();
+	ImGui_ImplSDLRenderer3_Shutdown();
+	ImGui_ImplSDL3_Shutdown();
+	ImGui::DestroyContext();
+	if(renderer_)
+		SDL_DestroyRenderer(renderer_);
+	if(window_)
+		SDL_DestroyWindow(window_);
+	renderer_ = nullptr;
+	window_ = nullptr;
+	log_shutdown();
+}
+
+void App::save_settings()
+{
+	settings_dirty_ = false;
+	if(!demo_mode_.empty() && demo_mode_ != "saved")
+		return;
+	if(!settings.save(settings_path_))
+		LOGE("Saving the settings to %s failed", settings_path_.c_str());
+}
+
+void App::mark_settings_dirty()
+{
+	settings_dirty_ = true;
+	settings_dirty_ms_ = SDL_GetTicks();
+}
+
+void App::apply_ui_scale()
+{
+	float scale = 1.0f;
+	if(scale_override_ > 0)
+		scale = scale_override_;
+	else if(window_)
+	{
+		float display = SDL_GetWindowDisplayScale(window_);
+		float density = SDL_GetWindowPixelDensity(window_);
+		if(display > 0 && density > 0)
+			scale = display / density;
+	}
+	scale = std::clamp(scale, 0.75f, 4.0f);
+	if(scale == applied_scale_)
+		return;
+	applied_scale_ = scale;
+	ui_scale_ = scale;
+	setup_style(scale);
+	request_redraw();
+}
+
+void App::apply_settings()
+{
+	if(renderer_)
+		SDL_SetRenderVSync(renderer_, settings.vsync ? 1 : 0);
+	log_set_verbose(settings.verbose_log);
+	if(video_)
+		video_->set_sharpen(settings.sharpen);
+	if(session_)
+		session_->apply_settings();
+	else
+		apply_gamepad_options();
+	mark_settings_dirty();
+}
+
+void App::apply_gamepad_options()
+{
+	// A session sets these itself, knowing which console it talks to. Outside of one they
+	// only matter for what the settings screen shows of the controller.
+	Gamepads::Options options;
+	options.map = settings.resolved_pad_map();
+	options.swap_sticks = settings.swap_sticks;
+	options.stick_deadzone = settings.stick_deadzone;
+	options.rumble_strength = settings.rumble_strength;
+	options.adaptive_triggers = settings.adaptive_triggers;
+	gamepads_.set_options(options);
+}
+
+void App::update_discovery_hosts()
+{
+	if(!discovery_)
+		return;
+	std::vector<std::string> hosts;
+	for(const auto &m : settings.manual_hosts)
+		hosts.push_back(m.address);
+	// Broadcasts don't get through every network; consoles we know are also asked directly
+	for(const auto &r : settings.registered_hosts)
+		if(!r.last_address.empty())
+			hosts.push_back(r.last_address);
+	discovery_->set_manual_hosts(hosts);
+}
+
+void App::start_discovery()
+{
+	if(!discovery_ || !demo_mode_.empty())
+		return;
+	discovery_->set_active(true);
+	discovery_started_ms_ = SDL_GetTicks();
+	auto_scanned_ = false;
+}
+
+void App::scan_network()
+{
+	if(!discovery_ || !discovery_->active())
+		return;
+	// An iPhone first has to ask its user for access to the local network, which takes them a while
+#if defined(SDL_PLATFORM_IOS)
+	discovery_->scan_network(15);
+#else
+	discovery_->scan_network(3);
+#endif
+	auto_scanned_ = true;
+	request_redraw();
+}
+
+ConsoleEntry *App::find_console(const std::string &key)
+{
+	for(auto &c : consoles_)
+		if(c.key() == key)
+			return &c;
+	return nullptr;
+}
+
+void App::refresh_consoles()
+{
+	consoles_dirty_ = false;
+	std::vector<DiscoveredHost> hosts = !demo_mode_.empty() ? demo_hosts_ : discovery_->hosts();
+	consoles_ = merge_consoles(hosts, settings, psn_devices_);
+
+	bool changed = false;
+	for(const auto &c : consoles_)
+	{
+		if(!c.registered || !c.has_mac)
+			continue;
+		RegisteredHost *reg = settings.find_registered(c.mac.data());
+		if(!reg)
+			continue;
+		if(c.discovered && !c.host.addr.empty() && reg->last_address != c.host.addr)
+		{
+			reg->last_address = c.host.addr;
+			changed = true;
+		}
+		if(c.discovered && !c.host.name.empty() && reg->nickname != c.host.name)
+		{
+			reg->nickname = c.host.name;
+			changed = true;
+		}
+		if(c.psn && !c.duid.empty() && reg->duid != c.duid)
+		{
+			reg->duid = c.duid;
+			changed = true;
+		}
+	}
+	if(changed)
+	{
+		mark_settings_dirty();
+		update_discovery_hosts();
+	}
+	request_redraw();
+}
+
+bool App::streaming_input() const
+{
+	return screen_ == Screen::Stream && session_ && !stream_menu_open_ && dialog_ == Dialog::None;
+}
+
+void App::set_fullscreen(bool fullscreen)
+{
+	if(!window_ || is_mobile_platform())
+		return;
+	SDL_SetWindowFullscreen(window_, fullscreen);
+	request_redraw();
+}
+
+void App::toast(const std::string &text)
+{
+	toasts_.push_back({text, SDL_GetTicks() + 3500});
+	if(toasts_.size() > 3)
+		toasts_.erase(toasts_.begin());
+	request_redraw();
+}
+
+void App::show_message(const std::string &title, const std::string &text)
+{
+	message_title_ = title;
+	message_text_ = text;
+	open_dialog(Dialog::Message);
+}
+
+void App::show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok)
+{
+	message_title_ = title;
+	message_text_ = text;
+	confirm_ok_label_ = ok_label;
+	confirm_action_ = std::move(on_ok);
+	open_dialog(Dialog::Confirm);
+}
+
+void App::open_dialog(Dialog dialog)
+{
+	dialog_ = dialog;
+	dialog_just_opened_ = true;
+	request_redraw();
+}
+
+void App::close_dialog()
+{
+	dialog_ = Dialog::None;
+	request_redraw();
+}
+
+void App::go_home()
+{
+	screen_ = Screen::Home;
+	request_redraw();
+}
+
+// ---------------------------------------------------------------------------
+// Connecting
+// ---------------------------------------------------------------------------
+
+void App::wake_console(const ConsoleEntry &console)
+{
+	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+	if(!reg || console.address.empty())
+		return;
+	Discovery::wakeup(console.address, reg->regist_key.data(), reg->is_ps5());
+}
+
+void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only)
+{
+	if(session_ || flow_.phase != ConnectPhase::Idle)
+		return;
+	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+	bool can_local = !console.address.empty() && !force_psn;
+	bool psn_ready = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
+
+	if(can_local && !reg)
+	{
+		begin_pairing(console);
+		return;
+	}
+	if(!can_local)
+	{
+		if(!console.psn || console.duid.empty())
+		{
+			show_message(console.name + " wasn't found",
+				"The console isn't answering on this network. Check that it is on or in rest mode and connected to the same network.\n\n"
+				"To play away from home, sign in to PlayStation Network. If the console is on another network segment or behind a VPN, add its address with the + button.");
+			return;
+		}
+		if(!psn_ready)
+		{
+			after_psn_login_ = nullptr;
+			show_confirm("Sign in to PlayStation Network", "Playing over the internet goes through your PlayStation Network account. Sign in to continue.",
+				"Sign in", [this] { psn_begin_sign_in(); });
+			return;
+		}
+		if(!console.ps5 && !reg)
+		{
+			show_message("Pair this console first", "A PS4 has to be paired on your home network before it can be reached over the internet.");
+			return;
+		}
+	}
+
+	flow_ = ConnectFlow();
+	flow_.console = console;
+	flow_.psn = !can_local;
+	flow_.controller_only = controller_only;
+	flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
+	flow_cancelled_ = false;
+	session_connected_once_ = false;
+	screen_ = Screen::Connecting;
+	request_redraw();
+
+	if(flow_.psn)
+	{
+		flow_.phase = ConnectPhase::RefreshingToken;
+		flow_.status = "Signing in to PlayStation Network...";
+		psn_with_token([this, generation = ++flow_generation_](bool ok) {
+			// An answer for an attempt that was given up in the meantime is not for the current one
+			if(generation != flow_generation_ || flow_.phase != ConnectPhase::RefreshingToken)
+				return;
+			if(flow_cancelled_)
+			{
+				flow_ = ConnectFlow();
+				go_home();
+				return;
+			}
+			if(!ok)
+			{
+				fail_connect("Your PlayStation Network sign-in couldn't be renewed. Check your internet connection, or sign in again in the settings.");
+				return;
+			}
+			begin_psn_session();
+		});
+	}
+	else if(console.standby())
+	{
+		if(!settings.wake_on_connect)
+		{
+			flow_ = ConnectFlow();
+			screen_ = Screen::Home;
+			ConsoleEntry copy = console;
+			show_confirm(console.name + " is in rest mode", "Wake the console up and connect?", "Wake up", [this, copy, controller_only] {
+				bool saved = settings.wake_on_connect;
+				settings.wake_on_connect = true;
+				connect_to(copy, false, controller_only);
+				settings.wake_on_connect = saved;
+			});
+			return;
+		}
+		flow_.phase = ConnectPhase::WaitingAfterWake;
+		flow_.status = "Waking up " + console.name + "...";
+		flow_.last_wake_ms = SDL_GetTicks();
+		wake_console(console);
+	}
+	else
+		begin_local_session();
+}
+
+void App::begin_local_session()
+{
+	const ConsoleEntry &console = flow_.console;
+	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+	if(!reg)
+	{
+		fail_connect("This console isn't paired with this device any more.");
+		return;
+	}
+	StreamSession::Params params;
+	params.nickname = console.name;
+	params.target = reg->target;
+	params.address = console.address;
+	params.regist_key = reg->regist_key;
+	params.morning = reg->rp_key;
+	stream_is_local_ = is_local_address(console.address);
+	params.video = stream_video(stream_is_local_);
+	params.controller_only = flow_.controller_only;
+	start_session(params);
+}
+
+void App::begin_psn_session()
+{
+	const ConsoleEntry &console = flow_.console;
+	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+	if(!reg && !console.duid.empty())
+		reg = settings.find_registered_by_duid(console.duid);
+	StreamSession::Params params;
+	params.nickname = console.name;
+	params.psn = true;
+	params.duid = console.duid;
+	params.psn_token = settings.psn_access_token;
+	params.account_id_b64 = settings.psn_account_id;
+	params.target = console.ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
+	if(reg)
+	{
+		params.target = reg->target;
+		params.regist_key = reg->regist_key;
+		params.morning = reg->rp_key;
+	}
+	else
+		params.auto_regist = true;
+	flow_.linking = params.auto_regist;
+	flow_.linked = false;
+	params.port_guessing = settings.port_guessing;
+	stream_is_local_ = false;
+	params.video = stream_video(false);
+	params.controller_only = flow_.controller_only;
+	start_session(params);
+}
+
+void App::start_session(const StreamSession::Params &params)
+{
+	flow_.phase = ConnectPhase::Starting;
+	flow_.phase_started_ms = SDL_GetTicks();
+	flow_.attempts++;
+	flow_.status.clear();
+	pending_session_delete_ = false;
+	session_.reset();
+	session_ = std::make_unique<StreamSession>(settings, gamepads_, *video_);
+
+	StreamSession::Callbacks cbs;
+	cbs.connected = [this] {
+		session_connected_once_ = true;
+		flow_.phase = ConnectPhase::Idle;
+		screen_ = Screen::Stream;
+		stream_menu_open_ = false;
+		stream_hint_until_ms_ = SDL_GetTicks() + 5000;
+		last_mouse_activity_ms_ = SDL_GetTicks();
+		stream_connected_ms_ = SDL_GetTicks();
+		health_checked_ms_ = 0;
+		health_frames_lost_ = 0;
+		unstable_until_ms_ = 0;
+		health_seconds_ = 0;
+		health_unstable_seconds_ = 0;
+		SDL_DisableScreenSaver();
+		if(discovery_)
+			discovery_->set_active(false);
+		// At home the console can be asked which game it is running, for the profiles
+		running_title_id_.clear();
+		running_title_name_.clear();
+		title_switch_pending_ = false;
+		title_probe_.reset();
+		if(!flow_.psn && !flow_.console.address.empty())
+		{
+			if(flow_.console.discovered)
+				on_running_title(flow_.console.host.running_app_titleid, flow_.console.host.running_app_name);
+			std::weak_ptr<bool> alive = alive_;
+			title_probe_ = std::make_unique<HostProbe>(flow_.console.address, 0, 15000, [this, alive](const ProbeResult &result) {
+				if(!result.has_host)
+					return;
+				std::string id = result.host.running_app_titleid, name = result.host.running_app_name;
+				post_to_main([this, alive, id, name] {
+					if(!alive.expired() && session_ && session_->connected())
+						on_running_title(id, name);
+				});
+			});
+		}
+		was_fullscreen_before_stream_ = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+		if(settings.fullscreen && !was_fullscreen_before_stream_)
+			set_fullscreen(true);
+		if(settings.start_mic_unmuted && session_ && session_->mic_muted())
+			session_->toggle_mic();
+		request_redraw();
+	};
+	cbs.quit = [this](ChiakiQuitReason reason, const std::string &message, bool error) {
+		on_session_quit(reason, message, error);
+	};
+	cbs.keyboard_opened = [this](const std::string &text) {
+		// Never over a dialog that is waiting for an answer of its own
+		if(dialog_ != Dialog::None && dialog_ != Dialog::ConsoleKeyboard)
+		{
+			if(session_)
+				session_->keyboard_finish(false);
+			return;
+		}
+		SDL_strlcpy(console_keyboard_.text, text.c_str(), sizeof(console_keyboard_.text));
+		console_keyboard_.sent = console_keyboard_.text;
+		stream_menu_open_ = false;
+		open_dialog(Dialog::ConsoleKeyboard);
+	};
+	cbs.keyboard_closed = [this] {
+		if(dialog_ == Dialog::ConsoleKeyboard)
+			close_dialog();
+	};
+	cbs.capture_finished = [this](const StreamRecorder::Finished &file) { on_capture_finished(file); };
+	cbs.login_pin_requested = [this](bool incorrect) {
+		const ConsoleEntry &console = flow_.console;
+		RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+		if(!reg && !console.duid.empty())
+			reg = settings.find_registered_by_duid(console.duid);
+		if(reg && !reg->login_pin.empty() && !incorrect && session_)
+		{
+			session_->set_login_pin(reg->login_pin);
+			return;
+		}
+		if(reg && incorrect && !reg->login_pin.empty())
+		{
+			// The remembered passcode no longer works
+			reg->login_pin.clear();
+			mark_settings_dirty();
+		}
+		login_pin_ = LoginPinState();
+		login_pin_.incorrect = incorrect;
+		open_dialog(Dialog::LoginPin);
+	};
+	cbs.auto_registered = [this](const RegisteredHost &host) {
+		RegisteredHost h = host;
+		h.duid = flow_.console.duid;
+		if(h.nickname.empty())
+			h.nickname = flow_.console.name;
+		settings.upsert_registered(h);
+		flow_.console.registered = true;
+		flow_.console.has_mac = true;
+		flow_.console.mac = h.mac;
+		flow_.linked = true;
+		save_settings();
+		consoles_dirty_ = true;
+		LOGI("Linked with %s through PlayStation Network", h.nickname.c_str());
+	};
+	cbs.nickname_received = [this](const std::string &nickname) {
+		if(nickname.empty())
+			return;
+		flow_.console.name = nickname;
+		RegisteredHost *reg = flow_.console.has_mac ? settings.find_registered(flow_.console.mac.data()) : nullptr;
+		if(reg && reg->nickname != nickname)
+		{
+			reg->nickname = nickname;
+			mark_settings_dirty();
+			consoles_dirty_ = true;
+		}
+	};
+
+	std::string error;
+	if(!session_->start(params, std::move(cbs), error))
+	{
+		session_.reset();
+		fail_connect(error.empty() ? "The session couldn't be started." : error);
+	}
+}
+
+void App::fail_connect(const std::string &text)
+{
+	end_session();
+	show_message("Couldn't connect", text);
+}
+
+void App::end_session()
+{
+	title_probe_.reset();
+	if(session_)
+	{
+		// A recording is completed before the session goes, so that it can still be reported
+		if(!pending_session_delete_)
+			session_->finish_captures();
+		pending_session_delete_ = true;
+	}
+	flow_.phase = ConnectPhase::Idle;
+	stream_menu_open_ = false;
+	if(dialog_ == Dialog::LoginPin || dialog_ == Dialog::ConsoleKeyboard)
+		close_dialog();
+	if(screen_ == Screen::Stream || screen_ == Screen::Connecting)
+		screen_ = Screen::Home;
+	SDL_EnableScreenSaver();
+	if(window_ && !is_mobile_platform())
+	{
+		bool is_fullscreen = SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN;
+		if(session_connected_once_ && is_fullscreen && !was_fullscreen_before_stream_ && settings.fullscreen)
+			set_fullscreen(false);
+	}
+	if(mouse_captured_ && window_)
+		SDL_SetWindowRelativeMouseMode(window_, false);
+	mouse_captured_ = false;
+	unstable_until_ms_ = 0;
+	SDL_ShowCursor();
+	start_discovery();
+	consoles_dirty_ = true;
+	request_redraw();
+}
+
+void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, bool error)
+{
+	bool was_connected = session_connected_once_;
+	bool psn = flow_.psn;
+	bool controller_only = flow_.controller_only;
+	if(was_connected && !controller_only)
+		settle_auto_quality();
+	// The session logs the reason itself; this adds which attempt it was
+	LOGI("Attempt %d ended (%s)", flow_.attempts, error ? "failed" : "finished");
+
+	Uint64 now = SDL_GetTicks();
+	if(flow_.linking && !flow_cancelled_)
+	{
+		flow_.linking = false;
+		if(flow_.linked)
+		{
+			// Paired through PSN. That session is over by design: now start the one that streams.
+			pending_session_delete_ = true;
+			flow_.phase = ConnectPhase::Retrying;
+			flow_.phase_started_ms = now;
+			flow_.started_ms = now;
+			flow_.attempts = 0;
+			flow_.status = "Starting the stream...";
+			request_redraw();
+			return;
+		}
+		if(!error)
+		{
+			end_session();
+			show_message("Couldn't connect", describe_quit_reason(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED, std::string(), true));
+			return;
+		}
+	}
+	// Connections through PSN are not retried blindly: each attempt wakes the console and
+	// negotiates a route again, and a failure there rarely goes away by itself
+	if(error && !was_connected && !flow_cancelled_ && !psn && quit_reason_is_retryable(reason)
+		&& flow_.attempts < kMaxAttempts && now - flow_.started_ms < kRetryWindowMs)
+	{
+		pending_session_delete_ = true;
+		flow_.phase = ConnectPhase::Retrying;
+		flow_.phase_started_ms = now;
+		flow_.status = "Trying again...";
+		request_redraw();
+		return;
+	}
+
+	ConsoleEntry console = flow_.console;
+	bool cancelled = flow_cancelled_;
+	end_session();
+	if(pending_connect_.active)
+	{
+		// Ended on purpose to start again (another resolution): no detour over the home screen
+		flow_.console = console;
+		flow_.status = "Starting the stream again...";
+		screen_ = Screen::Connecting;
+		return;
+	}
+	if(!error || cancelled)
+		return;
+	std::string text = describe_quit_reason(reason, message, psn);
+	// A stream that was running and then broke off (Wi-Fi hiccup, the device slept for a
+	// moment): get it back without asking, but not over and over
+	bool dropout = reason == CHIAKI_QUIT_REASON_CTRL_UNKNOWN || reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+	if(was_connected && dropout && settings.auto_reconnect && !background_
+		&& (last_auto_reconnect_ms_ == 0 || now - last_auto_reconnect_ms_ > 60000))
+	{
+		last_auto_reconnect_ms_ = now;
+		LOGI("The stream was cut off, reconnecting");
+		// The session that just ended is still being taken down; the new one starts right after
+		pending_connect_.active = true;
+		pending_connect_.console = console;
+		pending_connect_.psn = psn;
+		pending_connect_.controller_only = controller_only;
+		flow_.console = console;
+		flow_.status = "Reconnecting...";
+		screen_ = Screen::Connecting;
+		toast("The connection was lost. Reconnecting...");
+		return;
+	}
+	if(was_connected)
+		show_confirm("Connection lost", text, "Reconnect", [this, console, psn, controller_only] {
+			ConsoleEntry *current = find_console(console.key());
+			connect_to(current ? *current : console, psn, controller_only);
+		});
+	else
+		show_message("Couldn't connect", text);
+}
+
+void App::cancel_connect()
+{
+	pending_connect_ = PendingConnect();
+	if(flow_.phase == ConnectPhase::Idle && !session_)
+	{
+		go_home();
+		return;
+	}
+	flow_cancelled_ = true;
+	if(session_ && !pending_session_delete_ && flow_.phase == ConnectPhase::Starting)
+	{
+		// The quit callback finishes the job
+		flow_.status = "Cancelling...";
+		flow_.cancel_ms = SDL_GetTicks();
+		session_->stop();
+		return;
+	}
+	if(flow_.phase == ConnectPhase::RefreshingToken)
+	{
+		// The token request can't be interrupted; its answer is ignored
+		flow_.status = "Cancelling...";
+		flow_.cancel_ms = SDL_GetTicks();
+		return;
+	}
+	end_session();
+}
+
+void App::request_disconnect()
+{
+	if(!session_)
+		return;
+	switch(settings.disconnect_action)
+	{
+		case DisconnectAction::Sleep:
+			session_->sleep_console();
+			flow_cancelled_ = true;
+			session_->stop();
+			break;
+		case DisconnectAction::StayOn:
+			flow_cancelled_ = true;
+			session_->stop();
+			break;
+		default:
+			stream_menu_open_ = true;
+			break;
+	}
+	request_redraw();
+}
+
+void App::update_connect_flow()
+{
+	if(flow_.phase == ConnectPhase::Idle)
+		return;
+	Uint64 now = SDL_GetTicks();
+	if(flow_.cancel_ms && now - flow_.cancel_ms > kCancelForceMs)
+	{
+		flow_ = ConnectFlow();
+		end_session();
+		return;
+	}
+	switch(flow_.phase)
+	{
+		case ConnectPhase::WaitingAfterWake:
+		{
+			ConsoleEntry *current = find_console(flow_.console.key());
+			if(current && current->ready())
+			{
+				if(!flow_.ready_since_ms)
+				{
+					flow_.ready_since_ms = now;
+					flow_.status = "Connecting to " + flow_.console.name + "...";
+				}
+				// Remote Play takes a moment longer to come up than the console's network answer
+				if(now - flow_.ready_since_ms >= kReadyGraceMs)
+				{
+					flow_.console = *current;
+					begin_local_session();
+				}
+				break;
+			}
+			flow_.ready_since_ms = 0;
+			if(now - flow_.last_wake_ms >= kWakeResendMs && now - flow_.phase_started_ms < kWakeResendForMs)
+			{
+				flow_.last_wake_ms = now;
+				wake_console(flow_.console);
+			}
+			if(now - flow_.phase_started_ms > kWakeTimeoutMs)
+				fail_connect("The console didn't wake up. On the console, check Settings > System > Power Saving > "
+					"Features Available in Rest Mode: \"Stay Connected to the Internet\" and \"Enable Turning On PS5 from Network\" must be on.");
+			break;
+		}
+		case ConnectPhase::Retrying:
+			if(!session_ && now - flow_.phase_started_ms >= kRetryDelayMs)
+			{
+				if(ConsoleEntry *current = find_console(flow_.console.key()))
+					if(!current->address.empty())
+						flow_.console.address = current->address;
+				if(flow_.psn)
+					begin_psn_session();
+				else
+					begin_local_session();
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+void App::toggle_stream_menu()
+{
+	stream_menu_open_ = !stream_menu_open_;
+	if(stream_menu_open_)
+		SDL_ShowCursor();
+	request_redraw();
+}
+
+// ---------------------------------------------------------------------------
+// PlayStation Network
+// ---------------------------------------------------------------------------
+
+void App::psn_begin_sign_in()
+{
+	psn_login_ = PsnLoginState();
+	psn_login_.url = psn::login_url();
+	open_dialog(Dialog::PsnLogin);
+}
+
+void App::psn_finish_sign_in(const std::string &redirect_url)
+{
+	if(psn_login_.busy)
+		return;
+	std::string code = psn::code_from_redirect(trim(redirect_url));
+	if(code.empty())
+	{
+		psn_login_.error = "That isn't the address of the page you land on after signing in. It starts with "
+			"https://remoteplay.dl.playstation.net/remoteplay/redirect and contains \"code=\".";
+		return;
+	}
+	psn_login_.busy = true;
+	psn_login_.error.clear();
+	std::weak_ptr<bool> alive = alive_;
+	std::thread([this, alive, code] {
+		psn::TokenResult result = psn::sign_in(code);
+		post_to_main([this, alive, result] {
+			if(alive.expired())
+				return;
+			psn_login_.busy = false;
+			if(!result.ok)
+			{
+				psn_login_.error = result.error.empty() ? "Signing in failed." : result.error;
+				request_redraw();
+				return;
+			}
+			settings.psn_account_id = result.account_id_b64;
+			settings.psn_online_id = result.online_id;
+			settings.psn_access_token = result.access_token;
+			settings.psn_refresh_token = result.refresh_token;
+			settings.psn_token_expiry = unix_time() + result.expires_in;
+			save_settings();
+			psn_login_ = PsnLoginState();
+			if(dialog_ == Dialog::PsnLogin)
+				close_dialog();
+			toast(settings.psn_online_id.empty() ? "Signed in to PlayStation Network" : "Signed in as " + settings.psn_online_id);
+			psn_refresh_devices();
+			if(after_psn_login_)
+			{
+				auto next = std::move(after_psn_login_);
+				after_psn_login_ = nullptr;
+				next();
+			}
+		});
+	}).detach();
+}
+
+void App::psn_sign_out()
+{
+	settings.psn_account_id.clear();
+	settings.psn_online_id.clear();
+	settings.psn_access_token.clear();
+	settings.psn_refresh_token.clear();
+	settings.psn_token_expiry = 0;
+	psn_devices_.clear();
+	psn_devices_error_.clear();
+	consoles_dirty_ = true;
+	save_settings();
+	toast("Signed out");
+}
+
+void App::psn_with_token(std::function<void(bool ok)> then)
+{
+	if(settings.psn_token_valid(unix_time()))
+	{
+		then(true);
+		return;
+	}
+	if(settings.psn_refresh_token.empty())
+	{
+		then(false);
+		return;
+	}
+	std::string refresh_token = settings.psn_refresh_token;
+	std::weak_ptr<bool> alive = alive_;
+	std::thread([this, alive, refresh_token, then] {
+		psn::TokenResult result = psn::refresh(refresh_token);
+		post_to_main([this, alive, result, then] {
+			if(alive.expired())
+				return;
+			if(result.ok)
+			{
+				settings.psn_access_token = result.access_token;
+				if(!result.refresh_token.empty())
+					settings.psn_refresh_token = result.refresh_token;
+				settings.psn_token_expiry = unix_time() + result.expires_in;
+				save_settings();
+			}
+			else if(result.unauthorized)
+			{
+				// The account ID stays: pairing on the home network still works without tokens
+				settings.psn_access_token.clear();
+				settings.psn_refresh_token.clear();
+				settings.psn_token_expiry = 0;
+				psn_devices_.clear();
+				consoles_dirty_ = true;
+				save_settings();
+				toast("Your PlayStation Network sign-in has expired");
+			}
+			else
+				LOGW("Renewing the PlayStation Network sign-in failed: %s", result.error.c_str());
+			then(result.ok);
+		});
+	}).detach();
+}
+
+void App::psn_refresh_devices()
+{
+	if(psn_devices_loading_ || !settings.psn_signed_in() || settings.psn_refresh_token.empty())
+		return;
+	psn_devices_loading_ = true;
+	psn_with_token([this](bool ok) {
+		if(!ok)
+		{
+			psn_devices_loading_ = false;
+			request_redraw();
+			return;
+		}
+		std::string token = settings.psn_access_token;
+		std::weak_ptr<bool> alive = alive_;
+		std::thread([this, alive, token] {
+			std::vector<psn::Device> devices;
+			std::string error;
+			bool ok = psn::list_devices(token, devices, error);
+			post_to_main([this, alive, ok, devices, error] {
+				if(alive.expired())
+					return;
+				psn_devices_loading_ = false;
+				psn_devices_loaded_ms_ = SDL_GetTicks();
+				if(ok)
+				{
+					psn_devices_ = devices;
+					psn_devices_error_.clear();
+				}
+				else
+				{
+					psn_devices_error_ = error;
+					LOGW("Getting the consoles of the account failed: %s", error.c_str());
+				}
+				consoles_dirty_ = true;
+			});
+		}).detach();
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Pairing
+// ---------------------------------------------------------------------------
+
+void App::begin_pairing(const ConsoleEntry &console)
+{
+	// A pairing attempt that is still talking to a console has to finish (or be cancelled) first
+	if(pair_.busy)
+		return;
+	pair_ = PairState();
+	pair_.console = console;
+	open_dialog(Dialog::Pair);
+}
+
+void App::start_pairing()
+{
+	if(pair_.busy)
+		return;
+	pair_.error.clear();
+	std::string account = settings.psn_account_id;
+	if(account.empty())
+	{
+		account = trim(pair_.account_id);
+		std::vector<uint8_t> raw;
+		if(!base64_decode(account, raw) || raw.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE)
+		{
+			pair_.error = "That account ID isn't valid. It is 12 characters ending in \"=\". Signing in fills it in for you.";
+			return;
+		}
+	}
+	std::string pin = pair_.pin;
+	if(pin.size() != 8)
+	{
+		pair_.error = "Enter the 8 digits shown on the console.";
+		return;
+	}
+	if(pair_.console.address.empty())
+	{
+		pair_.error = "This console has no known address on this network.";
+		return;
+	}
+
+	Registration::Params params;
+	params.host = pair_.console.address;
+	params.broadcast = false;
+	params.target = pair_.console.ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
+	if(pair_.console.discovered && pair_.console.host.target != CHIAKI_TARGET_PS4_UNKNOWN && pair_.console.host.target != CHIAKI_TARGET_PS5_UNKNOWN)
+		params.target = pair_.console.host.target;
+	params.account_id_b64 = account;
+	params.online_id = settings.psn_online_id;
+	params.pin = (uint32_t)strtoul(pin.c_str(), nullptr, 10);
+	params.login_pin = pair_.login_pin;
+
+	std::string address = pair_.console.address;
+	std::string login_pin = pair_.login_pin;
+	std::string duid = pair_.console.duid;
+	std::string manual_address = pair_.console.manual ? pair_.console.manual_address : std::string();
+	std::weak_ptr<bool> alive = alive_;
+	registration_ = std::make_unique<Registration>();
+	std::string error;
+	bool started = registration_->start(params, [this, alive, address, login_pin, duid, manual_address](Registration::Result result, const RegisteredHost &host) {
+		post_to_main([this, alive, address, login_pin, duid, manual_address, result, host] {
+			if(alive.expired())
+				return;
+			pair_.busy = false;
+			request_redraw();
+			if(result == Registration::Result::Canceled)
+				return;
+			if(result != Registration::Result::Success)
+			{
+				pair_.error = "Pairing failed. Check the code, and that the console is still showing the Link Device screen. "
+					"The account signed in here must be the one on the console.";
+				pair_.pin[0] = 0;
+				return;
+			}
+			RegisteredHost h = host;
+			h.last_address = address;
+			h.login_pin = login_pin;
+			if(!duid.empty())
+				h.duid = duid;
+			settings.upsert_registered(h);
+			// A typed-in address now belongs to this console
+			for(auto &m : settings.manual_hosts)
+				if(m.address == manual_address && m.mac_hex.empty())
+					m.mac_hex = hex_encode(h.mac.data(), h.mac.size());
+			save_settings();
+			update_discovery_hosts();
+			consoles_dirty_ = true;
+			if(dialog_ == Dialog::Pair)
+				close_dialog();
+			toast("Paired with " + (h.nickname.empty() ? std::string("the console") : h.nickname));
+		});
+	}, error);
+	if(!started)
+	{
+		registration_.reset();
+		pair_.error = error.empty() ? "Pairing couldn't be started." : error;
+		return;
+	}
+	pair_.busy = true;
+}
+
+// ---------------------------------------------------------------------------
+// Events and the main loop
+// ---------------------------------------------------------------------------
+
+void App::handle_event(const SDL_Event &event)
+{
+	if(!initialized_)
+		return;
+	if(event.type == main_queue_event_type())
+		return; // only there to wake the loop up
+
+	bool wants_redraw = true;
+	switch(event.type)
+	{
+		case SDL_EVENT_QUIT:
+			quit_ = true;
+			return;
+		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+			if(event.window.windowID == SDL_GetWindowID(window_))
+				quit_ = true;
+			break;
+		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+			// Phones suspend apps in the background; end the stream properly while we still can
+			background_ = true;
+			if(session_ && !pending_session_delete_)
+			{
+				flow_cancelled_ = true;
+				session_->stop();
+			}
+			else if(flow_.phase != ConnectPhase::Idle)
+				cancel_connect(); // waking, waiting or signing in: nothing would continue it in the background
+			if(settings_dirty_)
+				save_settings();
+			return;
+		case SDL_EVENT_DID_ENTER_FOREGROUND:
+			background_ = false;
+			consoles_dirty_ = true;
+			auto_scanned_ = false;
+			discovery_started_ms_ = SDL_GetTicks();
+			break;
+		case SDL_EVENT_WINDOW_RESIZED:
+			if(window_ && !is_mobile_platform() && !(SDL_GetWindowFlags(window_) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)))
+			{
+				settings.window_width = event.window.data1;
+				settings.window_height = event.window.data2;
+				mark_settings_dirty();
+			}
+			break;
+		case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+			apply_ui_scale();
+			break;
+		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+			// Coming back from the browser with the redirect address copied
+			if(dialog_ == Dialog::PsnLogin && !psn_login_.busy && SDL_HasClipboardText())
+			{
+				if(char *clip = SDL_GetClipboardText())
+				{
+					std::string text = trim(clip);
+					SDL_free(clip);
+					if(psn::is_redirect_url(text))
+					{
+						SDL_strlcpy(psn_login_.redirect, text.c_str(), sizeof(psn_login_.redirect));
+						psn_finish_sign_in(text);
+					}
+				}
+			}
+			break;
+		case SDL_EVENT_KEY_DOWN:
+		case SDL_EVENT_MOUSE_BUTTON_DOWN:
+			if(!is_mobile_platform() && !(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.which == SDL_TOUCH_MOUSEID))
+				ui::g_prefer_onscreen_keys = false;
+			break;
+		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+		case SDL_EVENT_FINGER_DOWN:
+			ui::g_prefer_onscreen_keys = true;
+			break;
+		case SDL_EVENT_MOUSE_MOTION:
+			if(!mouse_captured_)
+				last_mouse_activity_ms_ = SDL_GetTicks();
+			break;
+		default:
+			break;
+	}
+
+	if(event.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)
+	{
+		bool changed = gamepads_.handle_event(event);
+		if(session_ && changed)
+			session_->gamepads_changed();
+		// A button given the microphone's job (a DualSense's mute button, unless changed)
+		if(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && streaming_input())
+		{
+			int source = pad_source_from_sdl(event.gbutton.button);
+			int target = source >= 0 ? settings.resolved_pad_map()[source] : kPadTargetNone;
+			if(target == kPadTargetMic && session_->mic_allowed())
+			{
+				session_->toggle_mic();
+				toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
+			}
+			else if(target == kPadTargetReplay)
+				save_replay();
+			else if(target == kPadTargetScreenshot)
+				save_stream_screenshot();
+		}
+	}
+
+	if(streaming_input())
+	{
+		if(stream_handle_hotkey(event))
+		{
+			request_redraw();
+			return;
+		}
+		// The game has the keyboard and controllers; the interface only follows the pointer and the window
+		bool for_imgui = !(event.type >= SDL_EVENT_KEY_DOWN && event.type < SDL_EVENT_MOUSE_MOTION)
+			&& !(event.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+		// While the stream holds the pointer, the mouse is a controller as well
+		if(mouse_captured_ && event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_REMOVED)
+			for_imgui = false;
+		if(for_imgui)
+			ImGui_ImplSDL3_ProcessEvent(&event);
+		session_->handle_event(event);
+		// Input goes to the console; the picture only changes with the next video frame
+		wants_redraw = (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
+			|| (event.type == SDL_EVENT_MOUSE_MOTION && !mouse_captured_) || event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP
+			|| event.type == SDL_EVENT_FINGER_MOTION || event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED;
+	}
+	else
+	{
+		if(rebinding_input_ >= 0 && event.type == SDL_EVENT_KEY_DOWN)
+		{
+			// The settings screen is waiting for the key to use for a button
+			SDL_Scancode sc = event.key.scancode;
+			if(sc != SDL_SCANCODE_ESCAPE && sc != SDL_SCANCODE_AC_BACK && sc > SDL_SCANCODE_UNKNOWN && sc < SDL_SCANCODE_COUNT)
+			{
+				PadInput input = (PadInput)rebinding_input_;
+				for(auto it = settings.key_map.begin(); it != settings.key_map.end();)
+				{
+					if(it->second == input || it->first == (int)sc)
+						it = settings.key_map.erase(it);
+					else
+						++it;
+				}
+				settings.key_map[(int)sc] = input;
+				apply_settings();
+			}
+			rebinding_input_ = -1;
+			request_redraw();
+			return;
+		}
+		ImGui_ImplSDL3_ProcessEvent(&event);
+		if(session_)
+			session_->handle_event(event);
+
+		if(event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
+		{
+			SDL_Scancode sc = event.key.scancode;
+			bool alt = (event.key.mod & SDL_KMOD_ALT) != 0;
+			if(sc == SDL_SCANCODE_F11 || (sc == SDL_SCANCODE_RETURN && alt))
+				set_fullscreen(!(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
+			else if(sc == SDL_SCANCODE_AC_BACK || (sc == SDL_SCANCODE_ESCAPE && dialog_ == Dialog::None && rebinding_input_ < 0))
+			{
+				if(dialog_ != Dialog::None)
+				{
+					// handled by the dialog
+				}
+				else if(screen_ == Screen::Stream && stream_menu_open_)
+					stream_menu_open_ = false;
+				else if(screen_ == Screen::Settings && !ImGui::GetIO().WantTextInput)
+				{
+					if(settings_dirty_)
+						save_settings();
+					screen_ = settings_return_;
+				}
+				else if(screen_ == Screen::TouchEditor)
+					close_touch_editor();
+				else if(screen_ == Screen::Connecting)
+					cancel_connect();
+#if defined(SDL_PLATFORM_ANDROID)
+				else if(screen_ == Screen::Home && sc == SDL_SCANCODE_AC_BACK)
+					SDL_SendAndroidBackButton(); // nothing left to go back to: let the system leave the app
+#endif
+			}
+			else if(screen_ == Screen::Stream && stream_menu_open_ && (sc == SDL_SCANCODE_F1 || (sc == SDL_SCANCODE_M && (event.key.mod & SDL_KMOD_CTRL))))
+				stream_menu_open_ = false;
+		}
+		if(event.type >= SDL_EVENT_GAMEPAD_SENSOR_UPDATE && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)
+			wants_redraw = false;
+		if(event.type == SDL_EVENT_SENSOR_UPDATE)
+			wants_redraw = false;
+	}
+	if(wants_redraw)
+		request_redraw();
+}
+
+bool App::iterate()
+{
+	if(!initialized_)
+		return false;
+	run_main_queue();
+
+	if(pending_session_delete_)
+	{
+		pending_session_delete_ = false;
+		session_.reset();
+	}
+	if(pending_connect_.active && !session_ && flow_.phase == ConnectPhase::Idle)
+	{
+		PendingConnect pending = pending_connect_;
+		pending_connect_ = PendingConnect();
+		// Whatever connect_to decides (connect, or a dialog because something changed), it starts from here
+		screen_ = Screen::Home;
+		ConsoleEntry *current = find_console(pending.console.key());
+		connect_to(current ? *current : pending.console, pending.psn, pending.controller_only);
+		request_redraw();
+	}
+	update_connect_flow();
+	if(consoles_dirty_)
+		refresh_consoles();
+
+	Uint64 now = SDL_GetTicks();
+	bool new_picture = false;
+	if(session_ && !pending_session_delete_)
+	{
+		session_->set_input_blocked(!streaming_input());
+		new_picture = session_->update();
+		if(screen_ == Screen::Stream)
+		{
+			// L1 + R1 + L3 + R3 opens the menu from a controller
+			const uint32_t chord = CHIAKI_CONTROLLER_BUTTON_L1 | CHIAKI_CONTROLLER_BUTTON_R1 | CHIAKI_CONTROLLER_BUTTON_L3 | CHIAKI_CONTROLLER_BUTTON_R3;
+			bool down = (gamepads_.state().buttons & chord) == chord;
+			if(down && !menu_chord_down_ && dialog_ == Dialog::None)
+				toggle_stream_menu();
+			menu_chord_down_ = down;
+			if(session_->touch().take_menu_request() && !stream_menu_open_)
+				toggle_stream_menu();
+		}
+	}
+
+	if(settings_dirty_ && now - settings_dirty_ms_ > kSettingsSaveDelayMs)
+		save_settings();
+
+	// Where broadcasts find nothing (some networks drop them, iPhones may not send them),
+	// ask the addresses of the local network one by one
+	if(!auto_connect_.empty() && screen_ == Screen::Home && !session_ && flow_.phase == ConnectPhase::Idle
+		&& dialog_ == Dialog::None && demo_mode_.empty())
+	{
+		// Started with --connect: go straight to the console once it has had a moment to answer
+		std::string wanted = to_lower(auto_connect_);
+		const ConsoleEntry *match = nullptr;
+		for(const auto &c : consoles_)
+		{
+			if(to_lower(c.name) == wanted || c.address == auto_connect_ || c.manual_address == auto_connect_)
+			{
+				match = &c;
+				break;
+			}
+		}
+		Uint64 waited = now - discovery_started_ms_;
+		if(match && (match->discovered || waited > 4000))
+		{
+			ConsoleEntry target = *match;
+			auto_connect_.clear();
+			connect_to(target, false);
+		}
+		else if(!match && waited > 10000)
+		{
+			if(auto_connect_from_settings_)
+				toast("\"" + auto_connect_ + "\" wasn't found, so it wasn't connected to");
+			else
+				show_message("Console not found", "No console called \"" + auto_connect_ + "\" is known. Pair with it first, or check the name.");
+			auto_connect_.clear();
+		}
+	}
+
+	if(!auto_scanned_ && screen_ == Screen::Home && discovery_ && discovery_->active() && !background_)
+	{
+#if defined(SDL_PLATFORM_IOS)
+		const Uint64 wait_ms = 300;
+#else
+		const Uint64 wait_ms = 4000;
+#endif
+		bool any_found = std::any_of(consoles_.begin(), consoles_.end(), [](const ConsoleEntry &c) { return c.discovered; });
+		if(any_found)
+			auto_scanned_ = true;
+		else if(now - discovery_started_ms_ > wait_ms)
+			scan_network();
+	}
+
+	// Periodically look for changes in the account's consoles while the home screen is up
+	if(screen_ == Screen::Home && !session_ && demo_mode_.empty() && settings.psn_signed_in()
+		&& !settings.psn_refresh_token.empty() && now - psn_devices_loaded_ms_ > 5 * 60 * 1000 && !psn_devices_loading_)
+	{
+		psn_devices_loaded_ms_ = now;
+		psn_refresh_devices();
+	}
+
+	if(quit_)
+		return false;
+
+	// With the mouse as the camera, the stream holds the pointer while the game has the input
+	bool want_capture = streaming_input() && settings.mouse_mode == MouseMode::Camera && !is_mobile_platform()
+		&& window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS);
+	if(want_capture != mouse_captured_ && window_)
+	{
+		SDL_SetWindowRelativeMouseMode(window_, want_capture);
+		mouse_captured_ = want_capture;
+		last_mouse_activity_ms_ = now;
+		request_redraw();
+	}
+	if(screen_ == Screen::Stream && session_ && session_->connected())
+	{
+		watch_stream_health(now);
+		apply_title_profile();
+	}
+
+	while(!toasts_.empty() && toasts_.front().until_ms <= now)
+	{
+		toasts_.erase(toasts_.begin());
+		request_redraw();
+	}
+	if(!screenshot_path_.empty())
+		request_redraw();
+	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
+			|| (session_ && session_->recording())))
+		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
+		|| (screen_ == Screen::Home && consoles_.empty());
+	// Animations don't need more than the display can show, with or without vsync
+	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
+
+	if(!background_ && (new_picture || redraw_frames_ > 0 || animation_due))
+	{
+		if(redraw_frames_ > 0)
+			redraw_frames_--;
+		render();
+		last_render_ms_ = SDL_GetTicks();
+	}
+	else
+	{
+#if !defined(SDL_PLATFORM_IOS)
+		int timeout = background_ ? 250 : session_ ? 4 : animating ? 8 : 100;
+		SDL_WaitEventTimeout(nullptr, timeout);
+#endif
+	}
+	return !quit_;
+}
+
+void App::render()
+{
+	ImGuiIO &io = ImGui::GetIO();
+	if(streaming_input())
+		io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard);
+	else
+		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
+
+	ImGui_ImplSDLRenderer3_NewFrame();
+	ImGui_ImplSDL3_NewFrame();
+	if(demo_mode_ == "console-keyboard" && dialog_ == Dialog::ConsoleKeyboard)
+	{
+		// Scripted typing, to see that the console would be sent every change
+		if(frame_count_ == 5)
+			io.AddKeyEvent(ImGuiKey_End, true);
+		else if(frame_count_ == 6)
+		{
+			io.AddKeyEvent(ImGuiKey_End, false);
+			io.AddInputCharactersUTF8(" tonight");
+		}
+		else if(frame_count_ == 9)
+			LOGI("Demo: the console was sent \"%s\"", console_keyboard_.sent.c_str());
+	}
+	if(demo_mode_ == "touch-editor-drag" && editor_touch_)
+	{
+		// A scripted finger for checking the editor without a person: picks up the D-pad,
+		// drags it right and down, lets go
+		SDL_FRect box;
+		static ImVec2 finger;
+		if(frame_count_ == 3 && editor_touch_->group_bounds("dpad", box))
+		{
+			finger = ImVec2(box.x + box.w / 2, box.y + box.h * 0.2f);
+			io.AddMousePosEvent(finger.x, finger.y);
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+		}
+		else if(frame_count_ >= 4 && frame_count_ <= 6)
+		{
+			finger.x += 60;
+			finger.y += 25;
+			io.AddMousePosEvent(finger.x, finger.y);
+		}
+		else if(frame_count_ == 7)
+			io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+		else if(frame_count_ == 9)
+			for(const auto &[group, placement] : settings.touch_layout)
+				LOGI("Demo: %s moved by %.3f, %.3f", group.c_str(), placement.dx, placement.dy);
+	}
+	ImGui::NewFrame();
+
+	safe_min_ = ImVec2(0, 0);
+	safe_max_ = io.DisplaySize;
+	SDL_Rect safe;
+	if(SDL_GetWindowSafeArea(window_, &safe) && safe.w > 0 && safe.h > 0)
+	{
+		safe_min_ = ImVec2((float)safe.x, (float)safe.y);
+		safe_max_ = ImVec2((float)(safe.x + safe.w), (float)(safe.y + safe.h));
+	}
+
+	switch(screen_)
+	{
+		case Screen::Home:
+			draw_home();
+			break;
+		case Screen::Settings:
+			draw_settings();
+			break;
+		case Screen::Connecting:
+			draw_connecting();
+			break;
+		case Screen::Stream:
+			draw_stream();
+			break;
+		case Screen::TouchEditor:
+			draw_touch_editor();
+			break;
+	}
+	draw_dialogs();
+	draw_toasts();
+	ImGui::Render();
+
+	// The picture also lies behind the on-screen controls while they are being arranged
+	bool stream = screen_ == Screen::Stream || (screen_ == Screen::TouchEditor && session_);
+	if(stream)
+		SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+	else
+		SDL_SetRenderDrawColor(renderer_, (Uint8)(ui::col::bg.x * 255), (Uint8)(ui::col::bg.y * 255), (Uint8)(ui::col::bg.z * 255), 255);
+	SDL_RenderClear(renderer_);
+
+	if(stream && video_ && video_->has_frame())
+	{
+		int out_w = 0, out_h = 0;
+		SDL_GetCurrentRenderOutputSize(renderer_, &out_w, &out_h);
+		SDL_FRect area{0, 0, (float)out_w, (float)out_h};
+		video_->draw(area, settings.aspect);
+		if(session_)
+		{
+			// Pointer and touch positions are in window units, the picture in pixels
+			float sx = io.DisplayFramebufferScale.x > 0 ? io.DisplayFramebufferScale.x : 1.0f;
+			float sy = io.DisplayFramebufferScale.y > 0 ? io.DisplayFramebufferScale.y : 1.0f;
+			const SDL_FRect &d = video_->dest();
+			session_->set_video_rect(SDL_FRect{d.x / sx, d.y / sy, d.w / sx, d.h / sy});
+		}
+	}
+
+	SDL_SetRenderScale(renderer_, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+	ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
+	SDL_SetRenderScale(renderer_, 1.0f, 1.0f);
+
+	frame_count_++;
+	if(!screenshot_path_.empty() && frame_count_ >= screenshot_after_frames_)
+	{
+		take_screenshot();
+		quit_ = true;
+	}
+	SDL_RenderPresent(renderer_);
+}
+
+void App::watch_stream_health(Uint64 now)
+{
+	if(now - health_checked_ms_ < 1000)
+		return;
+	bool first = health_checked_ms_ == 0;
+	health_checked_ms_ = now;
+	StreamSession::Stats s = session_->stats();
+	// Pictures that never arrived, or a lot of lost packets: the network isn't keeping up
+	int newly_lost = s.frames_lost - health_frames_lost_;
+	health_frames_lost_ = s.frames_lost;
+	health_seconds_++;
+	if(!first && (newly_lost >= 3 || s.packet_loss > 0.05))
+	{
+		health_unstable_seconds_++;
+		if(unstable_until_ms_ <= now)
+			request_redraw();
+		unstable_until_ms_ = now + 4000;
+	}
+	if(s.controller_battery >= 0 && s.controller_battery <= 15)
+	{
+		if(!low_battery_warned_)
+		{
+			low_battery_warned_ = true;
+			toast("The controller's battery is low (" + std::to_string(s.controller_battery) + "%)");
+		}
+	}
+	else if(s.controller_battery < 0 || s.controller_battery > 25)
+		low_battery_warned_ = false;
+}
+
+VideoSettings App::stream_video(bool local) const
+{
+	const VideoSettings &chosen = local ? settings.video_local : settings.video_remote;
+	if(!settings.auto_quality)
+		return chosen;
+	return chosen.stepped_down(local ? settings.auto_step_local : settings.auto_step_remote);
+}
+
+void App::settle_auto_quality()
+{
+	int seconds = health_seconds_, unstable = health_unstable_seconds_;
+	health_seconds_ = health_unstable_seconds_ = 0;
+	if(!settings.auto_quality || seconds <= 0)
+		return;
+	const VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
+	int &step = stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote;
+	int next = next_quality_step(step, (double)unstable / (double)seconds, (double)seconds);
+	int before = chosen.stepped_down(step).resolution, after = chosen.stepped_down(next).resolution;
+	// A step that changes nothing (already at the lowest resolution) isn't taken, so the
+	// way back up is never longer than the way down was
+	if(next == step || (next > step && after == before))
+		return;
+	step = next;
+	mark_settings_dirty();
+	LOGI("Automatic quality: %d of %d seconds were unstable, the next stream uses %dp", unstable, seconds, after);
+	if(after < before)
+		toast("The connection struggled, so the next stream starts at " + std::to_string(after) + "p");
+	else if(after > before)
+		toast("The connection was steady, so the next stream goes back up to " + std::to_string(after) + "p");
+}
+
+void App::reconnect_stream()
+{
+	if(!session_ || !session_->connected() || pending_session_delete_)
+		return;
+	pending_connect_.active = true;
+	pending_connect_.console = flow_.console;
+	pending_connect_.psn = flow_.psn;
+	pending_connect_.controller_only = flow_.controller_only;
+	flow_cancelled_ = true;
+	stream_menu_open_ = false;
+	session_->stop();
+}
+
+void App::set_stream_resolution(int resolution)
+{
+	VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
+	chosen.resolution = resolution;
+	// A choice made by hand is the new starting point for automatic quality
+	(stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote) = 0;
+	mark_settings_dirty();
+	reconnect_stream();
+}
+
+void App::use_profile(const std::string &name, bool announce)
+{
+	std::string before = settings.active_profile;
+	if(!settings.activate_profile(name) || settings.active_profile == before)
+		return;
+	rebinding_input_ = -1;
+	apply_settings();
+	LOGI("Controls in use: %s", settings.active_profile.empty() ? "standard" : settings.active_profile.c_str());
+	if(announce)
+		toast(settings.active_profile.empty() ? "Standard controls" : "Controls: " + settings.active_profile);
+}
+
+void App::on_running_title(const std::string &title_id, const std::string &title_name)
+{
+	if(title_id != running_title_id_)
+	{
+		running_title_id_ = title_id;
+		running_title_name_ = title_name;
+		title_switch_pending_ = true;
+		if(!title_id.empty())
+			LOGI("The console is running %s (%s)", title_name.c_str(), title_id.c_str());
+	}
+	else if(!title_name.empty())
+		running_title_name_ = title_name;
+	apply_title_profile();
+}
+
+void App::apply_title_profile()
+{
+	// Not while the controls may be open in the settings: wait until the game is back on screen
+	if(!title_switch_pending_ || screen_ != Screen::Stream || dialog_ != Dialog::None)
+		return;
+	title_switch_pending_ = false;
+	if(!settings.auto_profiles)
+		return;
+	std::string wanted;
+	if(const GameProfile *profile = settings.find_profile_for_title(running_title_id_))
+		wanted = profile->name;
+	else
+	{
+		// No profile for this game. One that belongs to another game makes way for the
+		// standard controls; one chosen by hand that belongs to no game stays.
+		const GameProfile *active = settings.find_profile(settings.active_profile);
+		if(!active || active->title_id.empty())
+			return;
+	}
+	use_profile(wanted, true);
+}
+
+void App::toggle_recording()
+{
+	if(!session_ || is_mobile_platform())
+		return;
+	if(session_->recording())
+	{
+		session_->stop_recording();
+		return; // the result is announced when the file is complete
+	}
+	std::string path = next_video_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->start_recording(path, error))
+	{
+		LOGI("Recording to %s", path.c_str());
+		toast("Recording. F10 stops it.");
+	}
+	else
+	{
+		LOGW("Recording failed: %s", error.c_str());
+		toast("The recording couldn't be started (" + error + ")");
+	}
+}
+
+void App::save_replay()
+{
+	if(!session_ || is_mobile_platform())
+		return;
+	if(!session_->replay_enabled())
+	{
+		toast("Instant replay is turned off. Turn it on in the settings, under Video.");
+		return;
+	}
+	std::string path = next_video_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->save_replay(path, error))
+		toast("Saving the last seconds...");
+	else
+	{
+		LOGW("Saving the replay failed: %s", error.c_str());
+		toast("Nothing was saved (" + error + ")");
+	}
+}
+
+void App::on_capture_finished(const StreamRecorder::Finished &file)
+{
+	const char *what = file.replay ? "Replay" : "Recording";
+	if(file.ok)
+	{
+		LOGI("%s saved: %s (%.0f seconds)", what, file.path.c_str(), file.seconds);
+		toast(std::string(what) + " saved to " + file.path);
+	}
+	else
+	{
+		LOGW("%s failed: %s", what, file.path.c_str());
+		toast(file.replay ? "The replay couldn't be saved" : "The recording couldn't be saved");
+	}
+}
+
+void App::begin_connection_test(const ConsoleEntry &console)
+{
+	if(console.address.empty())
+		return;
+	test_.probe.reset();
+	test_.console = console;
+	test_.result = ProbeResult();
+	std::weak_ptr<bool> alive = alive_;
+	// 25 questions, ten a second
+	test_.probe = std::make_unique<HostProbe>(console.address, 25, 100, [this, alive](const ProbeResult &result) {
+		post_to_main([this, alive, result] {
+			if(alive.expired() || !test_.probe)
+				return;
+			test_.result = result;
+			request_redraw();
+		});
+	});
+	open_dialog(Dialog::ConnectionTest);
+}
+
+void App::make_shortcuts(const ConsoleEntry &console)
+{
+	std::string created, error;
+	bool play = create_shortcut("Play on " + console.name, {"--connect", console.name},
+		"Connect to " + console.name + " with Farplay", created, error);
+	bool wake = play && create_shortcut("Wake " + console.name, {"--wake", console.name},
+		"Wake " + console.name + " from rest mode", created, error);
+	if(play && wake)
+		toast("Two shortcuts were made: \"Play on " + console.name + "\" and \"Wake " + console.name + "\"");
+	else
+	{
+		LOGW("Making a shortcut failed: %s", error.c_str());
+		show_message("No shortcut was made", "The shortcut couldn't be written (" + error + ").");
+	}
+}
+
+bool App::run_wake()
+{
+	std::string wanted = to_lower(wake_target_);
+	const RegisteredHost *host = nullptr;
+	for(const auto &h : settings.registered_hosts)
+		if(to_lower(h.nickname) == wanted || (!h.last_address.empty() && h.last_address == wake_target_))
+			host = &h;
+	std::string address;
+	if(host)
+	{
+		address = host->last_address;
+		std::string mac_hex = hex_encode(host->mac.data(), host->mac.size());
+		for(const auto &m : settings.manual_hosts)
+			if(address.empty() && m.mac_hex == mac_hex)
+				address = m.address;
+	}
+	if(!host || address.empty())
+	{
+		std::string text = !host ? "No paired console is called \"" + wake_target_ + "\"."
+			: "It isn't known where \"" + wake_target_ + "\" is on the network. Connect to it once from Farplay first.";
+		std::fprintf(stderr, "%s\n", text.c_str());
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Farplay", text.c_str(), nullptr);
+		return false;
+	}
+	// The signal is one small packet that can get lost: send it a few times
+	bool sent = false;
+	for(int i = 0; i < 3; i++)
+	{
+		if(i > 0)
+			SDL_Delay(250);
+		sent = Discovery::wakeup(address, host->regist_key.data(), host->is_ps5()) || sent;
+	}
+	std::printf("%s %s at %s\n", sent ? "Wake-up signal sent to" : "The wake-up signal couldn't be sent to", host->nickname.c_str(), address.c_str());
+	if(!sent)
+	{
+		std::string text = "The wake-up signal couldn't be sent to " + host->nickname + ". Is this device connected to the network?";
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Farplay", text.c_str(), nullptr);
+	}
+	return sent;
+}
+
+void App::save_stream_screenshot()
+{
+	if(!session_)
+		return;
+	std::string path = next_screenshot_path();
+	std::string error;
+	if(path.empty())
+		error = "no folder to save it in";
+	if(error.empty() && session_->save_screenshot(path, error))
+	{
+		LOGI("Screenshot saved: %s", path.c_str());
+		toast("Screenshot saved to " + path);
+	}
+	else
+	{
+		LOGW("Screenshot failed: %s", error.c_str());
+		toast("The screenshot couldn't be saved (" + error + ")");
+	}
+}
+
+void App::take_screenshot()
+{
+	SDL_Surface *surface = SDL_RenderReadPixels(renderer_, nullptr);
+	if(!surface)
+	{
+		LOGE("Reading the picture back failed: %s", SDL_GetError());
+		return;
+	}
+	if(!SDL_SavePNG(surface, screenshot_path_.c_str()))
+		LOGE("Saving %s failed: %s", screenshot_path_.c_str(), SDL_GetError());
+	SDL_DestroySurface(surface);
+}
+
+// Fills the screens with made-up consoles so they can be looked at without a PlayStation
+void App::setup_demo()
+{
+	auto make_host = [](const char *name, const char *addr, const char *id, bool ps5, ChiakiDiscoveryHostState state, const char *app) {
+		DiscoveredHost h;
+		h.name = name;
+		h.addr = addr;
+		h.id = id;
+		h.ps5 = ps5;
+		h.state = state;
+		h.target = ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
+		h.system_version = ps5 ? "12000004" : "11500000";
+		h.running_app_name = app;
+		std::vector<uint8_t> mac;
+		if(hex_decode(h.id, mac) && mac.size() == 6)
+		{
+			std::copy(mac.begin(), mac.end(), h.mac.begin());
+			h.mac_valid = true;
+		}
+		return h;
+	};
+	if(demo_mode_ == "empty")
+		return;
+	demo_hosts_.push_back(make_host("Living Room PS5", "192.168.1.20", "a1b2c3d4e5f6", true, CHIAKI_DISCOVERY_HOST_STATE_READY, "Astro Bot"));
+	demo_hosts_.push_back(make_host("Bedroom PS5", "192.168.1.31", "a1b2c3d4e5f7", true, CHIAKI_DISCOVERY_HOST_STATE_STANDBY, ""));
+	demo_hosts_.push_back(make_host("Old PS4", "192.168.1.44", "a1b2c3d4e5f8", false, CHIAKI_DISCOVERY_HOST_STATE_READY, ""));
+	for(int i = 0; i < 2; i++)
+	{
+		RegisteredHost r;
+		r.nickname = demo_hosts_[i].name;
+		r.mac = demo_hosts_[i].mac;
+		SDL_strlcpy(r.regist_key.data(), "1a2b3c4d", r.regist_key.size());
+		settings.registered_hosts.push_back(r);
+	}
+	settings.psn_account_id = "AAAAAAAAAAA=";
+	settings.psn_online_id = "demo_player";
+	settings.psn_refresh_token = "demo";
+	psn::Device cabin;
+	cabin.name = "Cabin PS5";
+	cabin.duid = "0000000700410080aabbccddeeff00112233445566778899aabbccddeeff0011";
+	cabin.remoteplay_enabled = true;
+	psn_devices_.push_back(cabin);
+	psn_devices_loaded_ms_ = SDL_GetTicks();
+	consoles_dirty_ = true;
+	refresh_consoles();
+
+	if(demo_mode_ == "settings")
+		screen_ = Screen::Settings;
+	else if(demo_mode_ == "settings-controller")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 2;
+	}
+	else if(demo_mode_ == "settings-touch")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 3;
+	}
+	else if(demo_mode_ == "settings-general")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 5;
+	}
+	else if(demo_mode_ == "settings-profiles" || demo_mode_ == "settings-profiles-empty")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 4;
+		running_title_id_ = "PPSA01325";
+		running_title_name_ = "Astro Bot";
+		if(demo_mode_ == "settings-profiles")
+		{
+			settings.add_profile("Elden Ring", "PPSA04609", "ELDEN RING");
+			settings.swap_sticks = true;
+			settings.add_profile("Left-handed");
+			settings.activate_profile("Elden Ring");
+		}
+	}
+	else if(demo_mode_ == "settings-assist")
+	{
+		screen_ = Screen::Settings;
+		settings_tab_ = 2;
+		settings.gyro_aim = GyroAim::WhileL2;
+		settings.hold_buttons = {(int)PadInput::L2, (int)PadInput::L3};
+		settings.turbo_buttons = {(int)PadInput::Square};
+	}
+	else if(demo_mode_ == "connection-test" || demo_mode_ == "connection-test-fair")
+	{
+		test_.console = consoles_.front();
+		test_.result.sent = 25;
+		test_.result.answered = demo_mode_ == "connection-test" ? 25 : 24;
+		test_.result.average_ms = demo_mode_ == "connection-test" ? 3.2 : 34.0;
+		test_.result.worst_ms = demo_mode_ == "connection-test" ? 7.9 : 96.0;
+		test_.result.jitter_ms = demo_mode_ == "connection-test" ? 1.1 : 14.5;
+		test_.result.finished = true;
+		open_dialog(Dialog::ConnectionTest);
+	}
+	else if(demo_mode_ == "controller-only" || demo_mode_ == "controller-only-touch")
+	{
+		screen_ = Screen::Stream;
+		flow_.console = consoles_.front();
+		demo_controller_only_ = true;
+		if(demo_mode_ == "controller-only-touch")
+		{
+			demo_touch_ = std::make_unique<TouchControls>();
+			demo_touch_->set_visible(true);
+		}
+	}
+	else if(demo_mode_ == "console-keyboard")
+	{
+		SDL_strlcpy(console_keyboard_.text, "Looking for a squad", sizeof(console_keyboard_.text));
+		console_keyboard_.sent = console_keyboard_.text;
+		open_dialog(Dialog::ConsoleKeyboard);
+	}
+	else if(demo_mode_ == "touch-editor-drag")
+		open_touch_editor();
+	else if(demo_mode_ == "touch-editor")
+	{
+		TouchPlacement moved;
+		moved.dx = 0.12f;
+		moved.dy = -0.1f;
+		moved.scale = 1.21f;
+		settings.touch_layout["lstick"] = moved;
+		TouchPlacement hidden;
+		hidden.hidden = true;
+		settings.touch_layout["l3"] = hidden;
+		open_touch_editor();
+		editor_group_ = "lstick";
+	}
+	else if(demo_mode_ == "pair")
+	{
+		pair_ = PairState();
+		pair_.console = consoles_.back();
+		for(const auto &c : consoles_)
+			if(!c.registered && c.discovered)
+				pair_.console = c;
+		SDL_strlcpy(pair_.pin, "1234", sizeof(pair_.pin));
+		open_dialog(Dialog::Pair);
+	}
+	else if(demo_mode_ == "pair-keypad")
+	{
+		ui::g_prefer_onscreen_keys = true;
+		pair_ = PairState();
+		pair_.console = consoles_.front();
+		SDL_strlcpy(pair_.pin, "1234", sizeof(pair_.pin));
+		open_dialog(Dialog::Pair);
+	}
+	else if(demo_mode_ == "psn")
+	{
+		settings.psn_account_id.clear();
+		psn_begin_sign_in();
+	}
+	else if(demo_mode_ == "console")
+	{
+		menu_console_ = consoles_.front();
+		open_dialog(Dialog::ConsoleMenu);
+	}
+	else if(demo_mode_ == "connecting")
+	{
+		flow_.console = consoles_.front();
+		flow_.phase = ConnectPhase::WaitingAfterWake;
+		flow_.phase_started_ms = flow_.last_wake_ms = SDL_GetTicks();
+		flow_.status = "Waking up " + flow_.console.name + "...";
+		screen_ = Screen::Connecting;
+	}
+	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable"
+		|| demo_mode_ == "stream-recording" || demo_mode_ == "stream-sharp" || demo_mode_ == "stream-menu-full")
+	{
+		if(demo_mode_ == "stream-sharp")
+			video_->set_sharpen(100);
+		// A test picture in place of the console's video
+		AVFrame *frame = av_frame_alloc();
+		frame->format = AV_PIX_FMT_YUV420P;
+		frame->width = 1920;
+		frame->height = 1080;
+		if(av_frame_get_buffer(frame, 0) == 0)
+		{
+			for(int y = 0; y < frame->height; y++)
+				for(int x = 0; x < frame->width; x++)
+					frame->data[0][y * frame->linesize[0] + x] = (uint8_t)(40 + (x * 120 / frame->width) + (((x / 120) + (y / 120)) % 2) * 30);
+			for(int y = 0; y < frame->height / 2; y++)
+			{
+				for(int x = 0; x < frame->width / 2; x++)
+				{
+					frame->data[1][y * frame->linesize[1] + x] = (uint8_t)(110 + y * 60 / (frame->height / 2));
+					frame->data[2][y * frame->linesize[2] + x] = (uint8_t)(100 + x * 50 / (frame->width / 2));
+				}
+			}
+			video_->upload(frame);
+		}
+		av_frame_free(&frame);
+		screen_ = Screen::Stream;
+		settings.show_stats = demo_mode_ == "stream" || demo_mode_ == "stream-touch";
+		stream_menu_open_ = demo_mode_ == "stream-menu" || demo_mode_ == "stream-menu-full";
+		demo_recording_ = demo_mode_ == "stream-recording";
+		if(demo_mode_ == "stream-menu-full")
+		{
+			settings.replay_seconds = 30;
+			settings.add_profile("Elden Ring", "PPSA04609", "ELDEN RING");
+		}
+		if(demo_mode_ == "stream-touch")
+		{
+			demo_touch_ = std::make_unique<TouchControls>();
+			demo_touch_->set_visible(true);
+		}
+	}
+}
+
+} // namespace fp

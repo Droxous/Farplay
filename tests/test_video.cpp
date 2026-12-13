@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+// Feeds the decoder a stream made on the spot and draws the result. Needs an H.264 / HEVC
+// encoder in the FFmpeg the tests are linked against; without one the tests skip themselves.
+
+#include "test.h"
+
+#include "screenshot.h"
+#include "util.h"
+#include "video_decoder.h"
+#include "video_renderer.h"
+
+#include <SDL3/SDL.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/frame.h>
+#include <libavutil/opt.h>
+}
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace fp;
+
+namespace {
+
+const int kWidth = 640;
+const int kHeight = 360;
+
+// A flat colour per frame: easy to recognise after lossy coding
+void fill_frame(AVFrame *frame, int index)
+{
+	uint8_t y = (uint8_t)(60 + index * 12);
+	for(int row = 0; row < frame->height; row++)
+		std::memset(frame->data[0] + row * frame->linesize[0], y, (size_t)frame->width);
+	for(int row = 0; row < frame->height / 2; row++)
+	{
+		std::memset(frame->data[1] + row * frame->linesize[1], 100, (size_t)frame->width / 2);
+		std::memset(frame->data[2] + row * frame->linesize[2], 180, (size_t)frame->width / 2);
+	}
+}
+
+// Encodes `count` frames, one access unit per returned packet. Empty if there is no encoder.
+// With separate_header the parameter sets come first as a sample of their own and the
+// pictures carry none, which is how a console sends its stream.
+std::vector<std::vector<uint8_t>> encode_stream(AVCodecID id, int count, bool separate_header = false)
+{
+	std::vector<std::vector<uint8_t>> out;
+	// Only the software encoders: what a platform's hardware encoder produces varies too much
+	const AVCodec *codec = avcodec_find_encoder_by_name(id == AV_CODEC_ID_HEVC ? "libx265" : "libx264");
+	if(!codec)
+		return out;
+	AVCodecContext *ctx = avcodec_alloc_context3(codec);
+	ctx->width = kWidth;
+	ctx->height = kHeight;
+	ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+	ctx->time_base = AVRational{1, 60};
+	ctx->framerate = AVRational{60, 1};
+	ctx->gop_size = 600;
+	ctx->max_b_frames = 0;
+	ctx->bit_rate = 2000000;
+	av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+	av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+	if(id == AV_CODEC_ID_HEVC)
+		av_opt_set(ctx->priv_data, "x265-params", "log-level=error", 0);
+	if(separate_header)
+		ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+	if(avcodec_open2(ctx, codec, nullptr) < 0)
+	{
+		avcodec_free_context(&ctx);
+		return out;
+	}
+	if(separate_header)
+	{
+		if(!ctx->extradata || ctx->extradata_size < 8)
+		{
+			avcodec_free_context(&ctx);
+			return out;
+		}
+		out.emplace_back(ctx->extradata, ctx->extradata + ctx->extradata_size);
+	}
+	AVFrame *frame = av_frame_alloc();
+	frame->format = AV_PIX_FMT_YUV420P;
+	frame->width = kWidth;
+	frame->height = kHeight;
+	av_frame_get_buffer(frame, 0);
+	AVPacket *packet = av_packet_alloc();
+	for(int i = 0; i <= count; i++)
+	{
+		if(i < count)
+		{
+			av_frame_make_writable(frame);
+			fill_frame(frame, i);
+			frame->pts = i;
+			avcodec_send_frame(ctx, frame);
+		}
+		else
+			avcodec_send_frame(ctx, nullptr);
+		while(avcodec_receive_packet(ctx, packet) == 0)
+		{
+			out.emplace_back(packet->data, packet->data + packet->size);
+			av_packet_unref(packet);
+		}
+	}
+	av_packet_free(&packet);
+	av_frame_free(&frame);
+	avcodec_free_context(&ctx);
+	return out;
+}
+
+void run_codec(AVCodecID id, ChiakiCodec chiaki_codec, const char *name)
+{
+	const int count = 12;
+	auto stream = encode_stream(id, count);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software %s encoder\n", name);
+		return;
+	}
+	CHECK_EQ(stream.size(), (size_t)count);
+
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = chiaki_codec;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	if(!error.empty())
+		std::printf("    %s\n", error.c_str());
+	int callbacks = 0;
+	decoder.set_frame_callback([&callbacks] { callbacks++; });
+	CHECK(!decoder.using_hardware());
+	CHECK(decoder.description().find("software") != std::string::npos);
+
+	SDL_Surface *target = SDL_CreateSurface(kWidth, kHeight, SDL_PIXELFORMAT_XRGB8888);
+	SDL_Renderer *sdl_renderer = target ? SDL_CreateSoftwareRenderer(target) : nullptr;
+	CHECK(sdl_renderer != nullptr);
+	if(!sdl_renderer)
+	{
+		std::printf("    %s\n", SDL_GetError());
+		return;
+	}
+	{
+		VideoRenderer renderer(sdl_renderer);
+		CHECK(!renderer.has_frame());
+
+		int pictures = 0;
+		int last_luma = -1;
+		for(size_t i = 0; i < stream.size(); i++)
+		{
+			// The streaming thread hands over one access unit at a time
+			CHECK(decoder.push_sample(stream[i].data(), stream[i].size()));
+			AVFrame *frame = decoder.take_frame();
+			if(!frame)
+				continue;
+			pictures++;
+			CHECK_EQ(frame->width, kWidth);
+			CHECK_EQ(frame->height, kHeight);
+			int luma = frame->data[0][frame->linesize[0] * (kHeight / 2) + kWidth / 2];
+			// A low-delay decoder returns each picture right after its data: no reordering, no lag
+			CHECK_NEAR(luma, 60 + (int)i * 12, 6);
+			CHECK(luma > last_luma);
+			last_luma = luma;
+			CHECK(renderer.upload(frame));
+			av_frame_free(&frame);
+		}
+		CHECK_EQ(pictures, count);
+		CHECK_EQ(callbacks, count);
+		CHECK(decoder.take_frame() == nullptr);
+		VideoDecoder::Stats stats = decoder.stats();
+		CHECK_EQ(stats.frames_decoded, (uint64_t)count);
+		CHECK_EQ(stats.decode_errors, (uint64_t)0);
+
+		// Draw the last picture and look at what landed on the "screen"
+		CHECK(renderer.has_frame());
+		CHECK_EQ(renderer.width(), kWidth);
+		SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 255);
+		SDL_RenderClear(sdl_renderer);
+		SDL_FRect area{0, 0, (float)kWidth, (float)kHeight};
+		renderer.draw(area, AspectMode::Fit);
+		SDL_RenderPresent(sdl_renderer);
+		Uint8 r = 0, g = 0, b = 0, a = 0;
+		CHECK(SDL_ReadSurfacePixel(target, kWidth / 2, kHeight / 2, &r, &g, &b, &a));
+		// Y=192, Cb=100, Cr=180 in limited-range BT.709 is a strong pink: about (238, 160, 143)
+		CHECK_NEAR(r, 238, 25);
+		CHECK_NEAR(g, 160, 25);
+		CHECK_NEAR(b, 143, 25);
+
+		// Garbage in the stream is reported, survived, and the next key frame recovers
+		std::vector<uint8_t> garbage(2000, 0x5a);
+		decoder.push_sample(garbage.data(), garbage.size());
+		AVFrame *junk = decoder.take_frame();
+		av_frame_free(&junk);
+		CHECK(decoder.push_sample(stream[0].data(), stream[0].size()));
+		AVFrame *again = decoder.take_frame();
+		CHECK(again != nullptr);
+		av_frame_free(&again);
+	}
+	SDL_DestroyRenderer(sdl_renderer);
+	SDL_DestroySurface(target);
+	decoder.shutdown();
+}
+
+} // namespace
+
+// For the recording tests
+std::vector<std::vector<uint8_t>> encode_test_stream(bool hevc, int count, bool separate_header)
+{
+	return encode_stream(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264, count, separate_header);
+}
+
+TEST(decode_and_draw_h264)
+{
+	run_codec(AV_CODEC_ID_H264, CHIAKI_CODEC_H264, "H.264");
+}
+
+TEST(decode_and_draw_hevc)
+{
+	run_codec(AV_CODEC_ID_HEVC, CHIAKI_CODEC_H265, "HEVC");
+}
+
+void run_separate_header(AVCodecID id, ChiakiCodec chiaki_codec, const char *name)
+{
+	const int count = 6;
+	auto stream = encode_stream(id, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software %s encoder\n", name);
+		return;
+	}
+	CHECK_EQ(stream.size(), (size_t)count + 1);
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = chiaki_codec;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	// The header alone is accepted and gives no picture
+	CHECK(decoder.push_sample(stream[0].data(), stream[0].size()));
+	CHECK(decoder.take_frame() == nullptr);
+	int pictures = 0;
+	for(size_t i = 1; i < stream.size(); i++)
+	{
+		CHECK(decoder.push_sample(stream[i].data(), stream[i].size()));
+		AVFrame *frame = decoder.take_frame();
+		if(!frame)
+			continue;
+		pictures++;
+		int luma = frame->data[0][frame->linesize[0] * (kHeight / 2) + kWidth / 2];
+		CHECK_NEAR(luma, 60 + (int)(i - 1) * 12, 6);
+		av_frame_free(&frame);
+	}
+	CHECK_EQ(pictures, count);
+	CHECK_EQ(decoder.stats().decode_errors, (uint64_t)0);
+
+	// A new decoder that never saw the header can't show these pictures: the reason the
+	// header is kept and replayed when the decoder has to be replaced mid-stream
+	VideoDecoder fresh;
+	CHECK(fresh.init(config, error));
+	fresh.push_sample(stream[1].data(), stream[1].size());
+	AVFrame *none = fresh.take_frame();
+	CHECK(none == nullptr);
+	av_frame_free(&none);
+	CHECK(fresh.push_sample(stream[0].data(), stream[0].size()));
+	CHECK(fresh.push_sample(stream[1].data(), stream[1].size()));
+	AVFrame *now = fresh.take_frame();
+	CHECK(now != nullptr);
+	av_frame_free(&now);
+}
+
+TEST(decode_with_separate_header_h264)
+{
+	run_separate_header(AV_CODEC_ID_H264, CHIAKI_CODEC_H264, "H.264");
+}
+
+TEST(decode_with_separate_header_hevc)
+{
+	run_separate_header(AV_CODEC_ID_HEVC, CHIAKI_CODEC_H265, "HEVC");
+}
+
+TEST(decoder_collects_late_pictures)
+{
+	// Some hardware decoders finish a picture a little after its data went in. Then the
+	// picture is asked for again when the renderer comes for it. With a decoder that
+	// answers straight away that must change nothing: every picture once, none twice.
+	const int count = 6;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.set_collect_on_take(true);
+	CHECK(decoder.take_frame() == nullptr);
+	int pictures = 0;
+	for(const auto &sample : stream)
+	{
+		std::vector<uint8_t> copy = sample;
+		CHECK(decoder.push_sample(copy.data(), copy.size()));
+		AVFrame *frame = decoder.take_frame();
+		CHECK(frame != nullptr);
+		if(frame)
+		{
+			pictures++;
+			av_frame_free(&frame);
+		}
+		CHECK(decoder.take_frame() == nullptr);
+	}
+	CHECK_EQ(pictures, count);
+	CHECK_EQ(decoder.stats().frames_decoded, (uint64_t)count);
+	CHECK_EQ(decoder.stats().decode_errors, (uint64_t)0);
+	decoder.shutdown();
+	// Asking a decoder that is shut down is harmless too
+	decoder.set_collect_on_take(true);
+	CHECK(decoder.take_frame() == nullptr);
+}
+
+TEST(screenshot_png)
+{
+	// Left half white, right half black, a red bar along the top (BT.709, video range)
+	const int w = 64, h = 48;
+	AVFrame *frame = av_frame_alloc();
+	frame->format = AV_PIX_FMT_YUV420P;
+	frame->width = w;
+	frame->height = h;
+	frame->colorspace = AVCOL_SPC_BT709;
+	frame->color_range = AVCOL_RANGE_MPEG;
+	CHECK(av_frame_get_buffer(frame, 0) == 0);
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			frame->data[0][y * frame->linesize[0] + x] = y < 16 ? 63 : (x < w / 2 ? 235 : 16);
+	for(int y = 0; y < h / 2; y++)
+		for(int x = 0; x < w / 2; x++)
+		{
+			frame->data[1][y * frame->linesize[1] + x] = y < 8 ? 102 : 128;
+			frame->data[2][y * frame->linesize[2] + x] = y < 8 ? 240 : 128;
+		}
+
+	std::string path = pref_path() + "screenshot-test.png";
+	std::string error;
+	CHECK(save_frame_png(frame, path, error));
+	if(!error.empty())
+		std::printf("    %s\n", error.c_str());
+	SDL_Surface *loaded = SDL_LoadPNG(path.c_str());
+	CHECK(loaded != nullptr);
+	if(loaded)
+	{
+		CHECK_EQ(loaded->w, w);
+		CHECK_EQ(loaded->h, h);
+		auto pixel = [&](int x, int y, int &r, int &g, int &b) {
+			Uint8 r8 = 0, g8 = 0, b8 = 0, a8 = 0;
+			CHECK(SDL_ReadSurfacePixel(loaded, x, y, &r8, &g8, &b8, &a8));
+			r = r8;
+			g = g8;
+			b = b8;
+		};
+		int r, g, b;
+		pixel(8, 40, r, g, b); // white
+		CHECK(r > 248 && g > 248 && b > 248);
+		pixel(56, 40, r, g, b); // black
+		CHECK(r < 8 && g < 8 && b < 8);
+		pixel(32, 4, r, g, b); // red
+		CHECK(r > 240 && g < 16 && b < 16);
+		SDL_DestroySurface(loaded);
+	}
+	SDL_RemovePath(path.c_str());
+
+	// Nothing to save, or nowhere to save it: an error, not a crash
+	error.clear();
+	CHECK(!save_frame_png(nullptr, path, error));
+	CHECK(!error.empty());
+	error.clear();
+	CHECK(!save_frame_png(frame, pref_path() + "no-such-folder/x/y.png", error));
+	CHECK(!error.empty());
+	av_frame_free(&frame);
+
+	// The name for the next one is in a folder that exists, and is not taken
+	std::string next = next_screenshot_path();
+	CHECK(!next.empty());
+	if(!next.empty())
+	{
+		CHECK(next.size() > 4 && next.compare(next.size() - 4, 4, ".png") == 0);
+		CHECK(!SDL_GetPathInfo(next.c_str(), nullptr));
+		std::string dir = next.substr(0, next.find_last_of("/\\"));
+		SDL_PathInfo info;
+		CHECK(SDL_GetPathInfo(dir.c_str(), &info) && info.type == SDL_PATHTYPE_DIRECTORY);
+	}
+}
+
+TEST(decoder_falls_back_from_hardware)
+{
+	// Whatever this machine has, asking for hardware decoding must end with a working decoder
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H265;
+	config.hardware = true;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	CHECK(!decoder.description().empty());
+	decoder.shutdown();
+	// And shutting down twice, or never starting, is harmless
+	decoder.shutdown();
+	VideoDecoder unused;
+	CHECK(unused.take_frame() == nullptr);
+}

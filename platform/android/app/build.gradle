@@ -1,0 +1,155 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The native side (SDL, the streaming core and the app) is built by the
+// CMakeLists.txt at the top of the repository. Its dependencies come from vcpkg:
+//
+//   ANDROID_NDK_HOME  the NDK, used for the dependencies and for the app alike
+//   VCPKG_ROOT        a vcpkg checkout (or pass -PvcpkgRoot=<dir>)
+
+def repoRoot = rootProject.projectDir.parentFile.parentFile
+def cmakeLists = new File(repoRoot, 'CMakeLists.txt')
+
+// SDL's Java half has to match its native half, so both come from one checkout of
+// the release the CMake build names
+def sdlTagMatch = (cmakeLists.text =~ /GIT_TAG\s+(release-[0-9.]+)/)
+if (!sdlTagMatch.find()) {
+    throw new GradleException("Could not find SDL's release tag in ${cmakeLists}")
+}
+def sdlTag = sdlTagMatch.group(1)
+def sdlDir = new File(rootProject.projectDir, ".sdl/${sdlTag}")
+
+def appVersionMatch = (cmakeLists.text =~ /project\(Farplay VERSION ([0-9.]+)/)
+def appVersion = appVersionMatch.find() ? appVersionMatch.group(1) : '0.0.0'
+
+def ndkHome = System.getenv('ANDROID_NDK_HOME')
+def vcpkgRoot = project.findProperty('vcpkgRoot') ?: System.getenv('VCPKG_ROOT')
+if (!ndkHome || !new File(ndkHome, 'build/cmake/android.toolchain.cmake').isFile()) {
+    throw new GradleException('Set ANDROID_NDK_HOME to an Android NDK (r27 or newer).')
+}
+// Gradle insists that the version it is told matches the NDK it is pointed at
+def ndkProperties = new Properties()
+new File(ndkHome, 'source.properties').withInputStream { ndkProperties.load(it) }
+def ndkRevision = ndkProperties.getProperty('Pkg.Revision')
+if (!vcpkgRoot || !new File(vcpkgRoot.toString(), 'scripts/buildsystems/vcpkg.cmake').isFile()) {
+    throw new GradleException('Set VCPKG_ROOT (or -PvcpkgRoot=...) to a bootstrapped vcpkg checkout.')
+}
+
+android {
+    namespace = 'io.github.farplay'
+    compileSdk = 35
+    ndkPath = ndkHome
+    ndkVersion = ndkRevision
+
+    defaultConfig {
+        applicationId = 'io.github.farplay'
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 1
+        versionName = appVersion
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                targets 'farplay', 'SDL3-shared'
+                arguments "-DCMAKE_TOOLCHAIN_FILE=${vcpkgRoot}/scripts/buildsystems/vcpkg.cmake",
+                        "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${ndkHome}/build/cmake/android.toolchain.cmake",
+                        '-DVCPKG_TARGET_TRIPLET=arm64-android',
+                        "-DVCPKG_OVERLAY_TRIPLETS=${repoRoot}/cmake/triplets",
+                        "-DVCPKG_INSTALLED_DIR=${rootProject.projectDir}/.vcpkg_installed",
+                        "-DFETCHCONTENT_SOURCE_DIR_SDL3=${sdlDir}",
+                        '-DANDROID_PLATFORM=android-28',
+                        '-DANDROID_STL=c++_shared',
+                        '-DFARPLAY_BUILD_TESTS=OFF'
+            }
+        }
+    }
+
+    signingConfigs {
+        // Builds for your own devices are signed with the key kept in this repository.
+        // It is public on purpose: every build, from any machine or from CI, then
+        // installs over the previous one and keeps its settings and paired consoles.
+        // Pass -PfarplayKeystore=... (with the three properties below) to use a private key.
+        sideload {
+            def store = project.findProperty('farplayKeystore')
+            if (store) {
+                storeFile = file(store)
+                storePassword = project.findProperty('farplayKeystorePassword')
+                keyAlias = project.findProperty('farplayKeyAlias')
+                keyPassword = project.findProperty('farplayKeyPassword')
+            } else {
+                storeFile = new File(rootProject.projectDir, 'sideload.keystore')
+                storePassword = 'android'
+                keyAlias = 'farplay'
+                keyPassword = 'android'
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig = signingConfigs.sideload
+            externalNativeBuild {
+                cmake {
+                    // Streaming needs optimised native code even in debuggable builds
+                    arguments '-DCMAKE_BUILD_TYPE=RelWithDebInfo'
+                }
+            }
+        }
+        release {
+            minifyEnabled = false
+            signingConfig = signingConfigs.sideload
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = cmakeLists
+            version = '3.24.0+'
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += new File(sdlDir, 'android-project/app/src/main/java')
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    packaging {
+        jniLibs {
+            // Keep libraries uncompressed and page-aligned inside the APK
+            useLegacyPackaging = false
+        }
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+}
+
+def fetchSdl = tasks.register('fetchSdl') {
+    description = "Checks out SDL ${sdlTag} for its Java sources and the native build"
+    outputs.dir(sdlDir)
+    onlyIf { !new File(sdlDir, 'CMakeLists.txt').isFile() }
+    doLast {
+        delete sdlDir
+        sdlDir.parentFile.mkdirs()
+        exec {
+            commandLine 'git', '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1', '--branch', sdlTag,
+                    'https://github.com/libsdl-org/SDL.git', sdlDir.absolutePath
+        }
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn fetchSdl
+}

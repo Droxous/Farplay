@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "app.h"
+#include "log.h"
+#include "shortcuts.h"
+#include "ui.h"
+#include "util.h"
+
+#include <algorithm>
+#include <cstring>
+
+#ifndef FARPLAY_VERSION
+#define FARPLAY_VERSION "dev"
+#endif
+
+namespace fp {
+
+using namespace ui;
+
+namespace {
+
+// Two buttons at the bottom of a dialog: a quiet one on the left, the main one on the right.
+// Returns 1 for the left, 2 for the right, 0 for neither.
+int dialog_buttons(const char *left, const char *right, bool right_enabled = true, bool danger = false)
+{
+	ImGui::Dummy(ImVec2(0, dp(6)));
+	float avail = ImGui::GetContentRegionAvail().x;
+	float gap = ImGui::GetStyle().ItemSpacing.x;
+	float w = right ? (avail - gap) * 0.5f : avail;
+	int result = 0;
+	if(left)
+	{
+		if(ui::button(left, ImVec2(w, dp(44))))
+			result = 1;
+		if(right)
+			ImGui::SameLine();
+	}
+	if(right)
+	{
+		ImGui::BeginDisabled(!right_enabled);
+		bool pressed = danger ? danger_button(right, ImVec2(w, dp(44))) : primary_button(right, ImVec2(w, dp(44)));
+		ImGui::EndDisabled();
+		if(pressed)
+			result = 2;
+	}
+	return result;
+}
+
+void numbered_step(int number, const char *text)
+{
+	char label[8];
+	SDL_snprintf(label, sizeof(label), "%d", number);
+	ImVec2 pos = ImGui::GetCursorScreenPos();
+	float r = dp(11);
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	dl->AddCircleFilled(ImVec2(pos.x + r, pos.y + r), r, u32(col::surface_top));
+	ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 0.8f);
+	ImVec2 ts = ImGui::CalcTextSize(label);
+	dl->AddText(ImVec2(pos.x + r - ts.x * 0.5f, pos.y + r - ts.y * 0.5f), u32(col::text), label);
+	ImGui::PopFont();
+	ImGui::SetCursorScreenPos(ImVec2(pos.x + r * 2 + dp(10), pos.y + dp(1)));
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextUnformatted(text);
+	ImGui::PopTextWrapPos();
+	ImGui::Dummy(ImVec2(0, dp(1)));
+}
+
+void error_text(const std::string &text)
+{
+	if(text.empty())
+		return;
+	text_colored_wrapped(col::bad, text.c_str());
+}
+
+} // namespace
+
+bool App::dialog_cancel_pressed() const
+{
+	if(dialog_just_opened_)
+		return false;
+	if(ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_AppBack, false))
+		return true;
+	// Circle on a controller, unless it is needed to leave a text field
+	return ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ImGui::IsAnyItemActive();
+}
+
+void App::end_dialog(Dialog shown)
+{
+	if(dialog_ != shown)
+		ImGui::CloseCurrentPopup();
+	else
+		dialog_just_opened_ = false;
+	ui::end_dialog();
+}
+
+void App::draw_dialogs()
+{
+	if(dialog_ == Dialog::None && drawn_dialog_ != Dialog::None)
+		close_all_popups();
+	drawn_dialog_ = dialog_;
+	switch(dialog_)
+	{
+		case Dialog::PsnLogin:
+			draw_psn_login_dialog();
+			break;
+		case Dialog::Pair:
+			draw_pair_dialog();
+			break;
+		case Dialog::ManualHost:
+			draw_manual_host_dialog();
+			break;
+		case Dialog::ConsoleMenu:
+			draw_console_menu_dialog();
+			break;
+		case Dialog::LoginPin:
+			draw_login_pin_dialog();
+			break;
+		case Dialog::ConsoleKeyboard:
+			draw_console_keyboard_dialog();
+			break;
+		case Dialog::ConnectionTest:
+			draw_connection_test_dialog();
+			break;
+		case Dialog::Message:
+			draw_message_dialog();
+			break;
+		case Dialog::Confirm:
+			draw_confirm_dialog();
+			break;
+		case Dialog::Log:
+			draw_log_dialog();
+			break;
+		case Dialog::About:
+			draw_about_dialog();
+			break;
+		case Dialog::None:
+			break;
+	}
+}
+
+void App::draw_psn_login_dialog()
+{
+	if(!begin_dialog("Sign in to PlayStation Network", 560))
+		return;
+	numbered_step(1, "Open the sign-in page and sign in with your PlayStation account.");
+	numbered_step(2, "You end up on an almost empty page that only says \"redirect\". Copy its address from the browser's address bar.");
+	numbered_step(3, "Come back here. The address is picked up from the clipboard, or you can paste it below.");
+	ImGui::Dummy(ImVec2(0, dp(2)));
+
+	float avail = ImGui::GetContentRegionAvail().x;
+	float gap = ImGui::GetStyle().ItemSpacing.x;
+	float half = (avail - gap) * 0.5f;
+	ImGui::BeginDisabled(psn_login_.busy);
+	if(primary_button("Open sign-in page", ImVec2(half, dp(44))))
+	{
+		if(!SDL_OpenURL(psn_login_.url.c_str()))
+		{
+			SDL_SetClipboardText(psn_login_.url.c_str());
+			psn_login_.error = "The browser couldn't be opened. The link is on the clipboard instead: paste it into a browser.";
+		}
+		psn_login_.opened_browser = true;
+	}
+	if(dialog_just_opened_)
+		ImGui::SetItemDefaultFocus();
+	ImGui::SameLine();
+	if(ui::button("Copy link instead", ImVec2(half, dp(44))))
+	{
+		SDL_SetClipboardText(psn_login_.url.c_str());
+		toast("Link copied");
+	}
+
+	ImGui::Dummy(ImVec2(0, dp(2)));
+	text_dim("Address of the redirect page");
+	float paste_w = dp(88);
+	ImGui::SetNextItemWidth(avail - paste_w - gap);
+	bool enter = ImGui::InputTextWithHint("##redirect", "https://remoteplay.dl.playstation.net/remoteplay/redirect?code=...",
+		psn_login_.redirect, sizeof(psn_login_.redirect), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+	ImGui::SameLine();
+	if(ui::button("Paste", ImVec2(paste_w, 0)))
+	{
+		if(char *clip = SDL_GetClipboardText())
+		{
+			SDL_strlcpy(psn_login_.redirect, trim(clip).c_str(), sizeof(psn_login_.redirect));
+			SDL_free(clip);
+			psn_login_.error.clear();
+		}
+	}
+	ImGui::EndDisabled();
+
+	if(psn_login_.busy)
+	{
+		spinner(dp(10));
+		ImGui::SameLine();
+		text_dim("Signing in...");
+	}
+	error_text(psn_login_.error);
+
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+	text_dim_wrapped("Your password is only ever typed into Sony's own website. Farplay keeps the resulting sign-in on this device and uses it "
+		"to pair with your consoles and to reach them over the internet.");
+	ImGui::PopFont();
+
+	bool has_text = psn_login_.redirect[0] != 0;
+	int pressed = dialog_buttons("Cancel", "Sign in", has_text && !psn_login_.busy);
+	if(pressed == 2 || (enter && has_text))
+		psn_finish_sign_in(psn_login_.redirect);
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		after_psn_login_ = nullptr;
+		close_dialog();
+	}
+	end_dialog(Dialog::PsnLogin);
+}
+
+void App::draw_pair_dialog()
+{
+	std::string title_text = "Pair with " + pair_.console.name;
+	// The popup's identity must not change with the name
+	title_text += "###pair";
+	if(!begin_dialog(title_text.c_str(), 520))
+		return;
+
+	bool have_account = settings.psn_signed_in();
+	bool first = dialog_just_opened_;
+	if(!have_account)
+	{
+		text_dim_wrapped("Pairing needs the ID of the PlayStation Network account that is signed in on the console. Signing in fills it in.");
+		if(primary_button("Sign in to PlayStation Network", ImVec2(-FLT_MIN, dp(44))))
+		{
+			ConsoleEntry console = pair_.console;
+			after_psn_login_ = [this, console] { begin_pairing(console); };
+			psn_begin_sign_in();
+		}
+		if(first)
+			ImGui::SetItemDefaultFocus();
+		text_dim("Or type the account ID (base64)");
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		ImGui::InputTextWithHint("##account", "e.g. AbCdEfGhIjk=", pair_.account_id, sizeof(pair_.account_id), ImGuiInputTextFlags_CharsNoBlank);
+		ImGui::Separator();
+	}
+
+	if(pair_.console.ps5)
+		text_dim_wrapped("On the PS5, open Settings > System > Remote Play > Link Device and enter the 8 digits shown there.");
+	else
+		text_dim_wrapped("On the PS4, open Settings > Remote Play Connection Settings > Add Device and enter the 8 digits shown there.");
+
+	ImGui::BeginDisabled(pair_.busy);
+	bool confirmed = pin_entry("pin", pair_.pin, sizeof(pair_.pin), 8, first && have_account);
+	ImGui::EndDisabled();
+
+	if(!g_prefer_onscreen_keys)
+	{
+		ImGui::Dummy(ImVec2(0, dp(2)));
+		text_dim_wrapped("Login passcode of your user on the console, if it has one (optional, 4 digits)");
+		ImGui::SetNextItemWidth(dp(140));
+		ImGui::BeginDisabled(pair_.busy);
+		ImGui::InputText("##loginpin", pair_.login_pin, 5, ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_Password);
+		ImGui::EndDisabled();
+	}
+
+	if(pair_.busy)
+	{
+		spinner(dp(10));
+		ImGui::SameLine();
+		text_dim("Pairing...");
+	}
+	error_text(pair_.error);
+
+	bool complete = strlen(pair_.pin) == 8 && (have_account || pair_.account_id[0]);
+	int pressed = dialog_buttons("Cancel", "Pair", complete && !pair_.busy);
+	if(pressed == 2 || (confirmed && complete && !pair_.busy))
+		start_pairing();
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		if(registration_ && pair_.busy)
+			registration_->cancel();
+		pair_.busy = false;
+		close_dialog();
+	}
+	end_dialog(Dialog::Pair);
+}
+
+void App::draw_manual_host_dialog()
+{
+	if(!begin_dialog("Add a console by address", 500))
+		return;
+	text_dim_wrapped("For a console that isn't found by itself: on another part of your network, behind a VPN, or reached through forwarded ports.");
+	ImGui::SetNextItemWidth(-FLT_MIN);
+	if(dialog_just_opened_)
+		ImGui::SetKeyboardFocusHere();
+	bool enter = ImGui::InputTextWithHint("##address", "IP address or host name", manual_.address, sizeof(manual_.address),
+		ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsNoBlank);
+
+	if(!settings.registered_hosts.empty())
+	{
+		ImGui::Dummy(ImVec2(0, dp(2)));
+		text_dim("Which console is it?");
+		const char *preview = manual_.registered_index >= 0 && manual_.registered_index < (int)settings.registered_hosts.size()
+			? settings.registered_hosts[manual_.registered_index].nickname.c_str() : "Find out automatically";
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if(ImGui::BeginCombo("##which", preview))
+		{
+			if(ImGui::Selectable("Find out automatically", manual_.registered_index < 0))
+				manual_.registered_index = -1;
+			for(int i = 0; i < (int)settings.registered_hosts.size(); i++)
+			{
+				ImGui::PushID(i);
+				if(ImGui::Selectable(settings.registered_hosts[i].nickname.c_str(), manual_.registered_index == i))
+					manual_.registered_index = i;
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+		text_dim_wrapped("Only needed when the console can't answer at that address before a connection is made, as with some port forwards.");
+		ImGui::PopFont();
+	}
+	error_text(manual_.error);
+
+	std::string address = trim(manual_.address);
+	int pressed = dialog_buttons("Cancel", "Add", !address.empty());
+	if((pressed == 2 || enter) && !address.empty())
+	{
+		bool exists = std::any_of(settings.manual_hosts.begin(), settings.manual_hosts.end(),
+			[&](const ManualHost &m) { return to_lower(m.address) == to_lower(address); });
+		if(exists)
+			manual_.error = "That address is already in the list.";
+		else
+		{
+			ManualHost m;
+			m.address = address;
+			if(manual_.registered_index >= 0 && manual_.registered_index < (int)settings.registered_hosts.size())
+			{
+				const auto &mac = settings.registered_hosts[manual_.registered_index].mac;
+				m.mac_hex = hex_encode(mac.data(), mac.size());
+			}
+			settings.manual_hosts.push_back(m);
+			save_settings();
+			update_discovery_hosts();
+			consoles_dirty_ = true;
+			close_dialog();
+			toast("Added " + address);
+		}
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+		close_dialog();
+	end_dialog(Dialog::ManualHost);
+}
+
+void App::draw_console_menu_dialog()
+{
+	// Follow the console as its state changes while the dialog is open
+	if(ConsoleEntry *current = find_console(menu_console_.key()))
+		menu_console_ = *current;
+	const ConsoleEntry console = menu_console_;
+	std::string title_text = console.name + "###console";
+	if(!begin_dialog(title_text.c_str(), 500))
+		return;
+	RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.9f);
+	if(ImGui::BeginTable("details", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
+	{
+		auto line = [](const char *label, const std::string &value) {
+			if(value.empty())
+				return;
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			text_dim(label);
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(value.c_str());
+		};
+		line("Type", console.ps5 ? "PlayStation 5" : "PlayStation 4");
+		line("State", console.ready() ? "On" : console.standby() ? "Rest mode" : console.remote_only() ? "Reachable over the internet" : "Not found on this network");
+		line("Address", console.discovered ? console.host.addr : console.manual_address);
+		if(console.has_mac)
+			line("MAC address", format_mac(console.mac.data()));
+		if(console.discovered && console.host.system_version.size() >= 4)
+		{
+			// "12000004" -> 12.00
+			const std::string &v = console.host.system_version;
+			std::string major = v.substr(0, 2), minor = v.substr(2, 2);
+			if(major[0] == '0')
+				major.erase(0, 1);
+			line("System software", major + "." + minor);
+		}
+		line("Running", console.host.running_app_name);
+		line("Paired", console.registered ? "Yes" : "No");
+		ImGui::EndTable();
+	}
+	ImGui::PopFont();
+	ImGui::Dummy(ImVec2(0, dp(2)));
+
+	ImVec2 wide(-FLT_MIN, dp(42));
+	bool busy = session_ != nullptr || flow_.phase != ConnectPhase::Idle;
+	bool first = dialog_just_opened_;
+	auto focus_first = [&first] {
+		if(first)
+			ImGui::SetItemDefaultFocus();
+		first = false;
+	};
+	if(console.registered && !console.address.empty())
+	{
+		ImGui::BeginDisabled(busy);
+		if(primary_button(console.standby() ? "Wake up and connect" : "Connect", wide))
+		{
+			close_dialog();
+			connect_to(console);
+		}
+		ImGui::EndDisabled();
+		focus_first();
+	}
+	if(console.psn && !console.duid.empty())
+	{
+		ImGui::BeginDisabled(busy);
+		if(ui::button("Connect over the internet", wide))
+		{
+			close_dialog();
+			connect_to(console, true);
+		}
+		ImGui::EndDisabled();
+		focus_first();
+	}
+	if(console.registered && console.standby())
+	{
+		if(ui::button("Wake up", wide))
+		{
+			wake_console(console);
+			toast("Wake-up signal sent");
+		}
+		focus_first();
+	}
+	// The less common things side by side, so the list stays on one screen
+	float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+	ImVec2 half(half_w, dp(42));
+	int in_row = 0;
+	auto small_button = [&](const char *label, bool danger = false) {
+		if(in_row % 2 == 1)
+			ImGui::SameLine();
+		in_row++;
+		bool pressed = danger ? danger_button(label, half) : ui::button(label, half);
+		focus_first();
+		return pressed;
+	};
+	if(!console.address.empty() && small_button(console.registered ? "Pair again" : "Pair"))
+		begin_pairing(console);
+	if(console.registered && (!console.address.empty() || (console.psn && !console.duid.empty())))
+	{
+		ImGui::BeginDisabled(busy);
+		if(small_button("Controller only"))
+		{
+			close_dialog();
+			connect_to(console, console.address.empty(), true);
+		}
+		ImGui::EndDisabled();
+		if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+			ImGui::SetTooltip("No picture and no sound here: this device is a controller\nand a keyboard for the console, which keeps showing on the TV.");
+	}
+	if(!console.address.empty() && small_button("Test the connection"))
+		begin_connection_test(console);
+	if(console.registered && shortcuts_supported() && small_button("Desktop shortcuts"))
+		make_shortcuts(console);
+	if(console.manual && small_button("Remove this address"))
+	{
+		std::string address = console.manual_address;
+		settings.manual_hosts.erase(std::remove_if(settings.manual_hosts.begin(), settings.manual_hosts.end(),
+			[&](const ManualHost &m) { return m.address == address; }), settings.manual_hosts.end());
+		save_settings();
+		update_discovery_hosts();
+		consoles_dirty_ = true;
+		close_dialog();
+	}
+	if(console.registered && small_button("Forget this console", true))
+	{
+		std::array<uint8_t, 6> mac = console.mac;
+		std::string name = console.name;
+		show_confirm("Forget " + name + "?", "This device will have to be paired with the console again before it can connect.", "Forget", [this, mac, name] {
+			settings.remove_registered(mac.data());
+			if(to_lower(settings.connect_on_start) == to_lower(name))
+				settings.connect_on_start.clear();
+			std::string mac_hex = hex_encode(mac.data(), mac.size());
+			for(auto &m : settings.manual_hosts)
+				if(m.mac_hex == mac_hex)
+					m.mac_hex.clear();
+			save_settings();
+			update_discovery_hosts();
+			consoles_dirty_ = true;
+		});
+	}
+	if(reg)
+	{
+		ImGui::Dummy(ImVec2(0, dp(2)));
+		ImGui::SetNextItemWidth(dp(140));
+		if(ImGui::InputTextWithHint("##loginpin", "Login passcode", menu_login_pin_, 5, ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_Password))
+		{
+			reg->login_pin = menu_login_pin_;
+			mark_settings_dirty();
+		}
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(col::text_dim, "entered for you when the console asks");
+		bool on_start = !settings.connect_on_start.empty() && to_lower(settings.connect_on_start) == to_lower(console.name);
+		if(toggle("onstart", &on_start))
+		{
+			settings.connect_on_start = on_start ? console.name : std::string();
+			mark_settings_dirty();
+		}
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Connect when Farplay starts");
+	}
+	if(dialog_buttons("Close", nullptr) == 1 || dialog_cancel_pressed())
+	{
+		if(dialog_ == Dialog::ConsoleMenu)
+			close_dialog();
+	}
+	end_dialog(Dialog::ConsoleMenu);
+}
+
+void App::draw_login_pin_dialog()
+{
+	if(!begin_dialog("Enter the console's login passcode", 420))
+		return;
+	if(login_pin_.incorrect)
+		error_text("That passcode wasn't right. Try again.");
+	else
+		text_dim_wrapped("Your user on the console is protected by a passcode.");
+	bool confirmed = pin_entry("loginpin", login_pin_.pin, sizeof(login_pin_.pin), 4, dialog_just_opened_);
+	ImGui::Dummy(ImVec2(0, dp(2)));
+	toggle("remember", &login_pin_.remember);
+	ImGui::SameLine();
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted("Remember on this device");
+
+	bool complete = strlen(login_pin_.pin) == 4;
+	int pressed = dialog_buttons("Disconnect", "Continue", complete);
+	if((pressed == 2 || confirmed) && complete)
+	{
+		if(session_)
+			session_->set_login_pin(login_pin_.pin);
+		if(login_pin_.remember)
+		{
+			RegisteredHost *reg = flow_.console.has_mac ? settings.find_registered(flow_.console.mac.data()) : nullptr;
+			if(!reg && !flow_.console.duid.empty())
+				reg = settings.find_registered_by_duid(flow_.console.duid);
+			if(reg)
+			{
+				reg->login_pin = login_pin_.pin;
+				mark_settings_dirty();
+			}
+		}
+		close_dialog();
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		close_dialog();
+		flow_cancelled_ = true;
+		if(session_)
+			session_->stop();
+	}
+	end_dialog(Dialog::LoginPin);
+}
+
+void App::draw_console_keyboard_dialog()
+{
+	if(!begin_dialog("Type for the console", 520))
+		return;
+	text_dim_wrapped("What you type here goes into the text field on the console.");
+	if(dialog_just_opened_)
+		ImGui::SetKeyboardFocusHere();
+	ImGui::SetNextItemWidth(-FLT_MIN);
+	bool enter = ImGui::InputText("##consoletext", console_keyboard_.text, sizeof(console_keyboard_.text), ImGuiInputTextFlags_EnterReturnsTrue);
+	// The console follows along as the text changes
+	if(console_keyboard_.sent != console_keyboard_.text)
+	{
+		console_keyboard_.sent = console_keyboard_.text;
+		if(session_)
+			session_->keyboard_set_text(console_keyboard_.sent);
+	}
+	int pressed = dialog_buttons("Cancel", "Done");
+	if(pressed == 2 || enter)
+	{
+		if(session_)
+			session_->keyboard_finish(true);
+		close_dialog();
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		if(session_)
+			session_->keyboard_finish(false);
+		close_dialog();
+	}
+	end_dialog(Dialog::ConsoleKeyboard);
+}
+
+void App::draw_connection_test_dialog()
+{
+	std::string title_text = "Connection to " + test_.console.name + "###connectiontest";
+	if(!begin_dialog(title_text.c_str(), 500))
+		return;
+	const ProbeResult &r = test_.result;
+	bool done = r.finished || !test_.probe;
+	if(!done)
+	{
+		spinner(dp(10));
+		ImGui::SameLine();
+		char progress[64];
+		SDL_snprintf(progress, sizeof(progress), "Asking the console, %d of 25...", std::min(r.sent, 25));
+		text_dim(progress);
+	}
+	else
+	{
+		ConnectionGrade grade = grade_connection(r);
+		const char *verdict = "";
+		ImVec4 color = col::text;
+		switch(grade)
+		{
+			case ConnectionGrade::Excellent: verdict = "Excellent"; color = col::good; break;
+			case ConnectionGrade::Good: verdict = "Good"; color = col::good; break;
+			case ConnectionGrade::Fair: verdict = "Fair"; color = col::warn; break;
+			case ConnectionGrade::Poor: verdict = "Poor"; color = col::bad; break;
+			default: verdict = "No answer"; color = col::bad; break;
+		}
+		ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 1.3f);
+		ImGui::TextColored(color, "%s", verdict);
+		ImGui::PopFont();
+		if(grade == ConnectionGrade::None)
+			text_dim_wrapped("The console didn't answer at all. It may be off, or this network keeps devices apart (guest networks often do).");
+		else
+		{
+			char line[160];
+			if(ImGui::BeginTable("numbers", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
+			{
+				auto number = [](const char *label, const char *value) {
+					ImGui::TableNextRow();
+					ImGui::TableNextColumn();
+					text_dim(label);
+					ImGui::TableNextColumn();
+					ImGui::TextUnformatted(value);
+				};
+				SDL_snprintf(line, sizeof(line), "%d of %d", r.answered, r.sent);
+				number("Answers", line);
+				SDL_snprintf(line, sizeof(line), "%.0f ms on average, %.0f ms at worst", r.average_ms, r.worst_ms);
+				number("Delay", line);
+				SDL_snprintf(line, sizeof(line), "%.1f ms from one answer to the next", r.jitter_ms);
+				number("Unevenness", line);
+				ImGui::EndTable();
+			}
+			ImGui::Dummy(ImVec2(0, dp(2)));
+			const char *advice = grade == ConnectionGrade::Excellent ? "This connection should carry the highest quality."
+				: grade == ConnectionGrade::Good ? "This connection should carry 1080p. If the picture stutters, lower the bitrate first."
+				: grade == ConnectionGrade::Fair ? "Answers come late or unevenly. 720p will be steadier than 1080p; a network cable or the 5 GHz Wi-Fi band helps most."
+				: "Answers get lost or come very late. Expect stutter at any quality; a network cable for the console is the real fix.";
+			text_dim_wrapped(advice);
+			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+			text_dim_wrapped(test_.console.standby()
+				? "Measured while the console is in rest mode, when it answers more slowly than when it is on. This shows how quickly and reliably the console answers, not how much data the connection carries."
+				: "This shows how quickly and reliably the console answers, not how much data the connection carries.");
+			ImGui::PopFont();
+		}
+	}
+
+	bool local = is_local_address(test_.console.address);
+	VideoSettings &video = local ? settings.video_local : settings.video_remote;
+	int suggested = done ? suggested_resolution(grade_connection(r)) : 0;
+	bool offer = done && r.answered > 0 && suggested < video.resolution;
+	char apply_label[64];
+	SDL_snprintf(apply_label, sizeof(apply_label), "Use %dp", suggested);
+	int pressed = dialog_buttons(done ? "Test again" : nullptr, offer ? apply_label : "Close");
+	if(pressed == 1)
+		begin_connection_test(test_.console);
+	else if(pressed == 2 && offer)
+	{
+		video.resolution = suggested;
+		(local ? settings.auto_step_local : settings.auto_step_remote) = 0;
+		mark_settings_dirty();
+		toast(std::string(local ? "At home" : "Away from home") + ", streams now use " + std::to_string(suggested) + "p");
+		test_.probe.reset();
+		close_dialog();
+	}
+	else if(pressed == 2 || dialog_cancel_pressed())
+	{
+		test_.probe.reset();
+		if(dialog_ == Dialog::ConnectionTest)
+			close_dialog();
+	}
+	end_dialog(Dialog::ConnectionTest);
+}
+
+void App::draw_message_dialog()
+{
+	std::string title_text = message_title_ + "###message";
+	if(!begin_dialog(title_text.c_str(), 480))
+		return;
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextUnformatted(message_text_.c_str());
+	ImGui::PopTextWrapPos();
+	ImGui::Dummy(ImVec2(0, dp(6)));
+	bool ok = primary_button("OK", ImVec2(-FLT_MIN, dp(44)));
+	if(dialog_just_opened_)
+		ImGui::SetItemDefaultFocus();
+	if(ok || dialog_cancel_pressed() || (!dialog_just_opened_ && ImGui::IsKeyPressed(ImGuiKey_Enter, false)))
+		close_dialog();
+	end_dialog(Dialog::Message);
+}
+
+void App::draw_confirm_dialog()
+{
+	std::string title_text = message_title_ + "###confirm";
+	if(!begin_dialog(title_text.c_str(), 480))
+		return;
+	ImGui::PushTextWrapPos(0.0f);
+	ImGui::TextUnformatted(message_text_.c_str());
+	ImGui::PopTextWrapPos();
+	bool danger = confirm_ok_label_ == "Forget";
+	int pressed = dialog_buttons("Cancel", confirm_ok_label_.c_str(), true, danger);
+	if(dialog_just_opened_)
+		ImGui::SetItemDefaultFocus();
+	if(pressed == 2)
+	{
+		close_dialog();
+		auto action = std::move(confirm_action_);
+		confirm_action_ = nullptr;
+		if(action)
+			action();
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+	{
+		confirm_action_ = nullptr;
+		close_dialog();
+	}
+	end_dialog(Dialog::Confirm);
+}
+
+void App::draw_log_dialog()
+{
+	if(!begin_dialog("Log", 900))
+		return;
+	std::vector<std::string> lines = log_tail(500);
+	float height = std::min(dp(420), ImGui::GetMainViewport()->WorkSize.y - dp(220));
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, col::bg);
+	ImGui::BeginChild("lines", ImVec2(-FLT_MIN, std::max(height, dp(120))), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
+	ImGuiListClipper clipper;
+	clipper.Begin((int)lines.size());
+	while(clipper.Step())
+		for(int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+			ImGui::TextUnformatted(lines[i].c_str());
+	ImGui::PopFont();
+	if(dialog_just_opened_)
+		ImGui::SetScrollHereY(1.0f);
+	touch_scroll();
+	ImGui::EndChild();
+	ImGui::PopStyleColor();
+	std::string path = log_file_path();
+	if(!path.empty())
+	{
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+		text_dim_wrapped(("Also written to " + path).c_str());
+		ImGui::PopFont();
+	}
+	int pressed = dialog_buttons("Close", "Copy to clipboard");
+	if(pressed == 2)
+	{
+		std::string all;
+		for(const auto &l : lines)
+			all += l + "\n";
+		SDL_SetClipboardText(all.c_str());
+		toast("Log copied");
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+		close_dialog();
+	end_dialog(Dialog::Log);
+}
+
+void App::draw_about_dialog()
+{
+	if(!begin_dialog("About Farplay", 520))
+		return;
+	ImGui::TextUnformatted("Farplay " FARPLAY_VERSION);
+	text_dim_wrapped("A free Remote Play client for PlayStation 5 and PlayStation 4.");
+	ImGui::Dummy(ImVec2(0, dp(2)));
+	text_dim_wrapped("Farplay is free software under the GNU Affero General Public License, version 3. Its source code is available to you; "
+		"see the project page.");
+	text_dim_wrapped("The streaming protocol is implemented by chiaki-ng (AGPL-3.0). Farplay also builds on SDL, Dear ImGui, FFmpeg, Opus, "
+		"OpenSSL, curl, nanopb, json-c, miniupnpc and the Inter typeface. Their licences are in the THIRD_PARTY_NOTICES file.");
+	text_dim_wrapped("This project is not affiliated with or endorsed by Sony Interactive Entertainment. \"PlayStation\", \"PS5\", \"PS4\" and "
+		"\"DualSense\" are trademarks of Sony Interactive Entertainment Inc.");
+	if(dialog_buttons("Close", nullptr) == 1 || dialog_cancel_pressed())
+		close_dialog();
+	if(dialog_just_opened_)
+		ImGui::SetItemDefaultFocus();
+	end_dialog(Dialog::About);
+}
+
+void App::draw_toasts()
+{
+	if(toasts_.empty())
+		return;
+	ImDrawList *dl = ImGui::GetForegroundDrawList();
+	float y = safe_max_.y - dp(64);
+	ImGui::PushFont(g_font_regular, 0.0f);
+	for(auto it = toasts_.rbegin(); it != toasts_.rend(); ++it)
+	{
+		ImVec2 ts = ImGui::CalcTextSize(it->text.c_str());
+		ImVec2 pad(dp(18), dp(11));
+		float w = ts.x + pad.x * 2, h = ts.y + pad.y * 2;
+		float x = (safe_min_.x + safe_max_.x - w) * 0.5f;
+		ImVec2 a(x, y - h), b(x + w, y);
+		dl->AddRectFilled(a, b, u32(col::surface_top, 0.97f), h * 0.5f);
+		dl->AddRect(a, b, u32(col::border), h * 0.5f);
+		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text), it->text.c_str());
+		y -= h + dp(8);
+	}
+	ImGui::PopFont();
+}
+
+} // namespace fp

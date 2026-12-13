@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+// Sharpening, button help and motion aiming, profiles, automatic quality, shortcuts.
+
+#include "test.h"
+
+#include "input_assist.h"
+#include "settings.h"
+#include "sharpen.h"
+#include "shortcuts.h"
+#include "touch_controls.h"
+
+#include <SDL3/SDL.h>
+
+#include <chiaki/controller.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <functional>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace fp;
+
+TEST(sharpen_leaves_flat_areas_alone)
+{
+	const int w = 32, h = 16;
+	std::vector<uint8_t> src((size_t)w * h, 120), dst((size_t)w * h, 0);
+	sharpen_plane8(src.data(), w, dst.data(), w, w, h, 100);
+	CHECK(src == dst);
+}
+
+TEST(sharpen_raises_contrast_at_edges)
+{
+	// Dark on the left, bright on the right
+	const int w = 16, h = 8;
+	std::vector<uint8_t> src((size_t)w * h), dst((size_t)w * h);
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			src[(size_t)y * w + x] = x < 8 ? 80 : 160;
+	sharpen_plane8(src.data(), w, dst.data(), w, w, h, 100);
+	const uint8_t *row = dst.data() + 3 * w;
+	// The samples next to the edge move apart, the ones further away stay
+	CHECK(row[7] < 80);
+	CHECK(row[8] > 160);
+	CHECK_EQ((int)row[4], 80);
+	CHECK_EQ((int)row[12], 160);
+	// Half the strength, half the change
+	std::vector<uint8_t> half((size_t)w * h);
+	sharpen_plane8(src.data(), w, half.data(), w, w, h, 50);
+	CHECK(half[3 * w + 7] > row[7]);
+	CHECK(half[3 * w + 7] < 80);
+	// Borders are copied
+	CHECK_EQ((int)dst[0], 80);
+	CHECK_EQ((int)dst[(size_t)w * h - 1], 160);
+}
+
+TEST(sharpen_stays_in_range_and_limits_halos)
+{
+	const int w = 8, h = 8;
+	std::vector<uint8_t> src((size_t)w * h), dst((size_t)w * h);
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			src[(size_t)y * w + x] = ((x + y) % 2) ? 255 : 0; // the hardest pattern there is
+	sharpen_plane8(src.data(), w, dst.data(), w, w, h, 100);
+	CHECK(src == dst); // already at the ends of the range: nowhere to go
+	// A single bright sample on grey may not shoot up without bound
+	std::fill(src.begin(), src.end(), (uint8_t)100);
+	src[3 * w + 3] = 200;
+	sharpen_plane8(src.data(), w, dst.data(), w, w, h, 100);
+	CHECK(dst[3 * w + 3] > 200);
+	CHECK(dst[3 * w + 3] <= 232); // 200 plus an eighth of the range
+	// Strength 0 copies, even with different strides
+	std::vector<uint8_t> wide((size_t)(w + 5) * h, 7);
+	sharpen_plane8(src.data(), w, wide.data(), w + 5, w, h, 0);
+	CHECK_EQ((int)wide[3 * (w + 5) + 3], 200);
+	CHECK_EQ((int)wide[w], 7); // padding untouched
+}
+
+TEST(sharpen_16_bit)
+{
+	const int w = 16, h = 8;
+	std::vector<uint16_t> src((size_t)w * h), dst((size_t)w * h);
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			src[(size_t)y * w + x] = x < 8 ? 300 : 700;
+	sharpen_plane16(src.data(), w * 2, dst.data(), w * 2, w, h, 100, 1023);
+	CHECK(dst[3 * w + 7] < 300);
+	CHECK(dst[3 * w + 8] > 700);
+	CHECK(dst[3 * w + 8] <= 1023);
+	// Values near the top don't wrap around
+	for(auto &v : src)
+		v = 1000;
+	src[3 * w + 3] = 1023;
+	sharpen_plane16(src.data(), w * 2, dst.data(), w * 2, w, h, 100, 1023);
+	CHECK_EQ((int)dst[3 * w + 3], 1023);
+}
+
+namespace {
+
+ChiakiControllerState idle()
+{
+	ChiakiControllerState s;
+	chiaki_controller_state_set_idle(&s);
+	return s;
+}
+
+ControlSet assist_set()
+{
+	ControlSet c;
+	c.key_map = Settings::default_key_map();
+	return c;
+}
+
+} // namespace
+
+TEST(assist_press_once_to_hold)
+{
+	ControlSet c = assist_set();
+	c.hold_buttons = {(int)PadInput::L3, (int)PadInput::L2};
+	InputAssist assist;
+	assist.configure(c);
+
+	ChiakiControllerState s = idle();
+	assist.apply(s, 0);
+	CHECK_EQ(s.buttons, 0u);
+	// Press: held from now on
+	s = idle();
+	s.buttons = CHIAKI_CONTROLLER_BUTTON_L3;
+	assist.apply(s, 10);
+	CHECK(s.buttons & CHIAKI_CONTROLLER_BUTTON_L3);
+	// Released: still held
+	s = idle();
+	assist.apply(s, 20);
+	CHECK(s.buttons & CHIAKI_CONTROLLER_BUTTON_L3);
+	// Other buttons pass through unchanged meanwhile
+	s = idle();
+	s.buttons = CHIAKI_CONTROLLER_BUTTON_CROSS;
+	assist.apply(s, 30);
+	CHECK(s.buttons & CHIAKI_CONTROLLER_BUTTON_CROSS);
+	CHECK(s.buttons & CHIAKI_CONTROLLER_BUTTON_L3);
+	// Second press lets go, and stays let go while the button is still down
+	s = idle();
+	s.buttons = CHIAKI_CONTROLLER_BUTTON_L3;
+	assist.apply(s, 40);
+	CHECK(!(s.buttons & CHIAKI_CONTROLLER_BUTTON_L3));
+	s = idle();
+	s.buttons = CHIAKI_CONTROLLER_BUTTON_L3;
+	assist.apply(s, 50);
+	CHECK(!(s.buttons & CHIAKI_CONTROLLER_BUTTON_L3));
+
+	// A trigger: a pull holds it all the way down
+	s = idle();
+	s.l2_state = 0xc0;
+	assist.apply(s, 60);
+	CHECK_EQ((int)s.l2_state, 0xff);
+	s = idle();
+	assist.apply(s, 70);
+	CHECK_EQ((int)s.l2_state, 0xff);
+	CHECK(!assist.time_dependent());
+	// The menu opened: nothing stays held behind it
+	assist.reset();
+	s = idle();
+	assist.apply(s, 80);
+	CHECK_EQ((int)s.l2_state, 0);
+}
+
+TEST(assist_rapid_fire)
+{
+	ControlSet c = assist_set();
+	c.turbo_buttons = {(int)PadInput::Square};
+	c.turbo_rate = 10; // on for 50 ms, off for 50 ms
+	InputAssist assist;
+	assist.configure(c);
+	CHECK(!assist.time_dependent());
+
+	int presses = 0;
+	bool was = false;
+	for(uint64_t t = 1000; t < 2000; t += 5)
+	{
+		ChiakiControllerState s = idle();
+		s.buttons = CHIAKI_CONTROLLER_BUTTON_BOX | CHIAKI_CONTROLLER_BUTTON_CROSS;
+		assist.apply(s, t);
+		bool down = (s.buttons & CHIAKI_CONTROLLER_BUTTON_BOX) != 0;
+		if(t == 1000)
+			CHECK(down); // the first press is immediate
+		if(down && !was)
+			presses++;
+		was = down;
+		CHECK(s.buttons & CHIAKI_CONTROLLER_BUTTON_CROSS);
+		CHECK(assist.time_dependent());
+	}
+	CHECK_EQ(presses, 10);
+	// Released: off at once
+	ChiakiControllerState s = idle();
+	assist.apply(s, 2000);
+	CHECK_EQ(s.buttons, 0u);
+	CHECK(!assist.time_dependent());
+}
+
+TEST(assist_hold_and_rapid_fire_together)
+{
+	// One press starts firing, the next stops it
+	ControlSet c = assist_set();
+	c.hold_buttons = {(int)PadInput::R2};
+	c.turbo_buttons = {(int)PadInput::R2};
+	c.turbo_rate = 5;
+	InputAssist assist;
+	assist.configure(c);
+	ChiakiControllerState s = idle();
+	s.r2_state = 0xff;
+	assist.apply(s, 0);
+	CHECK_EQ((int)s.r2_state, 0xff);
+	s = idle();
+	assist.apply(s, 110); // second half of the 200 ms period
+	CHECK_EQ((int)s.r2_state, 0);
+	s = idle();
+	assist.apply(s, 210);
+	CHECK_EQ((int)s.r2_state, 0xff);
+	CHECK(assist.time_dependent());
+	s = idle();
+	s.r2_state = 0xff;
+	assist.apply(s, 300);
+	CHECK_EQ((int)s.r2_state, 0);
+	CHECK(!assist.time_dependent());
+}
+
+TEST(gyro_aiming)
+{
+	float x, y;
+	// At rest, and with the tremble of a steady hand: nothing
+	InputAssist::gyro_to_stick(0, 0, 100, false, false, x, y);
+	CHECK_EQ(x, 0.0f);
+	CHECK_EQ(y, 0.0f);
+	InputAssist::gyro_to_stick(0.02f, -0.03f, 100, false, false, x, y);
+	CHECK_EQ(x, 0.0f);
+	CHECK_EQ(y, 0.0f);
+	// Turning the controller to the left turns the camera left
+	InputAssist::gyro_to_stick(0, 1.0f, 100, false, false, x, y);
+	CHECK(x < -0.3f);
+	CHECK_NEAR(y, 0.0, 1e-6);
+	// Tilting it back looks up
+	InputAssist::gyro_to_stick(1.0f, 0, 100, false, false, x, y);
+	CHECK(y < -0.3f);
+	CHECK_NEAR(x, 0.0, 1e-6);
+	// Reversed
+	InputAssist::gyro_to_stick(1.0f, 1.0f, 100, true, true, x, y);
+	CHECK(x > 0.2f);
+	CHECK(y > 0.2f);
+	// No jump where the movement starts, faster is further, and never past the stick's end
+	InputAssist::gyro_to_stick(0, -0.051f, 100, false, false, x, y);
+	CHECK(x > 0 && x < 0.01f);
+	float slow, fast;
+	InputAssist::gyro_to_stick(0, -0.5f, 100, false, false, slow, y);
+	InputAssist::gyro_to_stick(0, -1.5f, 100, false, false, fast, y);
+	CHECK(fast > slow);
+	CHECK(slow > 0.22f);
+	InputAssist::gyro_to_stick(0, -50.0f, 400, false, false, x, y);
+	CHECK_NEAR(x, 1.0, 1e-6);
+	// More sensitive is further
+	float more;
+	InputAssist::gyro_to_stick(0, -0.5f, 200, false, false, more, y);
+	CHECK(more > slow);
+
+	// In use: only while L2 is held, added to the stick, clamped
+	ControlSet c = assist_set();
+	c.gyro_aim = GyroAim::WhileL2;
+	InputAssist assist;
+	assist.configure(c);
+	ChiakiControllerState s = idle();
+	s.gyro_y = -1.0f;
+	assist.apply(s, 0);
+	CHECK_EQ((int)s.right_x, 0);
+	s.l2_state = 0x80;
+	assist.apply(s, 0);
+	CHECK(s.right_x > 8000);
+	s = idle();
+	s.l2_state = 0xff;
+	s.gyro_y = -50.0f;
+	s.right_x = 30000;
+	assist.apply(s, 0);
+	CHECK_EQ((int)s.right_x, 32767);
+	c.gyro_aim = GyroAim::Always;
+	assist.configure(c);
+	s = idle();
+	s.gyro_x = -1.0f;
+	assist.apply(s, 0);
+	CHECK(s.right_y > 8000);
+}
+
+TEST(profiles_switching)
+{
+	Settings s;
+	s.swap_sticks = false;
+	s.stick_deadzone = 5;
+	CHECK(s.active_profile.empty());
+	CHECK(!s.activate_profile("nothing"));
+	CHECK(s.add_profile("  Racing  ", "PPSA01234", "Some Racer"));
+	CHECK_EQ(s.active_profile, std::string("Racing"));
+	CHECK(!s.add_profile("racing"));  // taken, whatever the capitals
+	CHECK(!s.add_profile("   "));
+	// The new profile starts as a copy; changes now go to it
+	CHECK_EQ(s.stick_deadzone, 5);
+	s.swap_sticks = true;
+	s.stick_deadzone = 12;
+	s.pad_map[(int)PadSource::PaddleLeft1] = (int)PadInput::Cross;
+	s.hold_buttons = {(int)PadInput::R2};
+	s.gyro_aim = GyroAim::Always;
+	TouchPlacement moved;
+	moved.dx = 0.1f;
+	s.touch_layout["dpad"] = moved;
+
+	// Back to the standard controls: as they were
+	CHECK(s.activate_profile(""));
+	CHECK(s.active_profile.empty());
+	CHECK(!s.swap_sticks);
+	CHECK_EQ(s.stick_deadzone, 5);
+	CHECK(s.pad_map.empty());
+	CHECK(s.hold_buttons.empty());
+	CHECK(s.gyro_aim == GyroAim::Off);
+	CHECK(s.touch_layout.empty());
+	// A change to the standard controls doesn't reach the profile
+	s.stick_deadzone = 7;
+	CHECK(s.activate_profile("RACING"));
+	CHECK_EQ(s.active_profile, std::string("Racing"));
+	CHECK(s.swap_sticks);
+	CHECK_EQ(s.stick_deadzone, 12);
+	CHECK_EQ(s.pad_map[(int)PadSource::PaddleLeft1], (int)PadInput::Cross);
+	CHECK_EQ(s.hold_buttons.count((int)PadInput::R2), (size_t)1);
+	CHECK_NEAR(s.touch_layout["dpad"].dx, 0.1, 1e-6);
+
+	// Found by the game it belongs to
+	const GameProfile *p = s.find_profile_for_title("PPSA01234");
+	CHECK(p && p->name == "Racing");
+	CHECK(s.find_profile_for_title("PPSA09999") == nullptr);
+	CHECK(s.find_profile_for_title("") == nullptr);
+
+	// A second profile, made while the first is in use, copies the first
+	CHECK(s.add_profile("Shooter"));
+	CHECK(s.swap_sticks);
+	s.swap_sticks = false;
+	CHECK(s.activate_profile("Racing"));
+	CHECK(s.swap_sticks);
+	CHECK(s.activate_profile("Shooter"));
+	CHECK(!s.swap_sticks);
+
+	// Deleting the one in use falls back to the standard controls
+	s.remove_profile("Shooter");
+	CHECK(s.active_profile.empty());
+	CHECK_EQ(s.stick_deadzone, 7);
+	CHECK_EQ(s.profiles.size(), (size_t)1);
+	s.remove_profile("Racing");
+	CHECK(s.profiles.empty());
+	CHECK_EQ(s.stick_deadzone, 7);
+}
+
+TEST(profiles_saved_and_loaded)
+{
+	Settings s;
+	s.stick_deadzone = 3;
+	s.key_map[4] = PadInput::Cross;
+	CHECK(s.add_profile("Racing", "PPSA01234", "Some Racer"));
+	s.stick_deadzone = 15;
+	s.turbo_buttons = {(int)PadInput::Square, (int)PadInput::R1};
+	s.turbo_rate = 14;
+	s.gyro_aim = GyroAim::WhileL2;
+	s.gyro_sensitivity = 150;
+	s.gyro_invert_y = true;
+	s.pad_map[(int)PadSource::PaddleRight1] = kPadTargetReplay;
+	s.pad_map[(int)PadSource::PaddleRight2] = kPadTargetScreenshot;
+	CHECK(s.add_profile("Other"));
+	s.stick_deadzone = 20;
+	CHECK(s.activate_profile("Racing"));
+	s.mouse_mode = MouseMode::Camera; // changed after switching back: must be what is saved
+	s.auto_profiles = false;
+	s.sharpen = 40;
+	s.hdr_output = true;
+	s.auto_quality = true;
+	s.auto_step_local = 2;
+	s.replay_seconds = 30;
+	s.record_audio = false;
+
+	Settings loaded;
+	CHECK(loaded.from_json(s.to_json()));
+	CHECK_EQ(loaded.active_profile, std::string("Racing"));
+	CHECK_EQ(loaded.profiles.size(), (size_t)2);
+	CHECK(!loaded.auto_profiles);
+	CHECK_EQ(loaded.stick_deadzone, 15);
+	CHECK(loaded.mouse_mode == MouseMode::Camera);
+	CHECK_EQ(loaded.turbo_rate, 14);
+	CHECK_EQ(loaded.turbo_buttons.size(), (size_t)2);
+	CHECK(loaded.gyro_aim == GyroAim::WhileL2);
+	CHECK_EQ(loaded.gyro_sensitivity, 150);
+	CHECK(loaded.gyro_invert_y && !loaded.gyro_invert_x);
+	CHECK_EQ(loaded.pad_map[(int)PadSource::PaddleRight1], kPadTargetReplay);
+	CHECK_EQ(loaded.resolved_pad_map()[(int)PadSource::PaddleRight2], kPadTargetScreenshot);
+	CHECK(loaded.profiles[0].controls == loaded.controls());
+	CHECK_EQ(loaded.profiles[0].title_id, std::string("PPSA01234"));
+	CHECK_EQ(loaded.profiles[0].title_name, std::string("Some Racer"));
+	CHECK_EQ(loaded.profiles[1].controls.stick_deadzone, 20);
+	CHECK_EQ(loaded.sharpen, 40);
+	CHECK(loaded.hdr_output);
+	CHECK(loaded.auto_quality);
+	CHECK_EQ(loaded.auto_step_local, 2);
+	CHECK_EQ(loaded.replay_seconds, 30);
+	CHECK(!loaded.record_audio);
+	// The standard controls came along and are what they were
+	CHECK(loaded.activate_profile(""));
+	CHECK_EQ(loaded.stick_deadzone, 3);
+	CHECK(loaded.mouse_mode == MouseMode::Touchpad);
+	CHECK(loaded.turbo_buttons.empty());
+	CHECK(loaded.key_map.count(4) == 1);
+	// And the whole thing survives a second round
+	Settings again;
+	CHECK(again.from_json(loaded.to_json()));
+	CHECK(again.active_profile.empty());
+	CHECK_EQ(again.profiles.size(), (size_t)2);
+	CHECK_EQ(again.profiles[0].controls.stick_deadzone, 15);
+	CHECK(again.profiles[0].controls.mouse_mode == MouseMode::Camera);
+}
+
+TEST(settings_without_the_new_sections)
+{
+	// A file written by an earlier version
+	Settings s;
+	CHECK(s.from_json(R"({"version":1,"controller":{"stick_deadzone":9,"swap_sticks":true,"mouse_touchpad":false},
+		"touch":{"mode":1,"opacity":70,"scale":120,"layout":{"dpad":{"dx":0.2}}},
+		"video":{"show_stats":true}})"));
+	CHECK_EQ(s.stick_deadzone, 9);
+	CHECK(s.swap_sticks);
+	CHECK(s.mouse_mode == MouseMode::Off);
+	CHECK(s.touch_controls == TouchControlsMode::Always);
+	CHECK_EQ(s.touch_opacity, 70);
+	CHECK_EQ(s.touch_scale, 120);
+	CHECK_NEAR(s.touch_layout["dpad"].dx, 0.2, 1e-6);
+	CHECK(s.profiles.empty());
+	CHECK(s.active_profile.empty());
+	CHECK(s.auto_profiles);
+	CHECK_EQ(s.sharpen, 0);
+	CHECK(!s.auto_quality);
+	CHECK_EQ(s.replay_seconds, 0);
+	CHECK(s.gyro_aim == GyroAim::Off);
+	CHECK(s.key_map == Settings::default_key_map());
+	// Nonsense is put right rather than believed
+	CHECK(s.from_json(R"({"video":{"sharpen":900,"auto_step_local":17},"recording":{"replay_seconds":7},
+		"controller":{"turbo_rate":500,"gyro_sensitivity":-3,"hold_buttons":["cross","ls_up","bogus",5]},
+		"profiles":{"active":"gone","list":[{"name":""},{"name":"A"},{"name":"a"},7]}})"));
+	CHECK_EQ(s.sharpen, 100);
+	CHECK_EQ(s.auto_step_local, kQualityStepMax);
+	CHECK_EQ(s.replay_seconds, 0);
+	CHECK_EQ(s.turbo_rate, 20);
+	CHECK_EQ(s.gyro_sensitivity, 10);
+	CHECK_EQ(s.hold_buttons.size(), (size_t)1); // stick directions aren't buttons
+	CHECK_EQ(s.profiles.size(), (size_t)1);
+	CHECK(s.active_profile.empty());
+}
+
+TEST(automatic_quality_steps)
+{
+	VideoSettings v;
+	v.resolution = 1080;
+	v.bitrate = 0;
+	CHECK_EQ(v.stepped_down(0).resolution, 1080);
+	CHECK_EQ(v.stepped_down(1).resolution, 720);
+	CHECK_EQ(v.stepped_down(2).resolution, 540);
+	CHECK_EQ(v.stepped_down(3).resolution, 360);
+	CHECK_EQ(v.stepped_down(9).resolution, 360);
+	CHECK_EQ(v.stepped_down(-2).resolution, 1080);
+	CHECK_EQ(v.stepped_down(1).bitrate, 0); // automatic stays automatic
+	v.bitrate = 30000;
+	CHECK_EQ(v.stepped_down(1).bitrate, 10000); // not more than the lower resolution's own
+	CHECK_EQ(v.stepped_down(0).bitrate, 30000);
+	v.bitrate = 4000;
+	CHECK_EQ(v.stepped_down(1).bitrate, 4000);
+	v.resolution = 540;
+	CHECK_EQ(v.stepped_down(1).resolution, 360);
+	CHECK_EQ(v.stepped_down(2).resolution, 360);
+	v.resolution = 360;
+	CHECK_EQ(v.stepped_down(1).resolution, 360);
+	CHECK_EQ(v.stepped_down(1).fps, v.fps);
+
+	// Down after a stream that struggled, but not on the evidence of a few seconds
+	CHECK_EQ(next_quality_step(0, 0.20, 600), 1);
+	CHECK_EQ(next_quality_step(0, 0.20, 30), 0);
+	CHECK_EQ(next_quality_step(kQualityStepMax, 0.5, 600), kQualityStepMax);
+	// Up again only after a long clean one
+	CHECK_EQ(next_quality_step(2, 0.0, 600), 1);
+	CHECK_EQ(next_quality_step(2, 0.0, 120), 2);
+	CHECK_EQ(next_quality_step(0, 0.0, 6000), 0);
+	// In between: stay
+	CHECK_EQ(next_quality_step(1, 0.02, 6000), 1);
+	CHECK_EQ(next_quality_step(-5, 0.02, 6000), 0);
+}
+
+namespace {
+
+// Every group on screen, and no two on top of each other
+void check_touch_layout(TouchControls &touch, float width, float height, const char *what)
+{
+	std::vector<std::pair<std::string, SDL_FRect>> boxes;
+	for(const auto &g : TouchControls::groups())
+	{
+		SDL_FRect box;
+		CHECK(touch.group_bounds(g.id, box));
+		bool inside = box.x >= -0.5f && box.y >= -0.5f && box.x + box.w <= width + 0.5f && box.y + box.h <= height + 0.5f;
+		if(!inside)
+			std::printf("    %s is partly off screen (%s, %.0fx%.0f)\n", g.id, what, width, height);
+		CHECK(inside);
+		boxes.emplace_back(g.id, box);
+	}
+	CHECK(boxes.size() >= 14);
+	for(size_t a = 0; a < boxes.size(); a++)
+	{
+		for(size_t b = a + 1; b < boxes.size(); b++)
+		{
+			const SDL_FRect &p = boxes[a].second, &q = boxes[b].second;
+			float overlap_w = std::min(p.x + p.w, q.x + q.w) - std::max(p.x, q.x);
+			float overlap_h = std::min(p.y + p.h, q.y + q.h) - std::max(p.y, q.y);
+			bool overlapping = overlap_w > 0.5f && overlap_h > 0.5f;
+			if(overlapping)
+				std::printf("    %s and %s overlap by %.0f x %.0f (%s, %.0fx%.0f)\n", boxes[a].first.c_str(),
+					boxes[b].first.c_str(), overlap_w, overlap_h, what, width, height);
+			CHECK(!overlapping);
+		}
+	}
+}
+
+// Phones in landscape (with a notch and home bar), a 16:10 tablet, iPads, a small window
+const float kTouchScreens[][6] = {
+	{844, 390, 47, 0, 47, 21}, {932, 430, 59, 0, 59, 21}, {1280, 720, 0, 0, 0, 0}, {1280, 800, 0, 0, 0, 0},
+	{1024, 768, 0, 0, 0, 20}, {2732, 2048, 0, 0, 0, 20}, {640, 360, 0, 0, 0, 0}, {2400, 1080, 80, 0, 0, 0},
+};
+
+} // namespace
+
+TEST(touch_layout_fits_every_screen)
+{
+	for(const auto &screen : kTouchScreens)
+	{
+		TouchControls touch;
+		touch.set_visible(true);
+		touch.layout(screen[0], screen[1], screen[2], screen[3], screen[4], screen[5]);
+		check_touch_layout(touch, screen[0], screen[1], "standard");
+	}
+}
+
+TEST(one_handed_touch_layouts)
+{
+	for(const auto &screen : kTouchScreens)
+	{
+		for(int hand = 0; hand < 2; hand++)
+		{
+			bool right = hand == 0;
+			const float width = screen[0], height = screen[1];
+			TouchControls touch;
+			touch.set_visible(true);
+			touch.layout(width, height, screen[2], screen[3], screen[4], screen[5]);
+			auto placements = touch.one_handed_placements(right);
+			CHECK(!placements.empty());
+			touch.set_placements(placements);
+			touch.layout(width, height, screen[2], screen[3], screen[4], screen[5]);
+			check_touch_layout(touch, width, height, right ? "right hand" : "left hand");
+			// Everything a hand needs while playing is on its side of the screen
+			float middle = screen[2] + (width - screen[2] - screen[4]) / 2;
+			const char *needed[] = {"l1", "l2", "r1", "r2", "dpad", "lstick", "rstick", "face", "l3", "r3"};
+			for(const char *group : needed)
+			{
+				SDL_FRect box;
+				CHECK(touch.group_bounds(group, box));
+				float centre = box.x + box.w / 2;
+				bool wrong = right ? centre <= middle : centre >= middle;
+				if(wrong)
+					std::printf("    %s is on the wrong side: %.0f of %.0f (%s hand)\n", group, centre, width, right ? "right" : "left");
+				CHECK(!wrong);
+			}
+		}
+	}
+}
+
+TEST(shortcut_texts)
+{
+	CHECK_EQ(shortcut_file_name("Play on Living Room PS5"), std::string("Play on Living Room PS5"));
+	CHECK_EQ(shortcut_file_name("a/b\\c:d*e?f\"g<h>i|j"), std::string("a b c d e f g h i j"));
+	CHECK_EQ(shortcut_file_name("  ..name.. "), std::string("name"));
+	CHECK_EQ(shortcut_file_name("\x01\x02"), std::string("Farplay"));
+	CHECK(shortcut_file_name(std::string(300, 'x')).size() <= 80);
+	// Cut between characters, not inside one
+	std::string cut = shortcut_file_name(std::string(79, 'x') + "\xc3\xa9\xc3\xa9");
+	CHECK(cut == std::string(79, 'x') || cut == std::string(79, 'x') + "\xc3\xa9");
+
+	// Windows: quotes only where needed, backslashes doubled only before a quote
+	CHECK_EQ(windows_argument_string({"--connect", "PS5"}), std::string("--connect PS5"));
+	CHECK_EQ(windows_argument_string({"--connect", "Living Room PS5"}), std::string("--connect \"Living Room PS5\""));
+	CHECK_EQ(windows_argument_string({"say \"hi\""}), std::string("\"say \\\"hi\\\"\""));
+	CHECK_EQ(windows_argument_string({"C:\\dir with space\\"}), std::string("\"C:\\dir with space\\\\\""));
+	CHECK_EQ(windows_argument_string({"a\\b"}), std::string("a\\b"));
+	CHECK_EQ(windows_argument_string({""}), std::string("\"\""));
+
+	// Linux desktop entry
+	std::string entry = desktop_entry_text("Play on Dad's PS5", "/opt/Far play/Farplay.AppImage", {"--connect", "Dad's $PS5 100%"},
+		"Connect", "farplay");
+	CHECK(entry.find("[Desktop Entry]\n") == 0);
+	CHECK(entry.find("Name=Play on Dad's PS5\n") != std::string::npos);
+	// Quoted, the dollar sign escaped (and that backslash doubled for the file format), the percent sign doubled
+	CHECK(entry.find("Exec=\"/opt/Far play/Farplay.AppImage\" --connect \"Dad's \\\\$PS5 100%%\"\n") != std::string::npos);
+	CHECK(entry.find("Icon=farplay\n") != std::string::npos);
+	CHECK(entry.find("Terminal=false\n") != std::string::npos);
+	std::string plain = desktop_entry_text("Wake PS5", "/usr/bin/Farplay", {"--wake", "PS5"}, "", "");
+	CHECK(plain.find("Exec=/usr/bin/Farplay --wake PS5\n") != std::string::npos);
+	CHECK(plain.find("Icon=") == std::string::npos);
+	CHECK(plain.find("Comment=") == std::string::npos);
+}
+
+#if defined(SDL_PLATFORM_LINUX) && !defined(SDL_PLATFORM_ANDROID)
+#include "util.h"
+
+TEST(shortcut_files_on_linux)
+{
+	// In a home folder made for the test, so nothing lands on a real desktop
+	std::string home = pref_path() + "shortcut-test-home";
+	SDL_CreateDirectory((home + "/Desktop").c_str());
+	const char *names[] = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_DESKTOP_DIR", "APPIMAGE"};
+	std::string saved[5];
+	bool had[5];
+	for(int i = 0; i < 5; i++)
+	{
+		const char *value = SDL_getenv(names[i]);
+		had[i] = value != nullptr;
+		saved[i] = value ? value : "";
+	}
+	SDL_setenv_unsafe("HOME", home.c_str(), 1);
+	SDL_setenv_unsafe("XDG_DATA_HOME", (home + "/data").c_str(), 1);
+	SDL_setenv_unsafe("XDG_CONFIG_HOME", (home + "/config").c_str(), 1);
+	SDL_setenv_unsafe("XDG_DESKTOP_DIR", (home + "/Desktop").c_str(), 1);
+	SDL_setenv_unsafe("APPIMAGE", "/opt/Far play/Farplay.AppImage", 1);
+
+	CHECK(shortcuts_supported());
+	std::string created, error;
+	bool ok = create_shortcut("Play on Living Room PS5", {"--connect", "Living Room PS5"}, "Connect to the console", created, error);
+	CHECK(ok);
+	if(!ok)
+		std::printf("    %s\n", error.c_str());
+	std::string menu_file = home + "/data/applications/farplay-Play-on-Living-Room-PS5.desktop";
+	size_t size = 0;
+	char *text = (char *)SDL_LoadFile(menu_file.c_str(), &size);
+	CHECK(text != nullptr);
+	if(text)
+	{
+		std::string entry(text, size);
+		SDL_free(text);
+		CHECK(entry.find("Name=Play on Living Room PS5\n") != std::string::npos);
+		CHECK(entry.find("Exec=\"/opt/Far play/Farplay.AppImage\" --connect \"Living Room PS5\"\n") != std::string::npos);
+		CHECK(entry.find("Icon=farplay\n") != std::string::npos);
+	}
+	SDL_PathInfo info;
+	CHECK(SDL_GetPathInfo((home + "/data/icons/hicolor/256x256/apps/farplay.png").c_str(), &info) && info.size > 1000);
+	// Where the desktop is depends on the system; if a file was put there, it is the same entry
+	if(created != menu_file)
+	{
+		CHECK(created.find(home) == 0);
+		CHECK(SDL_GetPathInfo(created.c_str(), &info) && info.size == size);
+	}
+
+	for(int i = 0; i < 5; i++)
+	{
+		if(had[i])
+			SDL_setenv_unsafe(names[i], saved[i].c_str(), 1);
+		else
+			SDL_unsetenv_unsafe(names[i]);
+	}
+	// Tidy up
+	int count = 0;
+	std::function<void(const std::string &)> remove_all = [&](const std::string &dir) {
+		char **entries = SDL_GlobDirectory(dir.c_str(), nullptr, 0, &count);
+		std::vector<std::string> list;
+		for(int i = 0; entries && i < count; i++)
+			list.push_back(entries[i]);
+		SDL_free(entries);
+		for(const std::string &e : list)
+		{
+			std::string path = dir + "/" + e;
+			SDL_PathInfo pi;
+			if(SDL_GetPathInfo(path.c_str(), &pi) && pi.type == SDL_PATHTYPE_DIRECTORY)
+				remove_all(path);
+			SDL_RemovePath(path.c_str());
+		}
+	};
+	remove_all(home);
+	SDL_RemovePath(home.c_str());
+}
+#endif

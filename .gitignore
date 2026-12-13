@@ -1,0 +1,17 @@
+/build/
+/build-*/
+/out/
+.vs/
+.vscode/
+.idea/
+*.user
+.DS_Store
+/vcpkg_installed/
+/platform/android/.gradle/
+/platform/android/build/
+/platform/android/app/build/
+/platform/android/app/.cxx/
+/platform/android/local.properties
+
+/platform/android/.sdl/
+/platform/android/.vcpkg_installed/
