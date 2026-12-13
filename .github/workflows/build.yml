@@ -31,8 +31,15 @@ jobs:
 
       - name: Fetch the streaming core
         run: |
-          git submodule update --init --depth 1 third_party/chiaki-ng
-          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # A download that fails once is tried again before the build is given up
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth 1 third_party/chiaki-ng &&
+               git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
 
       - name: Install dependencies
         run: |
@@ -103,8 +110,15 @@ jobs:
       - name: Fetch the streaming core
         shell: bash
         run: |
-          git submodule update --init --depth 1 third_party/chiaki-ng
-          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # A download that fails once is tried again before the build is given up
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth 1 third_party/chiaki-ng &&
+               git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
 
       - uses: actions/setup-python@v7
         with:
@@ -241,8 +255,15 @@ jobs:
 
       - name: Fetch the streaming core
         run: |
-          git submodule update --init --depth 1 third_party/chiaki-ng
-          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # A download that fails once is tried again before the build is given up
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth 1 third_party/chiaki-ng &&
+               git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
 
       - uses: actions/setup-python@v7
         with:
@@ -348,8 +369,15 @@ jobs:
 
       - name: Fetch the streaming core
         run: |
-          git submodule update --init --depth 1 third_party/chiaki-ng
-          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # A download that fails once is tried again before the build is given up
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth 1 third_party/chiaki-ng &&
+               git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
 
       - uses: actions/setup-python@v7
         with:
@@ -444,8 +472,15 @@ jobs:
 
       - name: Fetch the streaming core
         run: |
-          git submodule update --init --depth 1 third_party/chiaki-ng
-          git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
+          # A download that fails once is tried again before the build is given up
+          for attempt in 1 2 3; do
+            if git submodule update --init --depth 1 third_party/chiaki-ng &&
+               git -C third_party/chiaki-ng submodule update --init --depth 1 third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
 
       - name: Install build tools
         run: |
