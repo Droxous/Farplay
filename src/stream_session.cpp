@@ -730,7 +730,6 @@ void StreamSession::report_reading(Uint64 now)
 	StreamReport::Reading r;
 	r.ping_ms = (double)session_.rtt_us / 1000.0;
 	r.loss = session_.stream_connection.congestion_control.packet_loss;
-	r.mbit = session_.stream_connection.measured_bitrate;
 	r.lost_total = d.frames_lost;
 	r.replaced_total = d.frames_dropped;
 	r.skipped_total = (uint64_t)frames_skipped_;

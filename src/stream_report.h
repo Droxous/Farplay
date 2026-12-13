@@ -59,7 +59,6 @@ class StreamReport
 		{
 			double ping_ms = 0;
 			double loss = 0; // 0..1
-			double mbit = 0;
 			uint64_t lost_total = 0;     // pictures that never arrived whole
 			uint64_t replaced_total = 0; // decoded, but a newer one was ready before they were shown
 			uint64_t skipped_total = 0;  // left out on purpose to get rid of a delay
@@ -82,11 +81,17 @@ class StreamReport
 			Spread gap;          // between one picture's arrival and the next
 			Spread decode;       // decoding
 			Spread app_wait;     // decoded, waiting for the app to pick it up
+			Spread draw;         // putting it into the frame, with whatever else is drawn
 			Spread display_wait; // waiting for the display
 			Spread in_app;       // from arrival to handed to the display
 			double ping_avg = 0, ping_worst = 0;
 			double loss_avg = 0, loss_worst = 0; // 0..1
-			double mbit_avg = 0;
+			// Video data as it arrived: over the whole stream, and in its busiest second
+			double mbit_avg = 0, mbit_peak = 0;
+			// Times no picture came for more than a second, how many of those while the sound
+			// went on (the console held the picture back), and the longest of either kind
+			uint64_t pauses = 0, pauses_with_sound = 0;
+			double longest_pause_ms = 0, longest_standstill_ms = 0;
 			int audio_typical_ms = 0, audio_low_ms = 0, audio_high_ms = 0;
 			double audio_speed_low = 1.0, audio_speed_high = 1.0;
 			uint64_t audio_dry = 0, audio_dropped = 0;
@@ -129,8 +134,8 @@ class StreamReport
 		{
 			uint32_t arrived = 0, shown = 0, bytes = 0;
 			uint32_t lost = 0, replaced = 0, skipped = 0, errors = 0;
-			float gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
-			float ping = 0, loss = 0, mbit = 0;
+			float gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
+			float ping = 0, loss = 0;
 			int audio_ms = -1;
 			float audio_speed = 1.0f;
 			uint32_t audio_dry = 0, audio_dropped = 0;
@@ -149,11 +154,11 @@ class StreamReport
 		uint64_t last_arrival_ns_ = 0;
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
-		Histogram gap_, decode_, app_wait_, display_wait_, in_app_, audio_queue_;
-		uint64_t arrived_ = 0, shown_ = 0;
+		Histogram gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;
+		uint64_t arrived_ = 0, shown_ = 0, bytes_ = 0;
 		Reading last_reading_;
 		bool has_reading_ = false;
-		double ping_sum_ = 0, ping_worst_ = 0, loss_sum_ = 0, loss_worst_ = 0, mbit_sum_ = 0;
+		double ping_sum_ = 0, ping_worst_ = 0, loss_sum_ = 0, loss_worst_ = 0;
 		uint64_t readings_ = 0;
 		double audio_speed_low_ = 1.0, audio_speed_high_ = 1.0;
 		int audio_low_ms_ = -1, audio_high_ms_ = 0;

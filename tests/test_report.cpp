@@ -32,6 +32,13 @@ struct Scenario
 	int lost_every = 0;
 	double loss = 0;
 	int audio_dry_every_s = 0;
+	// After this many seconds no picture comes for a while, with or without the sound running dry
+	int pause_at_s = 0;
+	double pause_ms = 0;
+	bool pause_dry = false;
+	// Every so many pictures drawing one takes this much longer
+	int draw_stall_every = 0;
+	double draw_stall_ms = 0;
 	std::string decoder = "hevc (d3d11va)";
 };
 
@@ -58,9 +65,17 @@ void run(StreamReport &report, const Scenario &sc)
 	StreamReport::Reading reading;
 	int total = sc.seconds * sc.fps;
 	int next_reading = 1;
+	// By how much everything has moved back after a pause
+	uint64_t shift = 0;
+	bool dry_pending = false;
 	for(int i = 0; i < total; i++)
 	{
-		uint64_t arrival = t0 + (uint64_t)i * frame_ns;
+		if(sc.pause_at_s && i == sc.pause_at_s * sc.fps + sc.fps / 2)
+		{
+			shift += (uint64_t)(sc.pause_ms * (double)kMs);
+			dry_pending = sc.pause_dry;
+		}
+		uint64_t arrival = t0 + shift + (uint64_t)i * frame_ns;
 		if(sc.lost_every && i % sc.lost_every == sc.lost_every - 1)
 		{
 			reading.lost_total++;
@@ -76,22 +91,26 @@ void run(StreamReport &report, const Scenario &sc)
 		p.taken_ns = p.decoded_ns + (uint64_t)(sc.app_wait_ms * (double)kMs);
 		p.display_wait_ms = sc.display_wait_ms;
 		p.shown_ns = p.taken_ns + kMs + (uint64_t)(sc.display_wait_ms * (double)kMs);
+		if(sc.draw_stall_every && i % sc.draw_stall_every == sc.draw_stall_every - 1)
+			p.shown_ns += (uint64_t)(sc.draw_stall_ms * (double)kMs);
 		report.shown(p);
 		if(i / sc.fps >= next_reading)
 		{
 			reading.ping_ms = 4;
 			reading.loss = sc.loss;
-			reading.mbit = 14.5;
 			reading.audio_queue_ms = 45;
 			if(sc.audio_dry_every_s && next_reading % sc.audio_dry_every_s == 0)
 				reading.audio_dry_total++;
-			report.reading(reading, t0 + (uint64_t)next_reading * kSecond + kMs);
+			if(dry_pending)
+				reading.audio_dry_total++;
+			dry_pending = false;
+			report.reading(reading, t0 + shift + (uint64_t)next_reading * kSecond + kMs);
 			next_reading++;
 		}
 	}
 	// As the session does: a last reading before it ends
-	report.reading(reading, t0 + (uint64_t)sc.seconds * kSecond - kMs);
-	report.end(t0 + (uint64_t)sc.seconds * kSecond);
+	report.reading(reading, t0 + shift + (uint64_t)sc.seconds * kSecond - kMs);
+	report.end(t0 + shift + (uint64_t)sc.seconds * kSecond);
 }
 
 bool mentions(const StreamReport::Summary &s, const char *what)
@@ -126,7 +145,12 @@ TEST(report_of_a_clean_stream)
 	CHECK_NEAR(s.in_app.typical, 6.0, 0.26);
 	CHECK_NEAR(s.in_app.worst, 6.0, 0.01);
 	CHECK_NEAR(s.ping_avg, 4.0, 0.01);
-	CHECK_NEAR(s.mbit_avg, 14.5, 0.01);
+	// 60 pictures of 30000 bytes a second
+	CHECK_NEAR(s.mbit_avg, 14.4, 0.01);
+	// 60 or 61 pictures fall into one second
+	CHECK_NEAR(s.mbit_peak, 14.4, 0.3);
+	CHECK_NEAR(s.draw.typical, 1.0, 0.26);
+	CHECK_EQ(s.pauses, (uint64_t)0);
 	CHECK_EQ(s.audio_typical_ms, 45);
 	CHECK(!s.trouble);
 	CHECK(mentions(s, "Nothing stood out"));
@@ -134,7 +158,7 @@ TEST(report_of_a_clean_stream)
 
 	std::string text = report.text();
 	CHECK(text.find("Farplay stream report") == 0);
-	CHECK(text.find("1920x1080 at 60 pictures a second, H.265, 15000 kbit/s, home network") != std::string::npos);
+	CHECK(text.find("1920x1080 at 60 pictures a second, H.265, up to 15000 kbit/s, home network") != std::string::npos);
 	CHECK(text.find("hevc (d3d11va)") != std::string::npos);
 	CHECK(text.find("Length: 1 min 0 s") != std::string::npos);
 	CHECK(text.find("Nothing stood out") != std::string::npos);
@@ -168,7 +192,8 @@ TEST(report_names_the_network)
 	CHECK(s.gap.p99 > 60);
 	CHECK(mentions(s, "The network lost data"));
 	CHECK(mentions(s, "arrived unevenly"));
-	CHECK(mentions(s, "The sound ran dry"));
+	CHECK(mentions(s, "The sound ran dry 11 times"));
+	CHECK(mentions(s, "That is the network as well."));
 	CHECK(!mentions(s, "Decoding takes long"));
 	CHECK(!mentions(s, "Nothing stood out"));
 	CHECK_NEAR(s.loss_avg, 0.02, 0.001);
@@ -176,6 +201,107 @@ TEST(report_names_the_network)
 	// The second by second part says when
 	std::string text = report.text();
 	CHECK(text.find("sound ran dry") != std::string::npos);
+}
+
+TEST(report_keeps_a_few_sound_gaps_in_proportion)
+{
+	// Five minutes in which the sound ran dry twice and nothing else happened
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 300;
+	sc.audio_dry_every_s = 100;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.audio_dry, (uint64_t)2);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "The sound ran dry 2 times after a short hold-up in the network, and caught up by itself."));
+	CHECK(!mentions(s, "as well"));
+	CHECK(mentions(s, "Nothing else stood out"));
+
+	// Often, and with nothing else wrong: the network, but not "as well"
+	StreamReport often;
+	sc.seconds = 120;
+	sc.audio_dry_every_s = 10;
+	run(often, sc);
+	s = often.summary();
+	CHECK(s.trouble);
+	CHECK(mentions(s, "its data came too late. That is the network."));
+	CHECK(!mentions(s, "as well"));
+}
+
+TEST(report_tells_a_pause_of_the_console_from_a_standstill)
+{
+	// Two seconds without a picture while the sound went on: the console
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 120;
+	sc.pause_at_s = 40;
+	sc.pause_ms = 2000;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.pauses, (uint64_t)1);
+	CHECK_EQ(s.pauses_with_sound, (uint64_t)1);
+	CHECK_NEAR(s.longest_pause_ms, 2016.7, 1.0);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "Once the console sent no picture for more than a second while the sound went on (the longest: 2.0 s)"));
+	CHECK(!mentions(s, "stood still"));
+	CHECK(!mentions(s, "arrived unevenly"));
+	CHECK(mentions(s, "Nothing else stood out"));
+	// The time of the pause carried no data
+	CHECK_NEAR(s.seconds, 122.0, 0.01);
+	CHECK_NEAR(s.mbit_avg, 14.4 * 120.0 / 122.0, 0.05);
+
+	// The same with the sound running dry: nothing arrived at all
+	StreamReport still;
+	sc.pause_dry = true;
+	run(still, sc);
+	s = still.summary();
+	CHECK_EQ(s.pauses, (uint64_t)1);
+	CHECK_EQ(s.pauses_with_sound, (uint64_t)0);
+	CHECK_NEAR(s.longest_standstill_ms, 2016.7, 1.0);
+	CHECK_NEAR(s.longest_pause_ms, 0.0, 0.01);
+	CHECK(s.trouble);
+	CHECK(mentions(s, "Once nothing arrived for more than a second, neither picture nor sound (the longest: 2.0 s)"));
+	CHECK(!mentions(s, "the console sent no picture"));
+	CHECK(!mentions(s, "stood out"));
+
+	// A sound gap long before the pause has nothing to do with it
+	StreamReport apart;
+	sc.pause_dry = false;
+	sc.audio_dry_every_s = 50;
+	run(apart, sc);
+	s = apart.summary();
+	CHECK_EQ(s.pauses_with_sound, (uint64_t)1);
+	CHECK(!s.trouble);
+}
+
+TEST(report_shows_when_drawing_stalled)
+{
+	// Twice in two minutes drawing one picture took 180 ms
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 120;
+	sc.draw_stall_every = 3000;
+	sc.draw_stall_ms = 180;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK_NEAR(s.draw.typical, 1.0, 0.26);
+	CHECK_NEAR(s.draw.worst, 181.0, 0.01);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "Now and then drawing a picture took long, 181 ms at the worst."));
+	std::string text = report.text();
+	CHECK(text.find("drawing") != std::string::npos);
+	CHECK(text.find("draw_max") != std::string::npos);
+	CHECK(text.find("Video data: 14.4 Mbit/s on average") != std::string::npos);
+
+	// One picture in fifty: this device is busy with something
+	StreamReport busy;
+	sc.draw_stall_every = 50;
+	sc.draw_stall_ms = 30;
+	run(busy, sc);
+	s = busy.summary();
+	CHECK(s.trouble);
+	CHECK(mentions(s, "Drawing took long"));
 }
 
 TEST(report_names_this_device)

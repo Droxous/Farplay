@@ -16,6 +16,8 @@ constexpr size_t kMaxRows = 6 * 3600;
 // Shorter than this and the numbers say little
 constexpr double kMinSeconds = 10.0;
 constexpr uint64_t kMinPictures = 300;
+// No picture for this long is a pause rather than a late picture
+constexpr float kPauseMs = 1000.0f;
 
 std::string fmt(const char *format, ...)
 {
@@ -40,6 +42,12 @@ std::string length_text(double seconds)
 std::string times(uint64_t n)
 {
 	return n == 1 ? "once" : fmt("%llu times", (unsigned long long)n);
+}
+
+// The same at the start of a sentence
+std::string Times(uint64_t n)
+{
+	return n == 1 ? "Once" : times(n);
 }
 
 std::string spread_line(const char *name, const StreamReport::Summary::Spread &s)
@@ -99,11 +107,11 @@ void StreamReport::begin(const Setup &setup, uint64_t now_ns)
 	last_arrival_ns_ = 0;
 	rows_.clear();
 	notes_.clear();
-	gap_ = decode_ = app_wait_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
-	arrived_ = shown_ = 0;
+	gap_ = decode_ = app_wait_ = draw_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
+	arrived_ = shown_ = bytes_ = 0;
 	last_reading_ = Reading();
 	has_reading_ = false;
-	ping_sum_ = ping_worst_ = loss_sum_ = loss_worst_ = mbit_sum_ = 0;
+	ping_sum_ = ping_worst_ = loss_sum_ = loss_worst_ = 0;
 	readings_ = 0;
 	audio_speed_low_ = audio_speed_high_ = 1.0;
 	audio_low_ms_ = -1;
@@ -140,6 +148,7 @@ void StreamReport::arrived(uint64_t now_ns, size_t bytes)
 	row.arrived++;
 	row.bytes += (uint32_t)std::min<size_t>(bytes, 0x7fffffff);
 	arrived_++;
+	bytes_ += bytes;
 	if(last_arrival_ns_ && now_ns >= last_arrival_ns_)
 	{
 		double gap = (double)(now_ns - last_arrival_ns_) / 1e6;
@@ -156,8 +165,12 @@ void StreamReport::shown(const Picture &p)
 		return;
 	double app_wait = p.taken_ns > p.decoded_ns ? (double)(p.taken_ns - p.decoded_ns) / 1e6 : 0;
 	double in_app = p.shown_ns > p.arrival_ns ? (double)(p.shown_ns - p.arrival_ns) / 1e6 : 0;
+	// What is left of the time since the app took the picture, without the wait for the display
+	double draw = p.shown_ns > p.taken_ns ? (double)(p.shown_ns - p.taken_ns) / 1e6 - std::max(p.display_wait_ms, 0.0) : 0;
+	draw = std::max(draw, 0.0);
 	decode_.add(p.decode_ms);
 	app_wait_.add(app_wait);
+	draw_.add(draw);
 	display_wait_.add(p.display_wait_ms);
 	in_app_.add(in_app);
 	shown_++;
@@ -166,6 +179,7 @@ void StreamReport::shown(const Picture &p)
 	row.decode_sum += (float)p.decode_ms;
 	row.decode_max = std::max(row.decode_max, (float)p.decode_ms);
 	row.app_wait_max = std::max(row.app_wait_max, (float)app_wait);
+	row.draw_max = std::max(row.draw_max, (float)draw);
 	row.display_wait_max = std::max(row.display_wait_max, (float)p.display_wait_ms);
 	row.in_app_sum += (float)in_app;
 	row.in_app_max = std::max(row.in_app_max, (float)in_app);
@@ -186,7 +200,6 @@ void StreamReport::reading(const Reading &r, uint64_t now_ns)
 	row.audio_dropped += since(r.audio_dropped_total, last_reading_.audio_dropped_total);
 	row.ping = (float)r.ping_ms;
 	row.loss = (float)r.loss;
-	row.mbit = (float)r.mbit;
 	row.audio_ms = r.audio_queue_ms;
 	row.audio_speed = (float)r.audio_speed;
 	row.has_reading = true;
@@ -198,7 +211,6 @@ void StreamReport::reading(const Reading &r, uint64_t now_ns)
 	ping_worst_ = std::max(ping_worst_, r.ping_ms);
 	loss_sum_ += r.loss;
 	loss_worst_ = std::max(loss_worst_, r.loss);
-	mbit_sum_ += r.mbit;
 	audio_queue_.add(r.audio_queue_ms);
 	audio_low_ms_ = audio_low_ms_ < 0 ? r.audio_queue_ms : std::min(audio_low_ms_, r.audio_queue_ms);
 	audio_high_ms_ = std::max(audio_high_ms_, r.audio_queue_ms);
@@ -252,13 +264,38 @@ StreamReport::Summary StreamReport::summary_locked() const
 	{
 		s.ping_avg = ping_sum_ / (double)readings_;
 		s.loss_avg = loss_sum_ / (double)readings_;
-		s.mbit_avg = mbit_sum_ / (double)readings_;
 	}
 	s.ping_worst = ping_worst_;
 	s.loss_worst = loss_worst_;
 	s.audio_typical_ms = (int)(audio_queue_.percentile(0.5) + 0.5);
 	s.audio_low_ms = std::max(audio_low_ms_, 0);
 	s.audio_high_ms = audio_high_ms_;
+	s.draw = draw_.spread();
+	s.mbit_avg = s.seconds > 0 ? (double)bytes_ * 8.0 / 1e6 / s.seconds : 0;
+	for(size_t i = 0; i < rows_.size(); i++)
+	{
+		const Row &row = rows_[i];
+		// The last second may be a short one, and the busiest second is not judged by it
+		if(i + 1 < rows_.size() || rows_.size() == 1)
+			s.mbit_peak = std::max(s.mbit_peak, (double)row.bytes * 8.0 / 1e6);
+		if(row.gap_max < kPauseMs)
+			continue;
+		// The gap is noted in the second the next picture came in. If the sound ran dry
+		// around then, nothing was arriving at all; if not, only the picture was missing.
+		s.pauses++;
+		size_t from = i - std::min<size_t>(i, (size_t)(row.gap_max / 1000.0f) + 1);
+		size_t to = std::min(i + 1, rows_.size() - 1);
+		bool dry = false;
+		for(size_t k = from; k <= to; k++)
+			dry = dry || rows_[k].audio_dry > 0;
+		if(!dry)
+		{
+			s.pauses_with_sound++;
+			s.longest_pause_ms = std::max(s.longest_pause_ms, (double)row.gap_max);
+		}
+		else
+			s.longest_standstill_ms = std::max(s.longest_standstill_ms, (double)row.gap_max);
+	}
 	s.audio_speed_low = audio_speed_low_;
 	s.audio_speed_high = audio_speed_high_;
 	s.audio_dry = last_reading_.audio_dry_total;
@@ -278,17 +315,33 @@ StreamReport::Summary StreamReport::summary_locked() const
 		s.findings.push_back(fmt("From arriving to being handed to the display, a picture typically spent %.1f ms in the app "
 			"(19 out of 20: less than %.1f ms).", s.in_app.typical, s.in_app.p95));
 
+	// Whether the network has been named as a cause already, for the wording further down
+	bool network_named = false;
 	double lost_share = (double)s.lost / (double)(s.arrived + s.lost);
 	if(lost_share > 0.003 || s.loss_avg > 0.005)
 	{
 		s.trouble = true;
+		network_named = true;
 		s.findings.push_back(fmt("The network lost data: %llu pictures (%.1f %%) never arrived whole. A cable, or 5 GHz Wi-Fi close "
 			"to the router, helps most; a lower bitrate or resolution in Settings > Video does too.",
 			(unsigned long long)s.lost, lost_share * 100.0));
 	}
+	if(s.pauses > s.pauses_with_sound)
+	{
+		s.trouble = true;
+		network_named = true;
+		s.findings.push_back(fmt("%s nothing arrived for more than a second, neither picture nor sound (the longest: %.1f s). "
+			"The connection stood still: that is the network.", Times(s.pauses - s.pauses_with_sound).c_str(),
+			s.longest_standstill_ms / 1000.0));
+	}
+	if(s.pauses_with_sound)
+		s.findings.push_back(fmt("%s the console sent no picture for more than a second while the sound went on (the longest: %.1f s). "
+			"Nothing was lost, so this was the console itself, as when a game starts or its screen changes over, and not the network.",
+			Times(s.pauses_with_sound).c_str(), s.longest_pause_ms / 1000.0));
 	if(s.gap.p99 > 2.5 * frame_ms)
 	{
 		s.trouble = true;
+		network_named = true;
 		s.findings.push_back(fmt("Pictures arrived unevenly: one in a hundred came more than %.0f ms after the one before it "
 			"(%.1f ms would be even). That is the network; on Wi-Fi usually a weak signal or other devices using it.",
 			s.gap.p99, frame_ms));
@@ -307,6 +360,15 @@ StreamReport::Summary StreamReport::summary_locked() const
 		s.trouble = true;
 		s.findings.push_back(fmt("%llu pictures could not be decoded.", (unsigned long long)s.decode_errors));
 	}
+	if(s.draw.p99 > frame_ms)
+	{
+		s.trouble = true;
+		s.findings.push_back(fmt("Drawing took long: more than %.0f ms for one picture in a hundred, with a new one due every %.1f ms. "
+			"Something is keeping this device or its graphics card busy.", s.draw.p99, frame_ms));
+	}
+	else if(s.draw.worst > 6 * frame_ms)
+		s.findings.push_back(fmt("Now and then drawing a picture took long, %.0f ms at the worst. The second by second part shows when (draw_max).",
+			s.draw.worst));
 	if(s.app_wait.p95 > 0.5 * frame_ms)
 	{
 		s.trouble = true;
@@ -322,23 +384,29 @@ StreamReport::Summary StreamReport::summary_locked() const
 			(unsigned long long)not_shown, 100.0 * (double)not_shown / (double)s.arrived, setup_.fps));
 	}
 	else if(s.skipped)
-		s.findings.push_back(fmt("%s a picture was left out on purpose, to keep the delay short.", times(s.skipped).c_str()));
+		s.findings.push_back(fmt("%s a picture was left out on purpose, to keep the delay short.", Times(s.skipped).c_str()));
 	if(device_.vsync && s.display_wait.typical > 0.3 * refresh_ms)
 		s.findings.push_back(fmt("Pictures usually waited %.0f ms for the display to take them.", s.display_wait.typical));
-	if((double)s.audio_dry > std::max(2.0, minutes / 2.0))
+	// More than now and then: more than once a minute
+	if((double)s.audio_dry > std::max(3.0, minutes))
 	{
 		s.trouble = true;
-		s.findings.push_back(fmt("The sound ran dry %s: its data came too late. That is the network as well.",
-			times(s.audio_dry).c_str()));
+		s.findings.push_back(fmt("The sound ran dry %s: its data came too late. That is the network%s.",
+			times(s.audio_dry).c_str(), network_named ? " as well" : ""));
 	}
+	else if(s.audio_dry)
+		s.findings.push_back(fmt("The sound ran dry %s after a short hold-up in the network, and caught up by itself.",
+			times(s.audio_dry).c_str()));
 	if(s.audio_dropped > 3)
 	{
 		s.trouble = true;
 		s.findings.push_back(fmt("%s sound had become too old after a hold-up in the network and was dropped.",
-			times(s.audio_dropped).c_str()));
+			Times(s.audio_dropped).c_str()));
 	}
+	// Whether anything was said beyond the time a picture spent in the app
+	bool remarks = s.findings.size() > (shown_ ? 1u : 0u);
 	if(!s.trouble)
-		s.findings.push_back("Nothing stood out: the stream ran cleanly.");
+		s.findings.push_back(remarks ? "Nothing else stood out: the stream ran cleanly." : "Nothing stood out: the stream ran cleanly.");
 	return s;
 }
 
@@ -350,7 +418,7 @@ std::string StreamReport::text(size_t max_rows) const
 	Summary s = summary_locked();
 	std::string out = "Farplay stream report\n";
 	out += fmt("Farplay %s on %s, %s\n", setup_.app_version.c_str(), setup_.system.c_str(), setup_.when.c_str());
-	out += fmt("Stream: %dx%d at %d pictures a second, %s, %d kbit/s, %s\n", setup_.width, setup_.height, setup_.fps,
+	out += fmt("Stream: %dx%d at %d pictures a second, %s, up to %d kbit/s, %s\n", setup_.width, setup_.height, setup_.fps,
 		setup_.codec.c_str(), setup_.bitrate_kbps, setup_.home_network ? "home network" : "over the internet");
 	out += fmt("Decoder: %s\n", device_.decoder.empty() ? "unknown" : device_.decoder.c_str());
 	out += fmt("Display: %s, %.0f Hz, vertical sync %s\n", device_.renderer.empty() ? "unknown" : device_.renderer.c_str(),
@@ -365,13 +433,15 @@ std::string StreamReport::text(size_t max_rows) const
 	out += spread_line("between pictures", s.gap);
 	out += spread_line("decoding", s.decode);
 	out += spread_line("waiting for the app", s.app_wait);
+	out += spread_line("drawing", s.draw);
 	out += spread_line("waiting for display", s.display_wait);
 	out += spread_line("in the app in total", s.in_app);
 	out += fmt("Pictures: %llu arrived, %llu shown, %llu lost on the way, %llu replaced by a newer one, %llu left out, %llu not decodable\n",
 		(unsigned long long)s.arrived, (unsigned long long)s.shown, (unsigned long long)s.lost, (unsigned long long)s.replaced,
 		(unsigned long long)s.skipped, (unsigned long long)s.decode_errors);
-	out += fmt("Network: ping %.0f ms on average (worst %.0f), loss %.2f %% on average (worst %.1f %%), %.1f Mbit/s\n",
-		s.ping_avg, s.ping_worst, s.loss_avg * 100.0, s.loss_worst * 100.0, s.mbit_avg);
+	out += fmt("Network: ping %.0f ms on average (worst %.0f), loss %.2f %% on average (worst %.1f %%)\n",
+		s.ping_avg, s.ping_worst, s.loss_avg * 100.0, s.loss_worst * 100.0);
+	out += fmt("Video data: %.1f Mbit/s on average, %.1f in the busiest second\n", s.mbit_avg, s.mbit_peak);
 	out += fmt("Sound: %d ms queued typically (between %d and %d), ran dry %s, old sound dropped %s, speed %.3f to %.3f\n",
 		s.audio_typical_ms, s.audio_low_ms, s.audio_high_ms, times(s.audio_dry).c_str(), times(s.audio_dropped).c_str(),
 		s.audio_speed_low, s.audio_speed_high);
@@ -382,7 +452,7 @@ std::string StreamReport::text(size_t max_rows) const
 	out += "\nSecond by second";
 	if(first)
 		out += fmt(" (the last %d of %d)", (int)(rows_.size() - first), (int)rows_.size());
-	out += "\n   time arrived shown lost unshown gap_max dec_avg dec_max appwait_max dispwait_max inapp_avg inapp_max  ping loss% mbit sound_ms speed\n";
+	out += "\n   time arrived shown lost unshown  mbit gap_max dec_avg dec_max appwait_max draw_max dispwait_max inapp_avg inapp_max  ping loss% sound_ms speed\n";
 	size_t note = 0;
 	for(size_t i = 0; i < rows_.size(); i++)
 	{
@@ -394,12 +464,12 @@ std::string StreamReport::text(size_t max_rows) const
 			continue;
 		const Row &r = rows_[i];
 		float shown = (float)std::max<uint32_t>(r.shown, 1);
-		out += fmt("%4d:%02d %7u %5u %4u %7u %7.1f %7.1f %7.1f %11.1f %12.1f %9.1f %9.1f", (int)(i / 60), (int)(i % 60),
-			r.arrived, r.shown, r.lost, r.replaced + r.skipped, r.gap_max, r.decode_sum / shown, r.decode_max,
-			r.app_wait_max, r.display_wait_max, r.in_app_sum / shown, r.in_app_max);
+		out += fmt("%4d:%02d %7u %5u %4u %7u %5.1f %7.1f %7.1f %7.1f %11.1f %8.1f %12.1f %9.1f %9.1f", (int)(i / 60), (int)(i % 60),
+			r.arrived, r.shown, r.lost, r.replaced + r.skipped, (double)r.bytes * 8.0 / 1e6, r.gap_max, r.decode_sum / shown, r.decode_max,
+			r.app_wait_max, r.draw_max, r.display_wait_max, r.in_app_sum / shown, r.in_app_max);
 		if(r.has_reading)
 		{
-			out += fmt(" %5.0f %5.1f %4.1f %8d %5.3f", r.ping, r.loss * 100.0f, r.mbit, r.audio_ms, r.audio_speed);
+			out += fmt(" %5.0f %5.1f %8d %5.3f", r.ping, r.loss * 100.0f, r.audio_ms, r.audio_speed);
 			if(r.audio_dry)
 				notes += fmt("%ssound ran dry", notes.empty() ? "  # " : "; ");
 			if(r.audio_dropped)

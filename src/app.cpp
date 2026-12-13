@@ -2555,7 +2555,6 @@ void App::setup_demo()
 			{
 				reading.ping_ms = (weak ? 14 : 4) + random() * 3;
 				reading.loss = weak ? 0.04 : 0.0;
-				reading.mbit = 13.5 + random() * 2;
 				reading.audio_queue_ms = (int)(weak ? 20 + random() * 60 : 38 + random() * 12);
 				reading.audio_speed = weak ? 0.985 : 1.0;
 				if(weak && second % 190 > 180 && second % 3 == 0)
