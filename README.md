@@ -163,8 +163,8 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 Get the source with its submodules:
 
 ```sh
-git clone https://github.com/droxous/playstation-remote-play.git
-cd playstation-remote-play
+git clone https://github.com/Droxous/Farplay.git
+cd Farplay
 git submodule update --init third_party/chiaki-ng
 git -C third_party/chiaki-ng submodule update --init third-party/nanopb third-party/jerasure third-party/gf-complete third-party/curl
 ```
