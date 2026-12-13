@@ -375,6 +375,9 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
 	// Sound goes to the device in small portions (about 10 ms), so less of it is on its way at any time
 	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
+	// On Windows the graphics device is otherwise made for one thread only, and the
+	// decoder, which works on a thread of its own, could not share it (direct video)
+	SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
 
 	if(!wake_target_.empty())
 	{

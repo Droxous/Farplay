@@ -50,22 +50,30 @@ ID3D11Device *renderer_device(SDL_Renderer *renderer)
 
 } // namespace
 
-AVBufferRef *direct_video_device(SDL_Renderer *renderer)
+AVBufferRef *direct_video_device(SDL_Renderer *renderer, std::string *why)
 {
+	auto no = [why](const char *reason) -> AVBufferRef * {
+		if(why)
+			*why = reason;
+		return nullptr;
+	};
 	ID3D11Device *device = renderer_device(renderer);
 	if(!device)
-		return nullptr;
-	// The decoder works on a thread of its own while the main thread draws: the device
-	// has to be told that it is used from more than one
+		return no("the app isn't drawing with Direct3D 11");
+	// The decoder works on a thread of its own while the main thread draws. A device
+	// made for one thread only can't be turned into one for two.
+	if(device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+		return no("the graphics device was set up for a single thread");
+	// It has to be told that it is used from more than one
 	ID3D10Multithread *multithread = nullptr;
 	if(FAILED(device->QueryInterface(__uuidof(ID3D10Multithread), (void **)&multithread)) || !multithread)
-		return nullptr;
+		return no("the graphics device can't be shared between drawing and decoding");
 	multithread->SetMultithreadProtected(TRUE);
 	multithread->Release();
 
 	AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
 	if(!ref)
-		return nullptr;
+		return no("out of memory");
 	AVD3D11VADeviceContext *hw = (AVD3D11VADeviceContext *)((AVHWDeviceContext *)ref->data)->hwctx;
 	// FFmpeg releases the device when the last reference to this context goes
 	device->AddRef();
@@ -73,7 +81,7 @@ AVBufferRef *direct_video_device(SDL_Renderer *renderer)
 	if(av_hwdevice_ctx_init(ref) < 0)
 	{
 		av_buffer_unref(&ref);
-		return nullptr;
+		return no("the graphics device the app draws with offers no video decoding");
 	}
 	return ref;
 }
@@ -126,8 +134,10 @@ bool direct_video_copy(SDL_Renderer *renderer, SDL_Texture *texture, const AVFra
 
 #else
 
-AVBufferRef *direct_video_device(SDL_Renderer *)
+AVBufferRef *direct_video_device(SDL_Renderer *, std::string *why)
 {
+	if(why)
+		*why = "it needs Windows and Direct3D 11";
 	return nullptr;
 }
 

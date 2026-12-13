@@ -64,9 +64,15 @@ void VideoRenderer::reset()
 	has_picture_ = false;
 }
 
-AVBufferRef *VideoRenderer::direct_device() const
+AVBufferRef *VideoRenderer::direct_device(std::string *why) const
 {
-	return supports_nv12_ ? direct_video_device(renderer_) : nullptr;
+	if(!supports_nv12_)
+	{
+		if(why)
+			*why = "the renderer can't draw the kind of picture the graphics card decodes";
+		return nullptr;
+	}
+	return direct_video_device(renderer_, why);
 }
 
 bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace, SDL_TextureAccess access)

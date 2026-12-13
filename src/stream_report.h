@@ -38,6 +38,8 @@ class StreamReport
 		struct Device
 		{
 			std::string decoder;
+			// Direct video (Windows): "in use", or why not. Empty when it isn't switched on.
+			std::string direct_video;
 			std::string renderer;
 			double refresh_hz = 0;
 			bool vsync = true;

@@ -315,6 +315,11 @@ StreamReport::Summary StreamReport::summary_locked() const
 		s.findings.push_back(fmt("From arriving to being handed to the display, a picture typically spent %.1f ms in the app "
 			"(19 out of 20: less than %.1f ms).", s.in_app.typical, s.in_app.p95));
 
+	// Switched on and then not doing anything is worth knowing, though it does no harm
+	if(!device_.direct_video.empty() && device_.direct_video != "in use")
+		s.findings.push_back(fmt("Direct video is switched on but was %s. Pictures took the usual way through memory.",
+			device_.direct_video.c_str()));
+
 	// Whether the network has been named as a cause already, for the wording further down
 	bool network_named = false;
 	double lost_share = (double)s.lost / (double)(s.arrived + s.lost);
@@ -421,6 +426,8 @@ std::string StreamReport::text(size_t max_rows) const
 	out += fmt("Stream: %dx%d at %d pictures a second, %s, up to %d kbit/s, %s\n", setup_.width, setup_.height, setup_.fps,
 		setup_.codec.c_str(), setup_.bitrate_kbps, setup_.home_network ? "home network" : "over the internet");
 	out += fmt("Decoder: %s\n", device_.decoder.empty() ? "unknown" : device_.decoder.c_str());
+	if(!device_.direct_video.empty())
+		out += fmt("Direct video: %s\n", device_.direct_video.c_str());
 	out += fmt("Display: %s, %.0f Hz, vertical sync %s\n", device_.renderer.empty() ? "unknown" : device_.renderer.c_str(),
 		device_.refresh_hz, device_.vsync ? "on" : "off");
 	out += "Length: " + length_text(s.seconds) + "\n";

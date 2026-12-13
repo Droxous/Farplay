@@ -190,12 +190,13 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		decoder_config.height = (int)profile.height;
 		decoder_config.fps = (int)profile.max_fps;
 		AVBufferRef *direct_device = nullptr;
-		if(settings_.direct_video && settings_.hardware_decoding)
-		{
-			direct_device = renderer_.direct_device();
-			if(!direct_device)
-				LOGI("Direct video isn't possible with this renderer");
-		}
+		direct_asked_ = settings_.direct_video;
+		direct_why_.clear();
+		if(direct_asked_ && !settings_.hardware_decoding)
+			direct_why_ = "hardware decoding is switched off";
+		else if(direct_asked_)
+			direct_device = renderer_.direct_device(&direct_why_);
+		const bool direct_tried = direct_device != nullptr;
 		decoder_config.direct_device = direct_device;
 		bool decoder_ok = decoder_.init(decoder_config, error);
 		if(!decoder_ok && profile.codec != CHIAKI_CODEC_H264)
@@ -210,6 +211,10 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		if(!decoder_ok)
 			return false;
 		direct_video_ = decoder_.direct();
+		if(direct_tried && !direct_video_)
+			direct_why_ = "the decoder couldn't work with the graphics device the app draws with";
+		if(direct_asked_)
+			LOGI("Direct video: %s", direct_text().c_str());
 		decoder_.set_direct_output(direct_video_ && settings_.sharpen == 0);
 		decoder_.set_frame_callback([] { wake_main(); });
 		// Decoding gets a thread of its own, so the thread the stream arrives on is back
@@ -698,6 +703,21 @@ void StreamSession::set_display(const std::string &renderer, double refresh_hz, 
 	report_.set_device(report_device_);
 }
 
+std::string StreamSession::direct_text()
+{
+	if(!direct_asked_)
+		return std::string();
+	if(!direct_why_.empty())
+		return "not used: " + direct_why_;
+	if(!direct_video_)
+		return "stopped: a picture couldn't be shown straight from the graphics card";
+	if(!decoder_.direct())
+		return "stopped: decoding with the graphics device the app draws with kept failing";
+	if(settings_.sharpen != 0)
+		return "not used while sharpening is on";
+	return "in use";
+}
+
 void StreamSession::finish_report()
 {
 	// What happened since the last reading still counts
@@ -718,6 +738,12 @@ void StreamSession::report_reading(Uint64 now)
 		if(!report_device_.decoder.empty())
 			report_.note("decoder is now " + decoder, now_ns);
 		report_device_.decoder = decoder;
+		report_.set_device(report_device_);
+	}
+	std::string direct = direct_text();
+	if(direct != report_device_.direct_video)
+	{
+		report_device_.direct_video = direct;
 		report_.set_device(report_device_);
 	}
 	int requests = keyframe_requests_;
@@ -862,6 +888,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 				setup.home_network = !params_.psn;
 				report_.begin(setup, SDL_GetTicksNS());
 				report_device_.decoder = decoder_.description();
+				report_device_.direct_video = direct_text();
 				report_.set_device(report_device_);
 			}
 			if(callbacks_.connected)

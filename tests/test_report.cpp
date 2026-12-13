@@ -40,6 +40,7 @@ struct Scenario
 	int draw_stall_every = 0;
 	double draw_stall_ms = 0;
 	std::string decoder = "hevc (d3d11va)";
+	std::string direct_video;
 };
 
 void run(StreamReport &report, const Scenario &sc)
@@ -57,6 +58,7 @@ void run(StreamReport &report, const Scenario &sc)
 	report.begin(setup, t0);
 	StreamReport::Device device;
 	device.decoder = sc.decoder;
+	device.direct_video = sc.direct_video;
 	device.renderer = "direct3d11";
 	device.refresh_hz = 60;
 	report.set_device(device);
@@ -302,6 +304,35 @@ TEST(report_shows_when_drawing_stalled)
 	s = busy.summary();
 	CHECK(s.trouble);
 	CHECK(mentions(s, "Drawing took long"));
+}
+
+TEST(report_says_whether_direct_video_was_used)
+{
+	// Not switched on: not a word about it
+	StreamReport off;
+	Scenario sc;
+	run(off, sc);
+	CHECK(off.text().find("Direct video") == std::string::npos);
+
+	StreamReport used;
+	sc.decoder = "hevc (d3d11va, direct)";
+	sc.direct_video = "in use";
+	run(used, sc);
+	CHECK(used.text().find("\nDirect video: in use\n") != std::string::npos);
+	CHECK(!mentions(used.summary(), "Direct video"));
+	CHECK(mentions(used.summary(), "Nothing stood out"));
+
+	// Switched on, and declined without anything else going wrong
+	StreamReport declined;
+	sc.decoder = "hevc (d3d11va)";
+	sc.direct_video = "not used: the decoder couldn't work with the graphics device the app draws with";
+	run(declined, sc);
+	StreamReport::Summary s = declined.summary();
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "Direct video is switched on but was not used: the decoder couldn't work with the graphics device the app draws with. "
+		"Pictures took the usual way through memory."));
+	CHECK(mentions(s, "Nothing else stood out"));
+	CHECK(declined.text().find("\nDirect video: not used: the decoder") != std::string::npos);
 }
 
 TEST(report_names_this_device)

@@ -255,6 +255,11 @@ class StreamSession
 		bool picture_arrived_ = false;
 		// Pictures stay on the graphics card (Settings::direct_video), until that fails once
 		bool direct_video_ = false;
+		// It was asked for when the stream began, and what stood in its way if anything did
+		bool direct_asked_ = false;
+		std::string direct_why_;
+		// For the report: "in use", or why not. Empty when it wasn't asked for.
+		std::string direct_text();
 		double app_ms_ = 0;
 		Uint64 last_reading_ms_ = 0;
 		// Keyframes asked for because a picture couldn't be decoded (streaming thread)

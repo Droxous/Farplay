@@ -28,8 +28,8 @@ class VideoRenderer
 		// Whether 10 bit HDR pictures can be shown without flattening them to 8 bit
 		bool supports_hdr() const { return supports_p010_; }
 		// A device for the decoder with which pictures can stay on the graphics card
-		// (see direct_video.h), or nullptr. The caller owns the reference.
-		AVBufferRef *direct_device() const;
+		// (see direct_video.h), or nullptr, with why not. The caller owns the reference.
+		AVBufferRef *direct_device(std::string *why = nullptr) const;
 
 		// Copies the picture into the texture. The frame stays owned by the caller.
 		bool upload(const AVFrame *frame);

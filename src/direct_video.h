@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include <string>
 #include <SDL3/SDL.h>
 
 struct AVBufferRef;
@@ -16,8 +17,9 @@ namespace fp {
 // Everything here does nothing on other systems, and on Windows with another renderer.
 
 // A decoding device for FFmpeg that is the renderer's own, or nullptr when that isn't
-// possible. The caller owns the reference (av_buffer_unref).
-AVBufferRef *direct_video_device(SDL_Renderer *renderer);
+// possible; why then says in a few words what stood in the way. The caller owns the
+// reference (av_buffer_unref).
+AVBufferRef *direct_video_device(SDL_Renderer *renderer, std::string *why = nullptr);
 
 // Whether the frame is a picture on the graphics card of the kind handled here
 bool direct_video_frame(const AVFrame *frame);

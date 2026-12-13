@@ -428,6 +428,8 @@ TEST(direct_video_on_the_renderers_device)
 		std::printf("    skipped: no display (%s)\n", SDL_GetError());
 		return;
 	}
+	// As the app does: a device that drawing and decoding can share
+	SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
 	SDL_Window *window = SDL_CreateWindow("Farplay test", kWidth, kHeight, SDL_WINDOW_HIDDEN);
 	SDL_Renderer *sdl_renderer = window ? SDL_CreateRenderer(window, "direct3d11") : nullptr;
 	if(!sdl_renderer)
@@ -442,9 +444,12 @@ TEST(direct_video_on_the_renderers_device)
 	auto stream = encode_stream(AV_CODEC_ID_H264, count);
 	{
 		VideoRenderer renderer(sdl_renderer);
-		AVBufferRef *device = renderer.direct_device();
+		std::string why;
+		AVBufferRef *device = renderer.direct_device(&why);
 		if(!device)
-			std::printf("    this renderer's device can't be used for decoding\n");
+			std::printf("    this renderer's device can't be used for decoding: %s\n", why.c_str());
+		else
+			CHECK(why.empty());
 		if(!stream.empty())
 		{
 			VideoDecoder decoder;
