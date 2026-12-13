@@ -127,6 +127,8 @@ void StreamSession::apply_settings()
 	touch_.set_ps5_touchpad(is_ps5());
 	assist_.configure(settings_.controls());
 	renderer_.set_sharpen(settings_.sharpen);
+	// Sharpening works on the picture in memory, where a direct picture never is
+	decoder_.set_direct_output(direct_video_ && settings_.sharpen == 0);
 	// Phones and tablets have nowhere the user could reach to put a video file
 	recorder_.set_replay_seconds(is_mobile_platform() || params_.controller_only ? 0 : settings_.replay_seconds);
 	if(settings_.touch_controls == TouchControlsMode::Always || (params_.controller_only && is_mobile_platform()))
@@ -187,17 +189,28 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		decoder_config.width = (int)profile.width;
 		decoder_config.height = (int)profile.height;
 		decoder_config.fps = (int)profile.max_fps;
-		if(!decoder_.init(decoder_config, error))
+		AVBufferRef *direct_device = nullptr;
+		if(settings_.direct_video && settings_.hardware_decoding)
 		{
-			if(profile.codec == CHIAKI_CODEC_H264)
-				return false;
+			direct_device = renderer_.direct_device();
+			if(!direct_device)
+				LOGI("Direct video isn't possible with this renderer");
+		}
+		decoder_config.direct_device = direct_device;
+		bool decoder_ok = decoder_.init(decoder_config, error);
+		if(!decoder_ok && profile.codec != CHIAKI_CODEC_H264)
+		{
 			// No HEVC decoder on this device: H.264 always works
 			LOGW("%s. Falling back to H.264.", error.c_str());
 			profile.codec = CHIAKI_CODEC_H264;
 			decoder_config.codec = profile.codec;
-			if(!decoder_.init(decoder_config, error))
-				return false;
+			decoder_ok = decoder_.init(decoder_config, error);
 		}
+		av_buffer_unref(&direct_device);
+		if(!decoder_ok)
+			return false;
+		direct_video_ = decoder_.direct();
+		decoder_.set_direct_output(direct_video_ && settings_.sharpen == 0);
 		decoder_.set_frame_callback([] { wake_main(); });
 		// Decoding gets a thread of its own, so the thread the stream arrives on is back
 		// with the network and the sound at once
@@ -617,6 +630,21 @@ bool StreamSession::update()
 		picture_.decode_ms = timing.decode_ms;
 		picture_.taken_ns = SDL_GetTicksNS();
 		new_picture = renderer_.upload(frame);
+		if(!new_picture && frame->hw_frames_ctx)
+		{
+			// The picture couldn't be shown from the graphics card. From here on the
+			// decoder hands them out in memory, as it does without direct video.
+			LOGW("Direct video didn't work: pictures go through memory from here on");
+			report_.note("direct video didn't work: pictures go through memory", picture_.taken_ns);
+			direct_video_ = false;
+			decoder_.set_direct_output(false);
+			if(AVFrame *copy = VideoDecoder::download(frame))
+			{
+				av_frame_free(&frame);
+				frame = copy;
+				new_picture = renderer_.upload(frame);
+			}
+		}
 		picture_pending_ = new_picture;
 		av_frame_free(&shown_frame_);
 		shown_frame_ = frame;
@@ -740,6 +768,19 @@ StreamSession::Stats StreamSession::stats()
 
 bool StreamSession::save_screenshot(const std::string &path, std::string &error)
 {
+	if(shown_frame_ && shown_frame_->hw_frames_ctx)
+	{
+		// The picture is on the graphics card: fetch a copy to write out
+		AVFrame *copy = VideoDecoder::download(shown_frame_);
+		if(!copy)
+		{
+			error = "the picture couldn't be read from the graphics card";
+			return false;
+		}
+		bool ok = save_frame_png(copy, path, error);
+		av_frame_free(&copy);
+		return ok;
+	}
 	return save_frame_png(shown_frame_, path, error);
 }
 

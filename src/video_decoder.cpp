@@ -64,6 +64,9 @@ bool VideoDecoder::init(const Config &config, std::string &error)
 {
 	shutdown();
 	config_ = config;
+	config_.direct_device = nullptr;
+	if(config.direct_device)
+		direct_device_ = av_buffer_ref(config.direct_device);
 	header_.clear();
 	header_size_ = 0;
 	{
@@ -97,6 +100,9 @@ void VideoDecoder::shutdown()
 		close_locked();
 		if(packet_)
 			av_packet_free(&packet_);
+		if(direct_device_)
+			av_buffer_unref(&direct_device_);
+		direct_output_ = true;
 	}
 	std::lock_guard<std::mutex> lock(frame_mutex_);
 	if(pending_)
@@ -161,6 +167,7 @@ void VideoDecoder::close_locked()
 		av_buffer_unref(&hw_device_);
 	hw_pix_fmt_ = AV_PIX_FMT_NONE;
 	hardware_active_ = false;
+	direct_active_ = false;
 	async_output_ = false;
 	hw_format_refused_ = false;
 	consecutive_errors_ = 0;
@@ -170,6 +177,7 @@ void VideoDecoder::publish_info_locked()
 {
 	std::lock_guard<std::mutex> lock(info_mutex_);
 	reported_hardware_ = hardware_active_ && !hw_format_refused_;
+	reported_direct_ = direct_active_ && !hw_format_refused_;
 	reported_description_ = hardware_active_ && hw_format_refused_ ? description_ + " -> software" : description_;
 }
 
@@ -198,7 +206,7 @@ enum AVPixelFormat VideoDecoder::get_format_cb(AVCodecContext *ctx, const enum A
 	return AV_PIX_FMT_NONE;
 }
 
-bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type)
+bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type, AVBufferRef *shared)
 {
 	enum AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
 	for(int i = 0;; i++)
@@ -216,7 +224,15 @@ bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type)
 		return false;
 
 	AVBufferRef *device = nullptr;
-	int r = av_hwdevice_ctx_create(&device, type, nullptr, nullptr, 0);
+	int r = 0;
+	if(shared)
+	{
+		device = av_buffer_ref(shared);
+		if(!device)
+			return false;
+	}
+	else
+		r = av_hwdevice_ctx_create(&device, type, nullptr, nullptr, 0);
 	if(r < 0)
 	{
 		LOGI("Hardware decoder %s is not available: %s", av_hwdevice_get_type_name(type), av_error(r).c_str());
@@ -235,6 +251,10 @@ bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type)
 	ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	ctx->flags2 |= AV_CODEC_FLAG2_FAST;
 	ctx->thread_count = 1;
+	// Pictures that stay on the graphics card are held on to for longer: one waiting to
+	// be shown, the one on screen, one being handed over
+	if(shared)
+		ctx->extra_hw_frames = 4;
 	ctx->width = config_.width;
 	ctx->height = config_.height;
 	ctx->framerate = AVRational{config_.fps, 1};
@@ -253,7 +273,8 @@ bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type)
 	ctx_ = ctx;
 	hw_device_ = device;
 	hardware_active_ = true;
-	description_ = std::string(codec->name) + " (" + av_hwdevice_get_type_name(type) + ")";
+	direct_active_ = shared != nullptr;
+	description_ = std::string(codec->name) + " (" + av_hwdevice_get_type_name(type) + (shared ? ", direct)" : ")");
 	return true;
 }
 
@@ -310,6 +331,18 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 #endif
 		if(codec)
 		{
+			// With the renderer's own device first, when there is one
+			if(direct_device_)
+			{
+				AVHWDeviceType type = ((AVHWDeviceContext *)direct_device_->data)->type;
+				if(open_with_hw_type(codec, type, direct_device_))
+				{
+					publish_info_locked();
+					LOGI("Video decoder: %s", description_.c_str());
+					return true;
+				}
+				LOGW("The decoder couldn't work with the renderer's device: decoding the usual way");
+			}
 			for(AVHWDeviceType type : preferred_hw_types())
 			{
 				if(open_with_hw_type(codec, type))
@@ -463,9 +496,18 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_n
 		// The GPU decoder opened but can't actually decode this stream. Reporting the
 		// failure makes the console send a fresh keyframe for the software decoder,
 		// which first needs the parameter sets the old decoder was given.
-		LOGW("Hardware decoding keeps failing, switching to software decoding");
+		// With the renderer's device, the usual hardware decoder gets its turn first
+		const bool was_direct = direct_active_;
+		if(was_direct)
+		{
+			LOGW("Decoding with the renderer's device keeps failing, switching to the usual hardware decoding");
+			close_locked();
+			av_buffer_unref(&direct_device_);
+		}
+		else
+			LOGW("Hardware decoding keeps failing, switching to software decoding");
 		std::string error;
-		if(!open(false, error))
+		if(!open(was_direct, error))
 			LOGE("Software decoder could not be started: %s", error.c_str());
 		else if(header_size_ > 0)
 			decode_locked(header_.data(), header_size_, true);
@@ -537,25 +579,15 @@ bool VideoDecoder::collect_locked(uint64_t start_ns)
 		return true; // parameter sets only, or the decoder is still buffering
 
 	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)newest->format);
-	if(desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
+	// With the renderer's device the picture can stay where it is
+	const bool stays = direct_active_ && direct_output_ && newest->format == hw_pix_fmt_;
+	if(desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) && !stays)
 	{
 		// Copy the picture out of GPU memory so any renderer can show it
-		AVFrame *sw = av_frame_alloc();
-		if(!sw)
-		{
-			av_frame_free(&newest);
-			return false;
-		}
-		r = av_hwframe_transfer_data(sw, newest, 0);
-		if(r < 0)
-		{
-			LOGW("Could not read back a hardware decoded frame: %s", av_error(r).c_str());
-			av_frame_free(&sw);
-			av_frame_free(&newest);
-			return false;
-		}
-		av_frame_copy_props(sw, newest);
+		AVFrame *sw = download(newest);
 		av_frame_free(&newest);
+		if(!sw)
+			return false;
 		newest = sw;
 	}
 
@@ -615,6 +647,30 @@ AVFrame *VideoDecoder::take_frame(Timing *timing)
 	if(frame && timing)
 		*timing = pending_timing_;
 	return frame;
+}
+
+AVFrame *VideoDecoder::download(const AVFrame *frame)
+{
+	if(!frame || !frame->hw_frames_ctx)
+		return nullptr;
+	AVFrame *sw = av_frame_alloc();
+	if(!sw)
+		return nullptr;
+	int r = av_hwframe_transfer_data(sw, frame, 0);
+	if(r < 0)
+	{
+		LOGW("Could not read back a hardware decoded frame: %s", av_error(r).c_str());
+		av_frame_free(&sw);
+		return nullptr;
+	}
+	av_frame_copy_props(sw, frame);
+	return sw;
+}
+
+bool VideoDecoder::direct()
+{
+	std::lock_guard<std::mutex> lock(info_mutex_);
+	return reported_direct_;
 }
 
 std::string VideoDecoder::description()

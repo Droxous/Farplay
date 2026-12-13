@@ -37,6 +37,10 @@ class VideoDecoder
 			int width = 1920;
 			int height = 1080;
 			int fps = 60;
+			// A hardware device to decode with instead of one of the decoder's own, for
+			// pictures that stay on the graphics card (see direct_video.h), or nullptr.
+			// Only looked at during init(); the decoder keeps a reference of its own.
+			AVBufferRef *direct_device = nullptr;
 		};
 
 		struct Stats
@@ -86,6 +90,16 @@ class VideoDecoder
 		// itself for decoders that need it.
 		void set_collect_on_take(bool on) { async_output_ = on; }
 
+		// With a direct device: whether pictures are handed out as they are on the graphics
+		// card (on by default) or copied into memory like without one. Can be changed at
+		// any time; applies from the next picture.
+		void set_direct_output(bool on) { direct_output_ = on; }
+		// Whether the decoder is working with the direct device
+		bool direct();
+		// A copy in memory of a picture that is on the graphics card, or nullptr. The
+		// picture itself stays as it is.
+		static AVFrame *download(const AVFrame *frame);
+
 		// e.g. "hevc (vaapi)" or "h264 (software)"
 		std::string description();
 		bool using_hardware();
@@ -99,7 +113,8 @@ class VideoDecoder
 
 	private:
 		bool open(bool hardware, std::string &error);
-		bool open_with_hw_type(const AVCodec *codec, AVHWDeviceType type);
+		// shared: the device to use, instead of making one
+		bool open_with_hw_type(const AVCodec *codec, AVHWDeviceType type, AVBufferRef *shared = nullptr);
 		bool open_software(const AVCodec *codec, const char *label);
 		void close_locked();
 		// Copies what description() and using_hardware() report; with the codec state locked
@@ -123,6 +138,11 @@ class VideoDecoder
 		bool hardware_active_ = false;
 		// What description() and using_hardware() report, readable while a picture is being decoded
 		bool reported_hardware_ = false;
+		bool reported_direct_ = false;
+		// The device given in the configuration, and whether it is the one in use
+		AVBufferRef *direct_device_ = nullptr;
+		bool direct_active_ = false;
+		std::atomic<bool> direct_output_{true};
 		std::string reported_description_;
 		// The decoder returns pictures some time after their data went in (Android's MediaCodec)
 		std::atomic<bool> async_output_{false};

@@ -228,6 +228,10 @@ void App::draw_settings()
 			if(begin_rows("display"))
 			{
 				changed |= toggle_row("Hardware decoding", "Decodes video on the graphics chip. Turn off only if the picture is broken.", &settings.hardware_decoding);
+				if(SDL_strcmp(SDL_GetPlatform(), "Windows") == 0 || demo_mode_ == "settings-direct")
+					changed |= toggle_row("Direct video", "Experimental. Decoded pictures stay on the graphics card instead of being copied into memory and back, "
+						"which saves a few milliseconds for each one. Needs hardware decoding, and is not used while sharpening is on. "
+						"Turn it off again if the picture is black, green or flickers. Applies from the next connection.", &settings.direct_video);
 				changed |= toggle_row("VSync", "Prevents tearing. Turning it off can lower the delay slightly.", &settings.vsync);
 				if(!is_mobile_platform())
 					changed |= toggle_row("Full screen while streaming", "F11 switches at any time.", &settings.fullscreen);

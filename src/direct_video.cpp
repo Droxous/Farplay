@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "direct_video.h"
+
+extern "C" {
+#include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+}
+
+// Only where FFmpeg was built with Direct3D 11 decoding
+#if defined(_WIN32) && __has_include(<libavutil/hwcontext_d3d11va.h>)
+#define FARPLAY_DIRECT_VIDEO 1
+#include <d3d10.h>
+#include <d3d11.h>
+extern "C" {
+#include <libavutil/hwcontext_d3d11va.h>
+}
+#endif
+
+namespace fp {
+
+bool direct_video_frame(const AVFrame *frame)
+{
+	return frame && frame->format == AV_PIX_FMT_D3D11 && frame->data[0] && frame->hw_frames_ctx;
+}
+
+SDL_PixelFormat direct_video_format(const AVFrame *frame)
+{
+	if(!direct_video_frame(frame))
+		return SDL_PIXELFORMAT_UNKNOWN;
+	const AVHWFramesContext *frames = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
+	switch(frames->sw_format)
+	{
+		case AV_PIX_FMT_NV12: return SDL_PIXELFORMAT_NV12;
+		case AV_PIX_FMT_P010LE: return SDL_PIXELFORMAT_P010;
+		default: return SDL_PIXELFORMAT_UNKNOWN;
+	}
+}
+
+#if defined(FARPLAY_DIRECT_VIDEO)
+
+namespace {
+
+ID3D11Device *renderer_device(SDL_Renderer *renderer)
+{
+	if(!renderer)
+		return nullptr;
+	return (ID3D11Device *)SDL_GetPointerProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_D3D11_DEVICE_POINTER, nullptr);
+}
+
+} // namespace
+
+AVBufferRef *direct_video_device(SDL_Renderer *renderer)
+{
+	ID3D11Device *device = renderer_device(renderer);
+	if(!device)
+		return nullptr;
+	// The decoder works on a thread of its own while the main thread draws: the device
+	// has to be told that it is used from more than one
+	ID3D10Multithread *multithread = nullptr;
+	if(FAILED(device->QueryInterface(__uuidof(ID3D10Multithread), (void **)&multithread)) || !multithread)
+		return nullptr;
+	multithread->SetMultithreadProtected(TRUE);
+	multithread->Release();
+
+	AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+	if(!ref)
+		return nullptr;
+	AVD3D11VADeviceContext *hw = (AVD3D11VADeviceContext *)((AVHWDeviceContext *)ref->data)->hwctx;
+	// FFmpeg releases the device when the last reference to this context goes
+	device->AddRef();
+	hw->device = device;
+	if(av_hwdevice_ctx_init(ref) < 0)
+	{
+		av_buffer_unref(&ref);
+		return nullptr;
+	}
+	return ref;
+}
+
+bool direct_video_copy(SDL_Renderer *renderer, SDL_Texture *texture, const AVFrame *frame)
+{
+	if(!renderer || !texture || !direct_video_frame(frame) || frame->width <= 0 || frame->height <= 0)
+		return false;
+	AVHWFramesContext *frames = (AVHWFramesContext *)frame->hw_frames_ctx->data;
+	if(!frames->device_ctx || frames->device_ctx->type != AV_HWDEVICE_TYPE_D3D11VA)
+		return false;
+	AVD3D11VADeviceContext *hw = (AVD3D11VADeviceContext *)frames->device_ctx->hwctx;
+	// A copy on the graphics card only works within one device
+	if(!hw || !hw->device_context || !hw->lock || !hw->unlock || hw->device != renderer_device(renderer))
+		return false;
+	ID3D11Texture2D *target = (ID3D11Texture2D *)SDL_GetPointerProperty(SDL_GetTextureProperties(texture),
+		SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, nullptr);
+	ID3D11Texture2D *source = (ID3D11Texture2D *)frame->data[0];
+	const UINT slice = (UINT)(uintptr_t)frame->data[1];
+	if(!target)
+		return false;
+
+	// The copy itself reports nothing when it can't be done, so what could go wrong is
+	// looked at before: the same kind of picture, and room for it on both sides
+	D3D11_TEXTURE2D_DESC from = {};
+	D3D11_TEXTURE2D_DESC to = {};
+	source->GetDesc(&from);
+	target->GetDesc(&to);
+	const UINT width = (UINT)frame->width;
+	const UINT height = (UINT)frame->height;
+	if(from.Format != to.Format || slice >= from.ArraySize || from.Width < width || from.Height < height
+		|| to.Width != width || to.Height != height || width % 2 || height % 2)
+		return false;
+
+	// The decoder's picture has a few rows more than are shown; only the visible part is taken
+	D3D11_BOX box;
+	box.left = 0;
+	box.top = 0;
+	box.front = 0;
+	box.right = width;
+	box.bottom = height;
+	box.back = 1;
+	// Whatever the renderer still has queued for this texture comes first
+	SDL_FlushRenderer(renderer);
+	hw->lock(hw->lock_ctx);
+	hw->device_context->CopySubresourceRegion(target, 0, 0, 0, 0, source, slice, &box);
+	hw->unlock(hw->lock_ctx);
+	return true;
+}
+
+#else
+
+AVBufferRef *direct_video_device(SDL_Renderer *)
+{
+	return nullptr;
+}
+
+bool direct_video_copy(SDL_Renderer *, SDL_Texture *, const AVFrame *)
+{
+	return false;
+}
+
+#endif
+
+} // namespace fp

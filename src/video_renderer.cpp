@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "video_renderer.h"
+#include "direct_video.h"
 #include "log.h"
 #include "sharpen.h"
 
@@ -63,14 +64,19 @@ void VideoRenderer::reset()
 	has_picture_ = false;
 }
 
-bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace)
+AVBufferRef *VideoRenderer::direct_device() const
 {
-	if(texture_ && format_ == format && width_ == width && height_ == height && colorspace_ == colorspace)
+	return supports_nv12_ ? direct_video_device(renderer_) : nullptr;
+}
+
+bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace, SDL_TextureAccess access)
+{
+	if(texture_ && format_ == format && width_ == width && height_ == height && colorspace_ == colorspace && access_ == access)
 		return true;
 	reset();
 	SDL_PropertiesID props = SDL_CreateProperties();
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, format);
-	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, access);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, width);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, height);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, colorspace);
@@ -84,6 +90,7 @@ bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height
 	SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
 	SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
 	format_ = format;
+	access_ = access;
 	colorspace_ = colorspace;
 	width_ = width;
 	height_ = height;
@@ -123,10 +130,32 @@ bool VideoRenderer::upload_converted(const AVFrame *frame)
 	return SDL_UpdateYUVTexture(texture_, nullptr, planes[0], strides[0], planes[1], strides[1], planes[2], strides[2]);
 }
 
+bool VideoRenderer::upload_direct(const AVFrame *frame)
+{
+	// The picture is on the graphics card already: it is copied there, into a texture of
+	// the same kind. Nothing passes through memory, so there is nothing to sharpen either.
+	SDL_PixelFormat format = direct_video_format(frame);
+	if(format == SDL_PIXELFORMAT_UNKNOWN || (format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
+		|| (format == SDL_PIXELFORMAT_P010 && !supports_p010_) || frame->width % 2 || frame->height % 2)
+		return false;
+	if(!ensure_texture(format, frame->width, frame->height, frame_colorspace(frame), SDL_TEXTUREACCESS_STATIC))
+		return false;
+	if(!direct_video_copy(renderer_, texture_, frame))
+	{
+		// A texture that was never filled must not be drawn
+		reset();
+		return false;
+	}
+	has_picture_ = true;
+	return true;
+}
+
 bool VideoRenderer::upload(const AVFrame *frame)
 {
 	if(!frame || frame->width <= 0 || frame->height <= 0 || !frame->data[0])
 		return false;
+	if(direct_video_frame(frame))
+		return upload_direct(frame);
 	int w = frame->width, h = frame->height;
 	SDL_Colorspace cs = frame_colorspace(frame);
 	bool ok = false;

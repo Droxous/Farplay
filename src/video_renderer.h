@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 
 extern "C" {
+#include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 }
 
@@ -26,6 +27,9 @@ class VideoRenderer
 
 		// Whether 10 bit HDR pictures can be shown without flattening them to 8 bit
 		bool supports_hdr() const { return supports_p010_; }
+		// A device for the decoder with which pictures can stay on the graphics card
+		// (see direct_video.h), or nullptr. The caller owns the reference.
+		AVBufferRef *direct_device() const;
 
 		// Copies the picture into the texture. The frame stays owned by the caller.
 		bool upload(const AVFrame *frame);
@@ -46,13 +50,16 @@ class VideoRenderer
 			SDL_FRect &src, SDL_FRect &dst);
 
 	private:
-		bool ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace);
+		bool ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace,
+			SDL_TextureAccess access = SDL_TEXTUREACCESS_STREAMING);
 		bool upload_converted(const AVFrame *frame);
+		bool upload_direct(const AVFrame *frame);
 
 		SDL_Renderer *renderer_;
 		SDL_Texture *texture_ = nullptr;
 		SDL_PixelFormat format_ = SDL_PIXELFORMAT_UNKNOWN;
 		SDL_Colorspace colorspace_ = SDL_COLORSPACE_UNKNOWN;
+		SDL_TextureAccess access_ = SDL_TEXTUREACCESS_STREAMING;
 		int width_ = 0;
 		int height_ = 0;
 		bool has_picture_ = false;

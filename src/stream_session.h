@@ -253,6 +253,8 @@ class StreamSession
 		StreamReport::Picture picture_;
 		bool picture_pending_ = false;
 		bool picture_arrived_ = false;
+		// Pictures stay on the graphics card (Settings::direct_video), until that fails once
+		bool direct_video_ = false;
 		double app_ms_ = 0;
 		Uint64 last_reading_ms_ = 0;
 		// Keyframes asked for because a picture couldn't be decoded (streaming thread)

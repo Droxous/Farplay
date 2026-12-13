@@ -375,6 +375,8 @@ TEST(profiles_saved_and_loaded)
 	s.auto_profiles = false;
 	s.sharpen = 40;
 	s.hdr_output = true;
+	s.direct_video = true;
+	s.stream_reports = false;
 	s.auto_quality = true;
 	s.auto_step_local = 2;
 	s.replay_seconds = 30;
@@ -400,6 +402,8 @@ TEST(profiles_saved_and_loaded)
 	CHECK_EQ(loaded.profiles[1].controls.stick_deadzone, 20);
 	CHECK_EQ(loaded.sharpen, 40);
 	CHECK(loaded.hdr_output);
+	CHECK(loaded.direct_video);
+	CHECK(!loaded.stream_reports);
 	CHECK(loaded.auto_quality);
 	CHECK_EQ(loaded.auto_step_local, 2);
 	CHECK_EQ(loaded.replay_seconds, 30);

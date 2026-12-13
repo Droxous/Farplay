@@ -419,6 +419,95 @@ TEST(decoder_falls_back_from_hardware)
 	CHECK(unused.take_frame() == nullptr);
 }
 
+TEST(direct_video_on_the_renderers_device)
+{
+	// Pictures that stay on the graphics card need a renderer that shares its device with
+	// the decoder: Windows with Direct3D 11. Anywhere else there is nothing to try.
+	if(!SDL_InitSubSystem(SDL_INIT_VIDEO))
+	{
+		std::printf("    skipped: no display (%s)\n", SDL_GetError());
+		return;
+	}
+	SDL_Window *window = SDL_CreateWindow("Farplay test", kWidth, kHeight, SDL_WINDOW_HIDDEN);
+	SDL_Renderer *sdl_renderer = window ? SDL_CreateRenderer(window, "direct3d11") : nullptr;
+	if(!sdl_renderer)
+	{
+		std::printf("    skipped: no Direct3D 11 renderer here\n");
+		if(window)
+			SDL_DestroyWindow(window);
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
+		return;
+	}
+	const int count = 12;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count);
+	{
+		VideoRenderer renderer(sdl_renderer);
+		AVBufferRef *device = renderer.direct_device();
+		if(!device)
+			std::printf("    this renderer's device can't be used for decoding\n");
+		if(!stream.empty())
+		{
+			VideoDecoder decoder;
+			VideoDecoder::Config config;
+			config.codec = CHIAKI_CODEC_H264;
+			config.hardware = true;
+			config.width = kWidth;
+			config.height = kHeight;
+			config.direct_device = device;
+			std::string error;
+			CHECK(decoder.init(config, error));
+			// The decoder holds on to the device by itself
+			av_buffer_unref(&device);
+			int pictures = 0;
+			int direct = 0;
+			for(size_t i = 0; i < stream.size(); i++)
+			{
+				// Not every graphics card takes a picture this small: a decoder that gives up
+				// and is replaced along the way is fine, a picture that can't be shown is not
+				decoder.push_sample(stream[i].data(), stream[i].size());
+				AVFrame *frame = decoder.take_frame();
+				if(!frame)
+					continue;
+				pictures++;
+				if(frame->hw_frames_ctx)
+					direct++;
+				CHECK_EQ(frame->width, kWidth);
+				CHECK_EQ(frame->height, kHeight);
+				CHECK(renderer.upload(frame));
+				av_frame_free(&frame);
+			}
+			std::printf("    %s: %d of %d pictures came out, %d stayed on the graphics card\n",
+				decoder.description().c_str(), pictures, count, direct);
+			if(pictures == count)
+			{
+				// The last picture on the "screen" is the pink it should be, whichever way it got there
+				SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 255);
+				SDL_RenderClear(sdl_renderer);
+				SDL_FRect area{0, 0, (float)kWidth, (float)kHeight};
+				renderer.draw(area, AspectMode::Stretch);
+				SDL_Rect middle{kWidth / 2, kHeight / 2, 1, 1};
+				SDL_Surface *pixel = SDL_RenderReadPixels(sdl_renderer, &middle);
+				CHECK(pixel != nullptr);
+				if(pixel)
+				{
+					Uint8 r = 0, g = 0, b = 0, a = 0;
+					CHECK(SDL_ReadSurfacePixel(pixel, 0, 0, &r, &g, &b, &a));
+					CHECK_NEAR(r, 238, 25);
+					CHECK_NEAR(g, 160, 25);
+					CHECK_NEAR(b, 143, 25);
+					SDL_DestroySurface(pixel);
+				}
+			}
+			decoder.shutdown();
+		}
+		else
+			av_buffer_unref(&device);
+	}
+	SDL_DestroyRenderer(sdl_renderer);
+	SDL_DestroyWindow(window);
+	SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
 namespace {
 
 bool wait_for(int timeout_ms, const std::function<bool()> &condition)

@@ -2459,7 +2459,7 @@ void App::setup_demo()
 	consoles_dirty_ = true;
 	refresh_consoles();
 
-	if(demo_mode_ == "settings")
+	if(demo_mode_ == "settings" || demo_mode_ == "settings-direct")
 		screen_ = Screen::Settings;
 	else if(demo_mode_ == "settings-controller")
 	{
