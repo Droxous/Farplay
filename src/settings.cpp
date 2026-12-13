@@ -731,6 +731,7 @@ std::string Settings::to_json() const
 		{"local", video_to_json(video_local)},
 		{"remote", video_to_json(video_remote)},
 		{"hardware_decoding", hardware_decoding},
+		{"direct_video", direct_video},
 		{"vsync", vsync},
 		{"fullscreen", fullscreen},
 		{"aspect", (int)aspect},
@@ -785,6 +786,7 @@ std::string Settings::to_json() const
 		{"wake_on_connect", wake_on_connect},
 		{"auto_reconnect", auto_reconnect},
 		{"verbose_log", verbose_log},
+		{"stream_reports", stream_reports},
 		{"port_guessing", port_guessing},
 		{"console_keyboard", console_keyboard},
 		{"connect_on_start", connect_on_start},
@@ -836,6 +838,7 @@ bool Settings::from_json(const std::string &text)
 		if(it->contains("remote"))
 			video_from_json((*it)["remote"], video_remote);
 		get(*it, "hardware_decoding", hardware_decoding);
+		get(*it, "direct_video", direct_video);
 		get(*it, "vsync", vsync);
 		get(*it, "fullscreen", fullscreen);
 		get_enum(*it, "aspect", aspect, 2);
@@ -925,6 +928,7 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "wake_on_connect", wake_on_connect);
 		get(*it, "auto_reconnect", auto_reconnect);
 		get(*it, "verbose_log", verbose_log);
+		get(*it, "stream_reports", stream_reports);
 		get(*it, "port_guessing", port_guessing);
 		get(*it, "console_keyboard", console_keyboard);
 		get(*it, "connect_on_start", connect_on_start);

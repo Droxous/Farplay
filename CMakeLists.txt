@@ -227,6 +227,8 @@ add_library(farplay_core STATIC
 	src/screenshot.cpp
 	src/audio.cpp
 	src/pacing.cpp
+	src/report_files.cpp
+	src/stream_report.cpp
 	src/stream_tuning.cpp
 	src/gamepads.cpp
 	src/keyboard.cpp

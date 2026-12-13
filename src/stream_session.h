@@ -7,6 +7,7 @@
 #include "keyboard.h"
 #include "recorder.h"
 #include "settings.h"
+#include "stream_report.h"
 #include "touch_controls.h"
 #include "video_decoder.h"
 #include "video_renderer.h"
@@ -79,6 +80,8 @@ class StreamSession
 			std::string decoder_name;
 			int width = 0, height = 0;
 			int audio_queue_ms = 0;
+			// From a picture's arrival to handing it to the display, smoothed. 0 = not known yet.
+			double app_ms = 0;
 			double rtt_ms = 0;
 			int controller_battery = -1; // percent, -1 unknown or on a cable
 		};
@@ -124,6 +127,17 @@ class StreamSession
 		bool update();
 		// Leaves the next picture out, once. See FramePacer.
 		void skip_next_picture() { skip_next_picture_ = true; }
+		// Whether the last update() found a picture, shown or left out
+		bool picture_arrived() const { return picture_arrived_; }
+		// Call when the picture update() returned true for has been handed to the display.
+		// display_wait_ms: how long the display took to accept it.
+		void picture_presented(double display_wait_ms);
+		// What the pictures are shown with, for the stream report
+		void set_display(const std::string &renderer, double refresh_hz, bool vsync);
+		// How the stream went, see StreamReport. Empty when reports are turned off.
+		const StreamReport &report() const { return report_; }
+		// Closes the report: nothing is added to it from here on
+		void finish_report();
 		// Re-reads volume, key map and similar from the settings
 		void apply_settings();
 		// Where the picture is on screen, in the coordinates mouse events use
@@ -159,6 +173,7 @@ class StreamSession
 		void send_input(bool force);
 		void post(std::function<void()> fn);
 		void update_dualsense_intensity();
+		void report_reading(Uint64 now);
 
 		const Settings &settings_;
 		Gamepads &gamepads_;
@@ -229,6 +244,20 @@ class StreamSession
 		int fps_window_frames_ = 0;
 		bool skip_next_picture_ = false;
 		int frames_skipped_ = 0;
+
+		// What the stream was started with
+		ChiakiConnectVideoProfile profile_{};
+		StreamReport report_;
+		StreamReport::Device report_device_;
+		// The picture last uploaded, until it has been handed to the display
+		StreamReport::Picture picture_;
+		bool picture_pending_ = false;
+		bool picture_arrived_ = false;
+		double app_ms_ = 0;
+		Uint64 last_reading_ms_ = 0;
+		// Keyframes asked for because a picture couldn't be decoded (streaming thread)
+		std::atomic<int> keyframe_requests_{0};
+		int keyframe_requests_noted_ = 0;
 		double fps_ = 0;
 };
 

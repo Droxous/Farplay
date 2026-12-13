@@ -4,6 +4,7 @@
 #include "http.h"
 #include "log.h"
 #include "main_queue.h"
+#include "report_files.h"
 #include "ui.h"
 #include "screenshot.h"
 #include "shortcuts.h"
@@ -936,6 +937,7 @@ void App::start_session(const StreamSession::Params &params)
 		health_unstable_seconds_ = 0;
 		SDL_DisableScreenSaver();
 		stream_tuning_begin();
+		report_display();
 		frame_pacer_.reset();
 		last_picture_ms_ = 0;
 		if(discovery_)
@@ -1056,7 +1058,10 @@ void App::end_session()
 	{
 		// A recording is completed before the session goes, so that it can still be reported
 		if(!pending_session_delete_)
+		{
 			session_->finish_captures();
+			keep_stream_report();
+		}
 		pending_session_delete_ = true;
 	}
 	flow_.phase = ConnectPhase::Idle;
@@ -1081,6 +1086,59 @@ void App::end_session()
 	start_discovery();
 	consoles_dirty_ = true;
 	request_redraw();
+}
+
+void App::keep_stream_report()
+{
+	if(!session_ || !session_->report().started())
+		return;
+	session_->finish_report();
+	const StreamReport &report = session_->report();
+	StreamReport::Summary summary = report.summary();
+	report_text_ = report.text();
+	report_lines_.clear();
+	report_path_.clear();
+	for(const std::string &finding : summary.findings)
+		LOGI("Stream report: %s", finding.c_str());
+	if(demo_mode_.empty())
+	{
+		report_path_ = save_report(report_folder(), report_text_);
+		if(report_path_.empty())
+			LOGW("The stream report couldn't be saved");
+	}
+	if(summary.trouble)
+		toast("This stream had hiccups. Settings > General > Last stream says where.");
+}
+
+void App::open_stream_report()
+{
+	if(report_text_.empty() && demo_mode_.empty())
+		load_newest_report(report_folder(), report_text_, report_path_);
+	if(report_text_.empty())
+	{
+		toast("There is no stream report yet");
+		return;
+	}
+	report_lines_.clear();
+	size_t at = 0;
+	while(at < report_text_.size())
+	{
+		size_t nl = report_text_.find('\n', at);
+		if(nl == std::string::npos)
+			nl = report_text_.size();
+		report_lines_.push_back(report_text_.substr(at, nl - at));
+		at = nl + 1;
+	}
+	open_dialog(Dialog::StreamReport);
+}
+
+void App::report_display()
+{
+	if(!session_)
+		return;
+	const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
+	const char *name = renderer_ ? SDL_GetRendererName(renderer_) : nullptr;
+	session_->set_display(name ? name : "", mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 0, settings.vsync);
 }
 
 void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, bool error)
@@ -1772,7 +1830,8 @@ bool App::iterate()
 	{
 		session_->set_input_blocked(!streaming_input());
 		new_picture = session_->update();
-		if(new_picture)
+		// A picture that is left out is still a sign that pictures are flowing
+		if(session_->picture_arrived())
 			last_picture_ms_ = now;
 		if(screen_ == Screen::Stream)
 		{
@@ -1890,7 +1949,11 @@ bool App::iterate()
 		render();
 		last_render_ms_ = SDL_GetTicks();
 		if(new_picture)
+		{
+			if(session_)
+				session_->picture_presented(last_present_wait_ms_);
 			pace_picture(last_render_ms_);
+		}
 	}
 	else
 	{
@@ -2034,6 +2097,7 @@ void App::pace_picture(Uint64 now)
 		refresh_checked_ms_ = now;
 		const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
 		frame_pacer_.set_refresh_rate(mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0);
+		report_display();
 	}
 	frame_pacer_.shown(last_present_wait_ms_, now);
 	if(frame_pacer_.take_skip())
@@ -2444,6 +2508,64 @@ void App::setup_demo()
 		test_.result.jitter_ms = demo_mode_ == "connection-test" ? 1.1 : 14.5;
 		test_.result.finished = true;
 		open_dialog(Dialog::ConnectionTest);
+	}
+	else if(demo_mode_ == "stream-report")
+	{
+		// Twenty minutes on Wi-Fi with a weak signal now and then
+		StreamReport report;
+		StreamReport::Setup setup;
+		setup.app_version = FARPLAY_VERSION;
+		setup.system = "Windows";
+		setup.when = "2026-03-14 20:15";
+		setup.width = 1920;
+		setup.height = 1080;
+		setup.fps = 60;
+		setup.bitrate_kbps = 15000;
+		setup.codec = "H.265";
+		report.begin(setup, 0);
+		StreamReport::Device device;
+		device.decoder = "hevc (d3d11va)";
+		device.renderer = "direct3d11";
+		device.refresh_hz = 60;
+		report.set_device(device);
+		const uint64_t ms = 1000000ull;
+		StreamReport::Reading reading;
+		uint32_t seed = 7;
+		auto random = [&seed] { seed = seed * 1664525u + 1013904223u; return (double)(seed >> 8) / 16777216.0; };
+		for(int i = 0; i < 20 * 60 * 60; i++)
+		{
+			int second = i / 60;
+			bool weak = second % 95 > 88; // a few bad seconds every minute and a half
+			if(weak && random() < 0.08)
+			{
+				reading.lost_total++;
+				continue;
+			}
+			uint64_t arrival = (uint64_t)i * 16666667ull + (uint64_t)(random() * (weak ? 45.0 : 2.5) * (double)ms);
+			report.arrived(arrival, 31000);
+			StreamReport::Picture p;
+			p.arrival_ns = arrival;
+			p.decode_ms = 1.6 + random() * 1.2;
+			p.decoded_ns = arrival + (uint64_t)(p.decode_ms * (double)ms);
+			p.taken_ns = p.decoded_ns + (uint64_t)(random() * 1.5 * (double)ms);
+			p.display_wait_ms = 0.4 + random() * 3.0;
+			p.shown_ns = p.taken_ns + (uint64_t)((0.8 + p.display_wait_ms) * (double)ms);
+			report.shown(p);
+			if(i % 60 == 59)
+			{
+				reading.ping_ms = (weak ? 14 : 4) + random() * 3;
+				reading.loss = weak ? 0.04 : 0.0;
+				reading.mbit = 13.5 + random() * 2;
+				reading.audio_queue_ms = (int)(weak ? 20 + random() * 60 : 38 + random() * 12);
+				reading.audio_speed = weak ? 0.985 : 1.0;
+				if(weak && second % 190 > 180 && second % 3 == 0)
+					reading.audio_dry_total++;
+				report.reading(reading, (uint64_t)(i + 1) * 16666667ull);
+			}
+		}
+		report.end(20ull * 60 * 1000 * ms);
+		report_text_ = report.text();
+		open_stream_report();
 	}
 	else if(demo_mode_ == "controller-only" || demo_mode_ == "controller-only-touch")
 	{

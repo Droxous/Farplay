@@ -78,7 +78,7 @@ class App
 
 		// --- used by the screens ---
 		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, StreamReport };
 
 		Settings settings;
 		void save_settings();
@@ -131,6 +131,12 @@ class App
 		void show_message(const std::string &title, const std::string &text);
 		void show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok);
 		void close_dialog();
+		// Keeps and saves the report of the stream that is ending
+		void keep_stream_report();
+		// Shows the report of the last stream, also one from before the app was started
+		void open_stream_report();
+		// Tells the session what its pictures are shown with
+		void report_display();
 		void open_dialog(Dialog dialog);
 
 		// Connection flow
@@ -177,6 +183,7 @@ class App
 		void draw_message_dialog();
 		void draw_confirm_dialog();
 		void draw_log_dialog();
+		void draw_stream_report_dialog();
 		void draw_about_dialog();
 		void draw_toasts();
 		void end_dialog(Dialog shown);
@@ -255,6 +262,8 @@ class App
 
 		ImFont *font_regular_ = nullptr;
 		ImFont *font_bold_ = nullptr;
+		// Every character the same width, for tables of numbers
+		ImFont *font_mono_ = nullptr;
 
 		std::unique_ptr<VideoRenderer> video_;
 		std::unique_ptr<Discovery> discovery_;
@@ -276,6 +285,12 @@ class App
 			Uint64 until_ms;
 		};
 		std::vector<Toast> toasts_;
+
+		// The report of the last stream: its text, split into lines for the dialog, and
+		// the file it was saved to
+		std::string report_text_;
+		std::vector<std::string> report_lines_;
+		std::string report_path_;
 
 		// Message / confirm dialogs
 		std::string message_title_, message_text_;

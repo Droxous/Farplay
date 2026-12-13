@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "video_decoder.h"
 #include "log.h"
+#include "stream_tuning.h"
 
 #include <SDL3/SDL.h>
 
@@ -36,6 +37,8 @@ enum AVCodecID codec_id(ChiakiCodec codec)
 
 // After this many failed frames in a row a hardware decoder is given up on
 constexpr int kHardwareErrorLimit = 5;
+// Samples that may wait for the decoding thread: a tenth of a second at 60 pictures a second
+constexpr size_t kQueueLimit = 6;
 
 } // namespace
 
@@ -63,6 +66,10 @@ bool VideoDecoder::init(const Config &config, std::string &error)
 	config_ = config;
 	header_.clear();
 	header_size_ = 0;
+	{
+		std::lock_guard<std::mutex> info(info_mutex_);
+		stats_ = Stats();
+	}
 #ifdef __ANDROID__
 	// FFmpeg reaches MediaCodec through Java and needs the VM for that
 	if(JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv())
@@ -84,6 +91,7 @@ bool VideoDecoder::init(const Config &config, std::string &error)
 
 void VideoDecoder::shutdown()
 {
+	stop_thread();
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		close_locked();
@@ -93,6 +101,56 @@ void VideoDecoder::shutdown()
 	std::lock_guard<std::mutex> lock(frame_mutex_);
 	if(pending_)
 		av_frame_free(&pending_);
+}
+
+void VideoDecoder::start_thread()
+{
+	std::lock_guard<std::mutex> lock(queue_mutex_);
+	if(thread_running_)
+		return;
+	thread_stop_ = false;
+	thread_running_ = true;
+	wants_keyframe_ = false;
+	thread_ = std::thread(&VideoDecoder::thread_main, this);
+}
+
+void VideoDecoder::stop_thread()
+{
+	{
+		std::lock_guard<std::mutex> lock(queue_mutex_);
+		if(!thread_running_)
+			return;
+		thread_stop_ = true;
+	}
+	queue_filled_.notify_all();
+	queue_room_.notify_all();
+	thread_.join();
+	std::lock_guard<std::mutex> lock(queue_mutex_);
+	thread_running_ = false;
+	queue_.clear();
+}
+
+void VideoDecoder::thread_main()
+{
+	stream_thread_raise_priority();
+	for(;;)
+	{
+		Sample sample;
+		{
+			std::unique_lock<std::mutex> lock(queue_mutex_);
+			queue_filled_.wait(lock, [this] { return thread_stop_ || !queue_.empty(); });
+			if(thread_stop_)
+				return;
+			sample = std::move(queue_.front());
+			queue_.pop_front();
+		}
+		queue_room_.notify_one();
+		if(!push_sample(sample.data.data(), sample.size, sample.arrival_ns))
+			wants_keyframe_ = true;
+		std::lock_guard<std::mutex> lock(queue_mutex_);
+		if(spare_buffers_.size() < kQueueLimit)
+			spare_buffers_.push_back(std::move(sample.data));
+	}
 }
 
 void VideoDecoder::close_locked()
@@ -106,6 +164,13 @@ void VideoDecoder::close_locked()
 	async_output_ = false;
 	hw_format_refused_ = false;
 	consecutive_errors_ = 0;
+}
+
+void VideoDecoder::publish_info_locked()
+{
+	std::lock_guard<std::mutex> lock(info_mutex_);
+	reported_hardware_ = hardware_active_ && !hw_format_refused_;
+	reported_description_ = hardware_active_ && hw_format_refused_ ? description_ + " -> software" : description_;
 }
 
 enum AVPixelFormat VideoDecoder::get_format_cb(AVCodecContext *ctx, const enum AVPixelFormat *formats)
@@ -126,6 +191,7 @@ enum AVPixelFormat VideoDecoder::get_format_cb(AVCodecContext *ctx, const enum A
 			if(!self->hw_format_refused_)
 				LOGW("Hardware decoder refused the stream format, decoding in software");
 			self->hw_format_refused_ = true;
+			self->publish_info_locked();
 			return *p;
 		}
 	}
@@ -236,6 +302,7 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 			{
 				hardware_active_ = true;
 				async_output_ = true;
+				publish_info_locked();
 				LOGI("Video decoder: %s", description_.c_str());
 				return true;
 			}
@@ -247,6 +314,7 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 			{
 				if(open_with_hw_type(codec, type))
 				{
+					publish_info_locked();
 					LOGI("Video decoder: %s", description_.c_str());
 					return true;
 				}
@@ -265,6 +333,7 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 		error = "Could not start the video decoder";
 		return false;
 	}
+	publish_info_locked();
 	LOGI("Video decoder: %s", description_.c_str());
 	return true;
 }
@@ -273,13 +342,39 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 {
 	(void)frame_recovered;
 	VideoDecoder *self = (VideoDecoder *)user;
+	uint64_t arrival_ns = SDL_GetTicksNS();
 	{
-		std::lock_guard<std::mutex> lock(self->mutex_);
+		std::lock_guard<std::mutex> lock(self->info_mutex_);
 		self->stats_.bytes += buf_size;
 		if(frames_lost > 0)
 			self->stats_.frames_lost += (uint64_t)frames_lost;
 	}
-	return self->push_sample(buf, buf_size);
+	std::unique_lock<std::mutex> lock(self->queue_mutex_);
+	if(!self->thread_running_)
+	{
+		lock.unlock();
+		return self->push_sample(buf, buf_size, arrival_ns);
+	}
+	// Pictures build on the ones before them, so when the decoder is behind this waits
+	// for it rather than leaving one out
+	self->queue_room_.wait(lock, [self] { return self->thread_stop_ || self->queue_.size() < kQueueLimit; });
+	if(self->thread_stop_)
+		return true;
+	Sample sample;
+	if(!self->spare_buffers_.empty())
+	{
+		sample.data = std::move(self->spare_buffers_.back());
+		self->spare_buffers_.pop_back();
+	}
+	sample.data.resize(buf_size + AV_INPUT_BUFFER_PADDING_SIZE);
+	memcpy(sample.data.data(), buf, buf_size);
+	memset(sample.data.data() + buf_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+	sample.size = buf_size;
+	sample.arrival_ns = arrival_ns;
+	self->queue_.push_back(std::move(sample));
+	lock.unlock();
+	self->queue_filled_.notify_one();
+	return true;
 }
 
 // Whether a sample starts with parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS)
@@ -326,11 +421,18 @@ static bool contains_picture(const uint8_t *buf, size_t size, bool hevc)
 	return false;
 }
 
-bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size)
+bool VideoDecoder::is_header(const uint8_t *buf, size_t buf_size, bool hevc)
+{
+	return buf_size <= 4096 && starts_with_parameter_sets(buf, buf_size, hevc) && !contains_picture(buf, buf_size, hevc);
+}
+
+bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_ns)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if(!ctx_ || !packet_)
 		return false;
+	if(!arrival_ns)
+		arrival_ns = SDL_GetTicksNS();
 	// The console sends the parameter sets on their own, once per stream profile
 	if(buf_size <= 4096 && starts_with_parameter_sets(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
 	{
@@ -345,13 +447,16 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size)
 			return true;
 		}
 	}
-	bool ok = decode_locked(buf, buf_size);
+	bool ok = decode_locked(buf, buf_size, false, arrival_ns);
 	if(ok)
 	{
 		consecutive_errors_ = 0;
 		return true;
 	}
-	stats_.decode_errors++;
+	{
+		std::lock_guard<std::mutex> info(info_mutex_);
+		stats_.decode_errors++;
+	}
 	consecutive_errors_++;
 	if(hardware_active_ && consecutive_errors_ >= kHardwareErrorLimit)
 	{
@@ -369,12 +474,13 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size)
 	return false;
 }
 
-bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only)
+bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only, uint64_t arrival_ns)
 {
-	Uint64 start = SDL_GetPerformanceCounter();
+	Uint64 start = SDL_GetTicksNS();
 	packet_->data = buf;
 	packet_->size = (int)buf_size;
-	packet_->pts = (int64_t)(SDL_GetTicksNS() / 1000);
+	// The picture carries the time its data arrived through the decoder
+	packet_->pts = (int64_t)((arrival_ns ? arrival_ns : start) / 1000);
 	packet_->dts = packet_->pts;
 
 	int r = avcodec_send_packet(ctx_, packet_);
@@ -399,7 +505,7 @@ bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only
 	return collect_locked(start);
 }
 
-bool VideoDecoder::collect_locked(uint64_t start)
+bool VideoDecoder::collect_locked(uint64_t start_ns)
 {
 	// These streams have no reordering, so each packet yields its picture right away.
 	// Take everything available and keep only the newest.
@@ -453,32 +559,46 @@ bool VideoDecoder::collect_locked(uint64_t start)
 		newest = sw;
 	}
 
-	if(start)
+	Timing timing;
+	timing.decoded_ns = SDL_GetTicksNS();
+	timing.arrival_ns = newest->pts != AV_NOPTS_VALUE && newest->pts > 0 ? (uint64_t)newest->pts * 1000 : timing.decoded_ns;
+	if(timing.arrival_ns > timing.decoded_ns)
+		timing.arrival_ns = timing.decoded_ns;
+	// A decoder that works on its own schedule was not timed here: all that is known is
+	// how long the picture took from arriving to being ready
+	timing.decode_ms = (double)(timing.decoded_ns - (start_ns ? start_ns : timing.arrival_ns)) / 1e6;
 	{
-		double ms = (double)(SDL_GetPerformanceCounter() - start) * 1000.0 / (double)SDL_GetPerformanceFrequency();
-		stats_.decode_ms = stats_.frames_decoded ? stats_.decode_ms * 0.9 + ms * 0.1 : ms;
+		std::lock_guard<std::mutex> info(info_mutex_);
+		stats_.decode_ms = stats_.frames_decoded ? stats_.decode_ms * 0.9 + timing.decode_ms * 0.1 : timing.decode_ms;
+		stats_.frames_decoded++;
 	}
-	stats_.frames_decoded++;
-	deliver(newest);
+	deliver(newest, timing);
 	return true;
 }
 
-void VideoDecoder::deliver(AVFrame *frame)
+void VideoDecoder::deliver(AVFrame *frame, const Timing &timing)
 {
+	bool replaced = false;
 	{
 		std::lock_guard<std::mutex> lock(frame_mutex_);
 		if(pending_)
 		{
 			av_frame_free(&pending_);
-			stats_.frames_dropped++;
+			replaced = true;
 		}
 		pending_ = frame;
+		pending_timing_ = timing;
+	}
+	if(replaced)
+	{
+		std::lock_guard<std::mutex> info(info_mutex_);
+		stats_.frames_dropped++;
 	}
 	if(frame_cb_)
 		frame_cb_();
 }
 
-AVFrame *VideoDecoder::take_frame()
+AVFrame *VideoDecoder::take_frame(Timing *timing)
 {
 	if(async_output_)
 	{
@@ -492,26 +612,26 @@ AVFrame *VideoDecoder::take_frame()
 	std::lock_guard<std::mutex> lock(frame_mutex_);
 	AVFrame *frame = pending_;
 	pending_ = nullptr;
+	if(frame && timing)
+		*timing = pending_timing_;
 	return frame;
 }
 
 std::string VideoDecoder::description()
 {
-	std::lock_guard<std::mutex> lock(mutex_);
-	if(hardware_active_ && hw_format_refused_)
-		return description_ + " -> software";
-	return description_;
+	std::lock_guard<std::mutex> lock(info_mutex_);
+	return reported_description_;
 }
 
 bool VideoDecoder::using_hardware()
 {
-	std::lock_guard<std::mutex> lock(mutex_);
-	return hardware_active_ && !hw_format_refused_;
+	std::lock_guard<std::mutex> lock(info_mutex_);
+	return reported_hardware_;
 }
 
 VideoDecoder::Stats VideoDecoder::stats()
 {
-	std::lock_guard<std::mutex> lock(mutex_);
+	std::lock_guard<std::mutex> lock(info_mutex_);
 	return stats_;
 }
 

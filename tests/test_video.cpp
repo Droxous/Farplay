@@ -17,7 +17,9 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
+#include <atomic>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -415,4 +417,128 @@ TEST(decoder_falls_back_from_hardware)
 	decoder.shutdown();
 	VideoDecoder unused;
 	CHECK(unused.take_frame() == nullptr);
+}
+
+namespace {
+
+bool wait_for(int timeout_ms, const std::function<bool()> &condition)
+{
+	Uint64 deadline = SDL_GetTicks() + (Uint64)timeout_ms;
+	while(!condition())
+	{
+		if(SDL_GetTicks() >= deadline)
+			return false;
+		SDL_Delay(1);
+	}
+	return true;
+}
+
+} // namespace
+
+TEST(decoder_thread_decodes_everything_in_order)
+{
+	// More samples at once than the queue holds: the one handing them over has to wait
+	// for the decoder, and nothing may get lost or out of order on the way
+	const int count = 16;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	std::atomic<int> callbacks{0};
+	decoder.set_frame_callback([&callbacks] { callbacks++; });
+	decoder.start_thread();
+	decoder.start_thread(); // once is enough, twice is harmless
+
+	Uint64 before_ns = SDL_GetTicksNS();
+	for(auto &sample : stream)
+		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	CHECK(wait_for(10000, [&] { return decoder.stats().frames_decoded == (uint64_t)count; }));
+	Uint64 after_ns = SDL_GetTicksNS();
+
+	VideoDecoder::Stats stats = decoder.stats();
+	CHECK_EQ(stats.frames_decoded, (uint64_t)count);
+	CHECK_EQ(stats.decode_errors, (uint64_t)0);
+	CHECK_EQ(callbacks.load(), count);
+	CHECK(!decoder.take_keyframe_request());
+	size_t bytes = 0;
+	for(auto &sample : stream)
+		bytes += sample.size();
+	CHECK_EQ(stats.bytes, (uint64_t)bytes);
+
+	// What is waiting to be shown is the last picture, and it knows when it came in
+	VideoDecoder::Timing timing;
+	AVFrame *frame = decoder.take_frame(&timing);
+	CHECK(frame != nullptr);
+	if(frame)
+	{
+		int luma = frame->data[0][frame->linesize[0] * (kHeight / 2) + kWidth / 2];
+		CHECK_NEAR(luma, 60 + (count - 1) * 12, 6);
+		CHECK(timing.arrival_ns >= before_ns);
+		CHECK(timing.decoded_ns >= timing.arrival_ns);
+		CHECK(timing.decoded_ns <= after_ns);
+		CHECK(timing.decode_ms >= 0.0);
+		CHECK(timing.decode_ms <= (double)(timing.decoded_ns - timing.arrival_ns) / 1e6 + 0.001);
+		av_frame_free(&frame);
+	}
+	CHECK(decoder.take_frame() == nullptr);
+	// The others were replaced before anyone collected them
+	CHECK_EQ(decoder.stats().frames_dropped, (uint64_t)count - 1);
+	decoder.shutdown();
+}
+
+TEST(decoder_thread_asks_for_a_keyframe_after_bad_data)
+{
+	const int count = 6;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.start_thread();
+
+	// Handing over never fails: what went wrong is only known once the thread got to it
+	std::vector<uint8_t> garbage(2000, 0x5a);
+	CHECK(VideoDecoder::sample_cb(garbage.data(), garbage.size(), 0, false, &decoder));
+	CHECK(wait_for(10000, [&] { return decoder.stats().decode_errors >= 1; }));
+	CHECK(decoder.take_keyframe_request());
+	CHECK(!decoder.take_keyframe_request());
+
+	// A keyframe (here: the stream from its start) puts things right
+	for(auto &sample : stream)
+		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	CHECK(wait_for(10000, [&] { return decoder.stats().frames_decoded == (uint64_t)count; }));
+	CHECK(!decoder.take_keyframe_request());
+	AVFrame *frame = decoder.take_frame();
+	CHECK(frame != nullptr);
+	av_frame_free(&frame);
+
+	// Stopping with samples still waiting doesn't hang, and the decoder can be used again
+	for(int round = 0; round < 3; round++)
+		for(auto &sample : stream)
+			VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder);
+	decoder.shutdown();
+	CHECK(decoder.init(config, error));
+	for(auto &sample : stream)
+		CHECK(decoder.push_sample(sample.data(), sample.size()));
+	CHECK_EQ(decoder.stats().frames_decoded, (uint64_t)count);
+	decoder.shutdown();
 }

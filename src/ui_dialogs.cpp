@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "app.h"
 #include "log.h"
+#include "report_files.h"
 #include "shortcuts.h"
 #include "ui.h"
 #include "util.h"
@@ -131,6 +132,9 @@ void App::draw_dialogs()
 			break;
 		case Dialog::About:
 			draw_about_dialog();
+			break;
+		case Dialog::StreamReport:
+			draw_stream_report_dialog();
 			break;
 		case Dialog::None:
 			break;
@@ -770,6 +774,65 @@ void App::draw_log_dialog()
 	else if(pressed == 1 || dialog_cancel_pressed())
 		close_dialog();
 	end_dialog(Dialog::Log);
+}
+
+void App::draw_stream_report_dialog()
+{
+	if(!begin_dialog("Last stream", 980))
+		return;
+	float height = std::min(dp(440), ImGui::GetMainViewport()->WorkSize.y - dp(220));
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, col::bg);
+	ImGui::BeginChild("lines", ImVec2(-FLT_MIN, std::max(height, dp(120))), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+	// The first part is sentences, to be read; the rest is a table
+	size_t table = report_lines_.size();
+	for(size_t i = 0; i < report_lines_.size(); i++)
+		if(report_lines_[i].rfind("Times in milliseconds", 0) == 0)
+		{
+			table = i;
+			break;
+		}
+	for(size_t i = 1; i < table; i++) // the first line repeats the dialog's title
+	{
+		const std::string &line = report_lines_[i];
+		if(line.empty())
+			ImGui::Dummy(ImVec2(0, dp(4)));
+		else if(line.rfind("- ", 0) == 0)
+		{
+			ImGui::Bullet();
+			ImGui::SameLine();
+			ImGui::TextWrapped("%s", line.c_str() + 2);
+		}
+		else if(line == "What it says")
+			ImGui::TextUnformatted("What it says");
+		else
+			text_dim_wrapped(line.c_str());
+	}
+	ImGui::PushFont(font_mono_, ImGui::GetStyle().FontSizeBase * 0.8f);
+	ImGuiListClipper clipper;
+	clipper.Begin((int)(report_lines_.size() - table));
+	while(clipper.Step())
+		for(int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+			ImGui::TextUnformatted(report_lines_[table + (size_t)i].c_str());
+	ImGui::PopFont();
+	touch_scroll();
+	ImGui::EndChild();
+	ImGui::PopStyleColor();
+	if(!report_path_.empty())
+	{
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+		text_dim_wrapped(("Saved as " + report_path_).c_str());
+		ImGui::PopFont();
+	}
+	int pressed = dialog_buttons("Close", "Copy to clipboard");
+	if(pressed == 2)
+	{
+		// The whole of a long stream is in the file; this is the part worth passing on
+		SDL_SetClipboardText(shorten_report(report_text_, 300).c_str());
+		toast("Report copied");
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+		close_dialog();
+	end_dialog(Dialog::StreamReport);
 }
 
 void App::draw_about_dialog()

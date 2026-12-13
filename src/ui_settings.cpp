@@ -556,6 +556,11 @@ void App::draw_settings()
 			if(begin_rows("debug"))
 			{
 				changed |= toggle_row("Detailed log", "Records much more about the connection. Useful when reporting a problem.", &settings.verbose_log);
+				changed |= toggle_row("Stream reports", "Notes how each stream went: delays, lost pictures, sound. Kept on this device; nothing in it "
+					"names you, your console or your network.", &settings.stream_reports);
+				row("Last stream", "Where the time went, and what stood out.");
+				if(ui::button("Show report", ImVec2(-FLT_MIN, 0)))
+					open_stream_report();
 				row("Log", "What the app has been doing since it started.");
 				if(ui::button("Show log", ImVec2(-FLT_MIN, 0)))
 					open_dialog(Dialog::Log);

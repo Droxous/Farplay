@@ -32,6 +32,10 @@ class AudioOutput
 		int queued_ms();
 		// Times the sound ran dry since the device was opened
 		uint64_t underruns();
+		// Times queued sound was thrown away because it had become too old
+		uint64_t clears();
+		// Playback speed right now: 1 is normal, slightly more or less while the queue is corrected
+		double speed();
 		int channels() const { return channels_; }
 		int rate() const { return rate_; }
 

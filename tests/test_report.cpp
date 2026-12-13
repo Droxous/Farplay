@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#include "test.h"
+
+#include "report_files.h"
+#include "stream_report.h"
+#include "util.h"
+
+#include <SDL3/SDL.h>
+
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace fp;
+
+namespace {
+
+constexpr uint64_t kMs = 1000000ull;
+constexpr uint64_t kSecond = 1000000000ull;
+
+struct Scenario
+{
+	int seconds = 60;
+	int fps = 60;
+	double decode_ms = 2.0;
+	double app_wait_ms = 1.0;
+	double display_wait_ms = 2.0;
+	// Every so many pictures one arrives this much late (0 = never)
+	int late_every = 0;
+	double late_ms = 0;
+	// Every so many pictures one is lost on the way
+	int lost_every = 0;
+	double loss = 0;
+	int audio_dry_every_s = 0;
+	std::string decoder = "hevc (d3d11va)";
+};
+
+void run(StreamReport &report, const Scenario &sc)
+{
+	StreamReport::Setup setup;
+	setup.app_version = "0.0.0";
+	setup.system = "Test";
+	setup.when = "2026-01-01 12:00";
+	setup.width = 1920;
+	setup.height = 1080;
+	setup.fps = sc.fps;
+	setup.bitrate_kbps = 15000;
+	setup.codec = "H.265";
+	uint64_t t0 = 5 * kSecond;
+	report.begin(setup, t0);
+	StreamReport::Device device;
+	device.decoder = sc.decoder;
+	device.renderer = "direct3d11";
+	device.refresh_hz = 60;
+	report.set_device(device);
+
+	const uint64_t frame_ns = kSecond / (uint64_t)sc.fps;
+	StreamReport::Reading reading;
+	int total = sc.seconds * sc.fps;
+	int next_reading = 1;
+	for(int i = 0; i < total; i++)
+	{
+		uint64_t arrival = t0 + (uint64_t)i * frame_ns;
+		if(sc.lost_every && i % sc.lost_every == sc.lost_every - 1)
+		{
+			reading.lost_total++;
+			continue;
+		}
+		if(sc.late_every && i % sc.late_every == sc.late_every - 1)
+			arrival += (uint64_t)(sc.late_ms * (double)kMs);
+		report.arrived(arrival, 30000);
+		StreamReport::Picture p;
+		p.arrival_ns = arrival;
+		p.decode_ms = sc.decode_ms;
+		p.decoded_ns = arrival + (uint64_t)(sc.decode_ms * (double)kMs);
+		p.taken_ns = p.decoded_ns + (uint64_t)(sc.app_wait_ms * (double)kMs);
+		p.display_wait_ms = sc.display_wait_ms;
+		p.shown_ns = p.taken_ns + kMs + (uint64_t)(sc.display_wait_ms * (double)kMs);
+		report.shown(p);
+		if(i / sc.fps >= next_reading)
+		{
+			reading.ping_ms = 4;
+			reading.loss = sc.loss;
+			reading.mbit = 14.5;
+			reading.audio_queue_ms = 45;
+			if(sc.audio_dry_every_s && next_reading % sc.audio_dry_every_s == 0)
+				reading.audio_dry_total++;
+			report.reading(reading, t0 + (uint64_t)next_reading * kSecond + kMs);
+			next_reading++;
+		}
+	}
+	// As the session does: a last reading before it ends
+	report.reading(reading, t0 + (uint64_t)sc.seconds * kSecond - kMs);
+	report.end(t0 + (uint64_t)sc.seconds * kSecond);
+}
+
+bool mentions(const StreamReport::Summary &s, const char *what)
+{
+	for(const std::string &f : s.findings)
+		if(f.find(what) != std::string::npos)
+			return true;
+	return false;
+}
+
+} // namespace
+
+TEST(report_of_a_clean_stream)
+{
+	StreamReport report;
+	CHECK(!report.started());
+	CHECK(report.text().empty());
+	Scenario sc;
+	run(report, sc);
+	CHECK(report.started());
+	StreamReport::Summary s = report.summary();
+	CHECK_NEAR(s.seconds, 60.0, 0.01);
+	CHECK_EQ(s.arrived, (uint64_t)3600);
+	CHECK_EQ(s.shown, (uint64_t)3600);
+	CHECK_EQ(s.lost, (uint64_t)0);
+	CHECK_NEAR(s.gap.typical, 16.67, 0.3);
+	CHECK_NEAR(s.gap.worst, 16.67, 0.3);
+	CHECK_NEAR(s.decode.typical, 2.0, 0.26);
+	CHECK_NEAR(s.app_wait.typical, 1.0, 0.26);
+	CHECK_NEAR(s.display_wait.p99, 2.0, 0.26);
+	// decoding 2 + waiting 1 + drawing 1 + display 2
+	CHECK_NEAR(s.in_app.typical, 6.0, 0.26);
+	CHECK_NEAR(s.in_app.worst, 6.0, 0.01);
+	CHECK_NEAR(s.ping_avg, 4.0, 0.01);
+	CHECK_NEAR(s.mbit_avg, 14.5, 0.01);
+	CHECK_EQ(s.audio_typical_ms, 45);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "Nothing stood out"));
+	CHECK(mentions(s, "typically spent"));
+
+	std::string text = report.text();
+	CHECK(text.find("Farplay stream report") == 0);
+	CHECK(text.find("1920x1080 at 60 pictures a second, H.265, 15000 kbit/s, home network") != std::string::npos);
+	CHECK(text.find("hevc (d3d11va)") != std::string::npos);
+	CHECK(text.find("Length: 1 min 0 s") != std::string::npos);
+	CHECK(text.find("Nothing stood out") != std::string::npos);
+	// One line for each of the 60 seconds
+	CHECK(text.find("\n   0:00 ") != std::string::npos);
+	CHECK(text.find("\n   0:59 ") != std::string::npos);
+	CHECK(text.find("\n   1:00 ") == std::string::npos);
+	// Only the last ten of them when asked
+	std::string last = report.text(10);
+	CHECK(last.find("(the last 10 of 60)") != std::string::npos);
+	CHECK(last.find("\n   0:49 ") == std::string::npos);
+	CHECK(last.find("\n   0:50 ") != std::string::npos);
+	CHECK(last.find("\n   0:59 ") != std::string::npos);
+}
+
+TEST(report_names_the_network)
+{
+	// A picture in fifty is lost and one in thirty comes 60 ms late
+	StreamReport report;
+	Scenario sc;
+	sc.lost_every = 50;
+	sc.late_every = 30;
+	sc.late_ms = 60;
+	sc.loss = 0.02;
+	sc.audio_dry_every_s = 5;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK(s.trouble);
+	CHECK_EQ(s.lost, (uint64_t)72);
+	CHECK_EQ(s.arrived, (uint64_t)3600 - 72);
+	CHECK(s.gap.p99 > 60);
+	CHECK(mentions(s, "The network lost data"));
+	CHECK(mentions(s, "arrived unevenly"));
+	CHECK(mentions(s, "The sound ran dry"));
+	CHECK(!mentions(s, "Decoding takes long"));
+	CHECK(!mentions(s, "Nothing stood out"));
+	CHECK_NEAR(s.loss_avg, 0.02, 0.001);
+	CHECK(s.audio_dry >= 11);
+	// The second by second part says when
+	std::string text = report.text();
+	CHECK(text.find("sound ran dry") != std::string::npos);
+}
+
+TEST(report_names_this_device)
+{
+	// Decoding needs 14 ms of the 16.7 there are, and pictures wait for the app
+	StreamReport report;
+	Scenario sc;
+	sc.decode_ms = 14;
+	sc.app_wait_ms = 12;
+	sc.decoder = "hevc (software)";
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK(s.trouble);
+	CHECK(mentions(s, "Decoding takes long"));
+	CHECK(mentions(s, "decoded by the processor"));
+	CHECK(mentions(s, "had to wait for the app"));
+	CHECK(!mentions(s, "The network lost data"));
+	CHECK(!mentions(s, "arrived unevenly"));
+
+	// The same decoding time is no problem at 30 pictures a second
+	StreamReport slow;
+	sc.fps = 30;
+	run(slow, sc);
+	CHECK(!mentions(slow.summary(), "Decoding takes long"));
+}
+
+TEST(report_counts_pictures_that_were_not_shown)
+{
+	StreamReport report;
+	StreamReport::Setup setup;
+	setup.fps = 60;
+	report.begin(setup, kSecond);
+	StreamReport::Reading reading;
+	for(int i = 0; i < 1800; i++)
+	{
+		uint64_t at = kSecond + (uint64_t)i * (kSecond / 60);
+		report.arrived(at, 1000);
+		if(i % 60 == 59)
+		{
+			reading.replaced_total += 3;
+			reading.skipped_total += 1;
+			reading.decode_errors_total += 1;
+			reading.audio_dropped_total += 1;
+			report.reading(reading, at);
+		}
+	}
+	report.note("left a picture out to shorten the delay", kSecond + 3 * kSecond + kMs);
+	report.end(31 * kSecond);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.replaced, (uint64_t)90);
+	CHECK_EQ(s.skipped, (uint64_t)30);
+	CHECK_EQ(s.decode_errors, (uint64_t)30);
+	CHECK(s.trouble);
+	CHECK(mentions(s, "were ready but never shown"));
+	CHECK(mentions(s, "could not be decoded"));
+	CHECK(mentions(s, "too old"));
+	std::string text = report.text();
+	CHECK(text.find("# left a picture out to shorten the delay") != std::string::npos);
+	// Nothing is added once it has ended
+	report.arrived(40 * kSecond, 1000);
+	CHECK_EQ(report.summary().arrived, (uint64_t)1800);
+}
+
+TEST(report_says_when_it_knows_too_little)
+{
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 4;
+	sc.decode_ms = 30;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK(!s.trouble);
+	CHECK_EQ(s.findings.size(), (size_t)1);
+	CHECK(mentions(s, "too short"));
+	// Starting again forgets the stream before
+	sc.seconds = 20;
+	sc.decode_ms = 2;
+	run(report, sc);
+	CHECK_EQ(report.summary().arrived, (uint64_t)1200);
+	CHECK(mentions(report.summary(), "Nothing stood out"));
+}
+
+TEST(report_survives_odd_input)
+{
+	StreamReport report;
+	// Before it has begun nothing counts
+	report.arrived(kSecond, 100);
+	report.note("x", kSecond);
+	CHECK_EQ(report.summary().arrived, (uint64_t)0);
+	StreamReport::Setup setup;
+	setup.fps = 0;
+	report.begin(setup, 10 * kSecond);
+	// Times before the start, enormous values, counters that go backwards
+	report.arrived(kSecond, 100);
+	report.arrived(2 * kSecond, 100);
+	StreamReport::Picture p;
+	p.arrival_ns = 9 * kSecond;
+	p.decoded_ns = 8 * kSecond;
+	p.taken_ns = 7 * kSecond;
+	p.shown_ns = 6 * kSecond;
+	p.decode_ms = -5;
+	p.display_wait_ms = 1e12;
+	report.shown(p);
+	StreamReport::Reading r;
+	r.lost_total = 10;
+	report.reading(r, 11 * kSecond);
+	r.lost_total = 3;
+	report.reading(r, 12 * kSecond);
+	// A stream longer than the table has lines for
+	report.arrived(10 * kSecond + 100000 * kSecond, 100);
+	report.end(0);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.arrived, (uint64_t)3);
+	CHECK(s.seconds > 0);
+	CHECK(s.display_wait.worst > 400);
+	CHECK(s.display_wait.typical <= 400.0);
+	CHECK(!report.text(5).empty());
+}
+
+TEST(report_takes_arrivals_from_another_thread)
+{
+	StreamReport report;
+	StreamReport::Setup setup;
+	report.begin(setup, 0);
+	std::thread feeder([&] {
+		for(int i = 0; i < 20000; i++)
+			report.arrived((uint64_t)i * kMs, 500);
+	});
+	StreamReport::Reading r;
+	for(int i = 0; i < 2000; i++)
+	{
+		StreamReport::Picture p;
+		p.arrival_ns = (uint64_t)i * kMs;
+		p.decoded_ns = p.taken_ns = p.shown_ns = p.arrival_ns + kMs;
+		report.shown(p);
+		if(i % 100 == 0)
+		{
+			report.reading(r, (uint64_t)i * kMs);
+			report.summary();
+		}
+	}
+	feeder.join();
+	CHECK_EQ(report.summary().arrived, (uint64_t)20000);
+	CHECK_EQ(report.summary().shown, (uint64_t)2000);
+}
+
+TEST(report_files_are_saved_and_the_oldest_removed)
+{
+	std::string folder = pref_path() + "farplay-test-reports/";
+	SDL_CreateDirectory(folder.c_str());
+	auto clear = [&] {
+		int count = 0;
+		char **names = SDL_GlobDirectory(folder.c_str(), nullptr, 0, &count);
+		for(int i = 0; names && i < count; i++)
+			SDL_RemovePath((folder + names[i]).c_str());
+		SDL_free(names);
+	};
+	clear();
+	std::string text, path;
+	CHECK(!load_newest_report(folder, text, path));
+	// A file that isn't a report stays where it is
+	std::string other = folder + "notes.txt";
+	CHECK(SDL_SaveFile(other.c_str(), "mine", 4));
+
+	std::vector<std::string> paths;
+	for(int i = 0; i < 5; i++)
+	{
+		std::string saved = save_report(folder, "report " + std::to_string(i), 3);
+		CHECK(!saved.empty());
+		paths.push_back(saved);
+	}
+	// All five within a second or two: each got a name of its own
+	for(size_t i = 1; i < paths.size(); i++)
+		CHECK(paths[i] > paths[i - 1]);
+	CHECK(!SDL_GetPathInfo(paths[0].c_str(), nullptr));
+	CHECK(!SDL_GetPathInfo(paths[1].c_str(), nullptr));
+	CHECK(SDL_GetPathInfo(paths[2].c_str(), nullptr));
+	CHECK(SDL_GetPathInfo(paths[4].c_str(), nullptr));
+	CHECK(SDL_GetPathInfo(other.c_str(), nullptr));
+	CHECK(load_newest_report(folder, text, path));
+	CHECK_EQ(text, std::string("report 4"));
+	CHECK_EQ(path, paths[4]);
+	CHECK(save_report(std::string(), "x").empty());
+	CHECK(save_report(folder, std::string()).empty());
+	clear();
+	SDL_RemovePath(folder.c_str());
+}
+
+TEST(report_is_shortened_for_passing_on)
+{
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 120;
+	run(report, sc);
+	std::string text = report.text();
+	std::string cut = shorten_report(text, 30);
+	CHECK(cut.size() < text.size());
+	CHECK(cut.find("What it says") != std::string::npos);
+	CHECK(cut.find("time arrived shown") != std::string::npos);
+	CHECK(cut.find("\n   0:00 ") == std::string::npos);
+	CHECK(cut.find("\n   1:29 ") == std::string::npos);
+	CHECK(cut.find("\n   1:30 ") != std::string::npos);
+	CHECK(cut.find("\n   1:59 ") != std::string::npos);
+	// Short enough already, or not a report at all: unchanged
+	CHECK_EQ(shorten_report(text, 500), text);
+	CHECK_EQ(shorten_report("hello\nthere\n", 1), std::string("hello\nthere\n"));
+}

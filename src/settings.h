@@ -174,6 +174,9 @@ struct Settings
 	VideoSettings video_local;
 	VideoSettings video_remote;
 	bool hardware_decoding = true;
+	// Windows: the graphics card decodes the pictures and they stay on it until they are
+	// shown, instead of being copied to memory and back. Experimental.
+	bool direct_video = false;
 	bool vsync = true;
 	bool fullscreen = false;
 	AspectMode aspect = AspectMode::Fit;
@@ -236,6 +239,8 @@ struct Settings
 	bool wake_on_connect = true;
 	bool auto_reconnect = true; // once, when a running stream is cut off
 	bool verbose_log = false;
+	// Keep a record of how each stream went, see StreamReport
+	bool stream_reports = true;
 	bool port_guessing = false; // extra connection attempts for mobile hotspots and double NAT
 	// Text fields on the console are filled in from this device instead of with the
 	// console's on-screen keyboard. Experimental: untested by the streaming core's authors on PS5.

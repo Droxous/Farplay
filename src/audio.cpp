@@ -156,6 +156,18 @@ int AudioOutput::queued_ms()
 	return bytes_per_ms > 0 ? SDL_GetAudioStreamQueued(stream_) / bytes_per_ms : 0;
 }
 
+uint64_t AudioOutput::clears()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return pacer_.clears();
+}
+
+double AudioOutput::speed()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return ratio_;
+}
+
 uint64_t AudioOutput::underruns()
 {
 	std::lock_guard<std::mutex> lock(mutex_);

@@ -67,6 +67,9 @@ struct AppTestAccess
 	static int attempts(App &app) { return app.flow_.attempts; }
 	static bool controller_only(App &app) { return app.flow_.controller_only; }
 	static void cancel(App &app) { app.cancel_connect(); }
+	static const std::string &report_text(App &app) { return app.report_text_; }
+	static const std::string &report_path(App &app) { return app.report_path_; }
+	static void show_report(App &app) { app.open_stream_report(); }
 	static const ConsoleEntry *console(App &app, const std::string &name)
 	{
 		for(const ConsoleEntry &c : app.consoles_)
@@ -429,6 +432,12 @@ TEST(app_shows_each_stream_picture_once)
 			CHECK(AppTestAccess::screen(app) == App::Screen::Stream);
 			run_for(app, SDL_GetTicks() + 100);
 			CHECK(StreamSessionTestAccess::video(*session, stream[0])); // the header: nothing to show yet
+			// The first picture, shown before the counting starts: until there is one, the
+			// interface is drawn whenever it asks
+			size_t next = 1;
+			CHECK(StreamSessionTestAccess::video(*session, stream[next++]));
+			CHECK(run_until(app, 2000, [&] { return session->report().summary().shown == 1; }));
+			run_for(app, SDL_GetTicks() + 20);
 
 			// While they arrive the interface asks to be redrawn all the time, as it does with
 			// the statistics on screen or a moving mouse. It is drawn with the pictures: one
@@ -442,25 +451,35 @@ TEST(app_shows_each_stream_picture_once)
 			{
 				if(SDL_GetTicks() > start + (Uint64)i * interval + 15)
 					late++; // the machine running this was busy: a gap in the pictures
-				CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)i + 1]));
+				CHECK(StreamSessionTestAccess::video(*session, stream[next++]));
 				run_for(app, start + (Uint64)(i + 1) * interval, true);
 			}
 			int drawn = AppTestAccess::frames_drawn(app) - before;
 			CHECK(drawn >= first_part);
 			CHECK(drawn <= first_part + 1 + 2 * late);
 			CHECK_EQ(session->stats().frames_skipped, 0);
-			CHECK_EQ(session->stats().decoder.frames_decoded, (uint64_t)first_part);
+			CHECK_EQ(session->stats().decoder.frames_decoded, (uint64_t)first_part + 1);
 			CHECK_EQ(session->stats().decoder.frames_dropped, (uint64_t)0);
+
+			// The report followed every one of them through the app
+			StreamReport::Summary summary = session->report().summary();
+			CHECK_EQ(summary.arrived, (uint64_t)first_part + 1); // the header isn't a picture
+			CHECK_EQ(summary.shown, (uint64_t)first_part + 1);
+			CHECK(summary.in_app.typical > 0);
+			CHECK(summary.in_app.typical < 100);
+			CHECK(summary.decode.typical < summary.in_app.typical);
+			CHECK(summary.gap.typical > 25 && summary.gap.typical < 45);
+			CHECK(session->stats().app_ms > 0);
 
 			// A picture that is to be left out is not shown...
 			session->skip_next_picture();
 			before = AppTestAccess::frames_drawn(app);
-			CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)first_part + 1]));
+			CHECK(StreamSessionTestAccess::video(*session, stream[next++]));
 			run_for(app, SDL_GetTicks() + 16);
 			CHECK_EQ(AppTestAccess::frames_drawn(app), before);
 			CHECK_EQ(session->stats().frames_skipped, 1);
 			// ...and the one after it is, as usual
-			CHECK(StreamSessionTestAccess::video(*session, stream[(size_t)first_part + 2]));
+			CHECK(StreamSessionTestAccess::video(*session, stream[next++]));
 			run_for(app, SDL_GetTicks() + 16);
 			CHECK_EQ(AppTestAccess::frames_drawn(app), before + 1);
 			CHECK_EQ(session->stats().frames_skipped, 1);
@@ -474,6 +493,27 @@ TEST(app_shows_each_stream_picture_once)
 
 			AppTestAccess::cancel(app);
 			CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+
+			// The stream's report was kept and saved, and can be looked at
+			const std::string &report = AppTestAccess::report_text(app);
+			CHECK(report.find("Farplay stream report") == 0);
+			CHECK(report.find("Stream: 640x360 at ") != std::string::npos);
+			CHECK(report.find(" pictures a second, H.264, ") != std::string::npos);
+			CHECK(report.find("h264 (software)") != std::string::npos);
+			CHECK(report.find("left a picture out to shorten the delay") != std::string::npos);
+			std::string saved = AppTestAccess::report_path(app);
+			CHECK(!saved.empty());
+			size_t size = 0;
+			void *data = saved.empty() ? nullptr : SDL_LoadFile(saved.c_str(), &size);
+			CHECK(data != nullptr);
+			if(data)
+				CHECK_EQ(std::string((const char *)data, size), report);
+			SDL_free(data);
+			AppTestAccess::show_report(app);
+			CHECK(AppTestAccess::dialog(app) == App::Dialog::StreamReport);
+			run_for(app, SDL_GetTicks() + 60);
+			if(!saved.empty())
+				SDL_RemovePath(saved.c_str());
 		}
 		if(started)
 			app.shutdown();

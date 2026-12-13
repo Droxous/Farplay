@@ -23,6 +23,31 @@ constexpr Uint64 kHapticsProbeIntervalMs = 3000;
 // Resend the state now and then even when idle, so the console never works from a lost update
 constexpr Uint64 kInputKeepaliveMs = 200;
 
+#ifndef FARPLAY_VERSION
+#define FARPLAY_VERSION "dev"
+#endif
+
+std::string local_time_text()
+{
+	SDL_Time now = 0;
+	SDL_DateTime dt;
+	if(!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &dt, true))
+		return "unknown time";
+	char buf[64];
+	SDL_snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d", dt.year, dt.month, dt.day, dt.hour, dt.minute);
+	return buf;
+}
+
+const char *codec_text(ChiakiCodec codec)
+{
+	switch(codec)
+	{
+		case CHIAKI_CODEC_H264: return "H.264";
+		case CHIAKI_CODEC_H265_HDR: return "H.265 HDR";
+		default: return "H.265";
+	}
+}
+
 RegisteredHost convert_registered_host(const ChiakiRegisteredHost &r)
 {
 	RegisteredHost host;
@@ -174,6 +199,9 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 				return false;
 		}
 		decoder_.set_frame_callback([] { wake_main(); });
+		// Decoding gets a thread of its own, so the thread the stream arrives on is back
+		// with the network and the sound at once
+		decoder_.start_thread();
 
 		// The console always sends 48 kHz stereo; this is corrected later if it ever doesn't
 		audio_.open(settings_.audio_out_device, 2, 48000);
@@ -190,6 +218,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	ChiakiConnectInfo info = {};
 	info.ps5 = ps5;
 	info.host = params_.address.c_str();
+	profile_ = profile;
 	info.video_profile = profile;
 	info.video_profile_auto_downgrade = true;
 	info.enable_keyboard = settings_.console_keyboard;
@@ -570,20 +599,31 @@ bool StreamSession::update()
 
 	bool new_picture = false;
 	// Nothing to show in controller-only mode
-	AVFrame *frame = params_.controller_only ? nullptr : decoder_.take_frame();
+	VideoDecoder::Timing timing;
+	AVFrame *frame = params_.controller_only ? nullptr : decoder_.take_frame(&timing);
+	picture_arrived_ = frame != nullptr;
 	if(frame && skip_next_picture_)
 	{
 		skip_next_picture_ = false;
 		frames_skipped_++;
 		av_frame_free(&frame);
+		report_.note("left a picture out to shorten the delay", SDL_GetTicksNS());
 	}
 	if(frame)
 	{
+		picture_ = StreamReport::Picture();
+		picture_.arrival_ns = timing.arrival_ns;
+		picture_.decoded_ns = timing.decoded_ns;
+		picture_.decode_ms = timing.decode_ms;
+		picture_.taken_ns = SDL_GetTicksNS();
 		new_picture = renderer_.upload(frame);
+		picture_pending_ = new_picture;
 		av_frame_free(&shown_frame_);
 		shown_frame_ = frame;
 		fps_window_frames_++;
 	}
+	if(connected_ && !quit_received_ && now - last_reading_ms_ >= 1000)
+		report_reading(now);
 	if(fps_window_start_ == 0)
 		fps_window_start_ = now;
 	else if(now - fps_window_start_ >= 1000)
@@ -606,6 +646,74 @@ bool StreamSession::update()
 	return new_picture;
 }
 
+void StreamSession::picture_presented(double display_wait_ms)
+{
+	if(!picture_pending_)
+		return;
+	picture_pending_ = false;
+	if(!picture_.arrival_ns)
+		return;
+	picture_.shown_ns = SDL_GetTicksNS();
+	picture_.display_wait_ms = display_wait_ms;
+	double in_app = picture_.shown_ns > picture_.arrival_ns ? (double)(picture_.shown_ns - picture_.arrival_ns) / 1e6 : 0;
+	app_ms_ = app_ms_ > 0 ? app_ms_ * 0.95 + in_app * 0.05 : in_app;
+	report_.shown(picture_);
+}
+
+void StreamSession::set_display(const std::string &renderer, double refresh_hz, bool vsync)
+{
+	if(report_device_.renderer == renderer && report_device_.refresh_hz == refresh_hz && report_device_.vsync == vsync)
+		return;
+	report_device_.renderer = renderer;
+	report_device_.refresh_hz = refresh_hz;
+	report_device_.vsync = vsync;
+	report_.set_device(report_device_);
+}
+
+void StreamSession::finish_report()
+{
+	// What happened since the last reading still counts
+	if(session_started_ && report_.started())
+		report_reading(SDL_GetTicks());
+	report_.end(SDL_GetTicksNS());
+}
+
+void StreamSession::report_reading(Uint64 now)
+{
+	last_reading_ms_ = now;
+	if(!report_.started())
+		return;
+	uint64_t now_ns = SDL_GetTicksNS();
+	std::string decoder = decoder_.description();
+	if(decoder != report_device_.decoder)
+	{
+		if(!report_device_.decoder.empty())
+			report_.note("decoder is now " + decoder, now_ns);
+		report_device_.decoder = decoder;
+		report_.set_device(report_device_);
+	}
+	int requests = keyframe_requests_;
+	if(requests != keyframe_requests_noted_)
+	{
+		keyframe_requests_noted_ = requests;
+		report_.note("a picture could not be decoded: asked for a fresh one", now_ns);
+	}
+	VideoDecoder::Stats d = decoder_.stats();
+	StreamReport::Reading r;
+	r.ping_ms = (double)session_.rtt_us / 1000.0;
+	r.loss = session_.stream_connection.congestion_control.packet_loss;
+	r.mbit = session_.stream_connection.measured_bitrate;
+	r.lost_total = d.frames_lost;
+	r.replaced_total = d.frames_dropped;
+	r.skipped_total = (uint64_t)frames_skipped_;
+	r.decode_errors_total = d.decode_errors;
+	r.audio_queue_ms = audio_.queued_ms();
+	r.audio_speed = audio_.speed();
+	r.audio_dry_total = audio_.underruns();
+	r.audio_dropped_total = audio_.clears();
+	report_.reading(r, now_ns);
+}
+
 StreamSession::Stats StreamSession::stats()
 {
 	Stats s;
@@ -615,6 +723,7 @@ StreamSession::Stats StreamSession::stats()
 	s.width = renderer_.width();
 	s.height = renderer_.height();
 	s.audio_queue_ms = audio_.queued_ms();
+	s.app_ms = app_ms_;
 	s.controller_battery = gamepads_.battery_percent();
 	if(session_started_ && connected_ && !quit_received_)
 	{
@@ -699,6 +808,22 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			status_.clear();
 			input_dirty_ = true;
 			LOGI("Stream connected");
+			if(settings_.stream_reports && !params_.controller_only)
+			{
+				StreamReport::Setup setup;
+				setup.app_version = FARPLAY_VERSION;
+				setup.system = SDL_GetPlatform();
+				setup.when = local_time_text();
+				setup.width = (int)profile_.width;
+				setup.height = (int)profile_.height;
+				setup.fps = (int)profile_.max_fps;
+				setup.bitrate_kbps = (int)profile_.bitrate;
+				setup.codec = codec_text(profile_.codec);
+				setup.home_network = !params_.psn;
+				report_.begin(setup, SDL_GetTicksNS());
+				report_device_.decoder = decoder_.description();
+				report_.set_device(report_device_);
+			}
 			if(callbacks_.connected)
 				callbacks_.connected();
 			break;
@@ -821,6 +946,16 @@ bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frame
 	stream_thread_raise_priority();
 	if(self->params_.controller_only)
 		return true;
+	if(!VideoDecoder::is_header(buf, buf_size, self->profile_.codec != CHIAKI_CODEC_H264))
+		self->report_.arrived(SDL_GetTicksNS(), buf_size);
+	if(self->decoder_.take_keyframe_request())
+	{
+		// A picture before this one couldn't be decoded. What follows builds on it, so
+		// only a fresh keyframe helps; the receiver leaves out what comes before that.
+		if(chiaki_session_request_idr(&self->session_) == CHIAKI_ERR_SUCCESS && self->session_.stream_connection.video_receiver)
+			chiaki_video_receiver_set_waiting_for_idr(self->session_.stream_connection.video_receiver, true);
+		self->keyframe_requests_++;
+	}
 	self->recorder_.on_video(buf, buf_size, frames_lost);
 	return VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
 }

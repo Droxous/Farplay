@@ -4,10 +4,13 @@
 #include <chiaki/common.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -20,6 +23,10 @@ namespace fp {
 // Decodes the H.264 / HEVC stream with FFmpeg, on the GPU when possible, and
 // hands out the newest picture in system memory. Samples are fed from the
 // streaming thread; pictures are collected by the render thread.
+//
+// With start_thread() the decoding itself happens on a thread of the decoder's own, so
+// the streaming thread is back with the network (and the sound) right away instead of
+// waiting for every picture to be decoded.
 class VideoDecoder
 {
 	public:
@@ -42,6 +49,14 @@ class VideoDecoder
 			double decode_ms = 0; // smoothed time per frame
 		};
 
+		// When the picture handed out by take_frame() passed through the decoder
+		struct Timing
+		{
+			uint64_t arrival_ns = 0; // its data arrived from the network (SDL_GetTicksNS clock)
+			uint64_t decoded_ns = 0; // it was ready to be shown
+			double decode_ms = 0;    // of that, the decoding itself
+		};
+
 		VideoDecoder() = default;
 		~VideoDecoder();
 		VideoDecoder(const VideoDecoder &) = delete;
@@ -49,16 +64,24 @@ class VideoDecoder
 
 		bool init(const Config &config, std::string &error);
 		void shutdown();
+		// From here on sample_cb only queues the data and returns; a thread decodes it, in
+		// order. A picture that can't be decoded is reported through take_keyframe_request().
+		// When decoding can't keep up, sample_cb waits for room in the queue: pictures
+		// depend on the ones before them, so none can be left out.
+		void start_thread();
+		// True once after decoding failed on the thread: the stream needs a fresh keyframe
+		bool take_keyframe_request() { return wants_keyframe_.exchange(false); }
 
 		// Called (from any thread) each time a new picture can be collected
 		void set_frame_callback(std::function<void()> cb) { frame_cb_ = std::move(cb); }
 
 		// Signature of ChiakiVideoSampleCallback; user is the VideoDecoder
 		static bool sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
-		bool push_sample(uint8_t *buf, size_t buf_size);
+		// Decodes right here. arrival_ns: when the data arrived, 0 = now.
+		bool push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_ns = 0);
 
 		// Newest undisplayed picture or nullptr. The caller frees it with av_frame_free.
-		AVFrame *take_frame();
+		AVFrame *take_frame(Timing *timing = nullptr);
 		// Also ask the decoder for finished pictures whenever one is collected. Set by
 		// itself for decoders that need it.
 		void set_collect_on_take(bool on) { async_output_ = on; }
@@ -68,6 +91,9 @@ class VideoDecoder
 		bool using_hardware();
 		Stats stats();
 
+		// Whether a sample is only the stream's parameter sets, without a picture
+		static bool is_header(const uint8_t *buf, size_t buf_size, bool hevc);
+
 		// Hardware decoders worth trying on this platform, best first
 		static std::vector<AVHWDeviceType> preferred_hw_types();
 
@@ -76,11 +102,15 @@ class VideoDecoder
 		bool open_with_hw_type(const AVCodec *codec, AVHWDeviceType type);
 		bool open_software(const AVCodec *codec, const char *label);
 		void close_locked();
-		bool decode_locked(uint8_t *buf, size_t buf_size, bool header_only = false);
-		// Collects the pictures the decoder has ready. start: performance counter value from
-		// before the data was sent, for the decode time statistic, or 0.
-		bool collect_locked(uint64_t start);
-		void deliver(AVFrame *frame);
+		// Copies what description() and using_hardware() report; with the codec state locked
+		void publish_info_locked();
+		bool decode_locked(uint8_t *buf, size_t buf_size, bool header_only = false, uint64_t arrival_ns = 0);
+		// Collects the pictures the decoder has ready. start_ns: when the data was sent to
+		// the decoder, for the decode time statistic, or 0.
+		bool collect_locked(uint64_t start_ns);
+		void deliver(AVFrame *frame, const Timing &timing);
+		void thread_main();
+		void stop_thread();
 		static enum AVPixelFormat get_format_cb(AVCodecContext *ctx, const enum AVPixelFormat *formats);
 
 		Config config_;
@@ -91,6 +121,9 @@ class VideoDecoder
 		AVBufferRef *hw_device_ = nullptr;
 		enum AVPixelFormat hw_pix_fmt_ = AV_PIX_FMT_NONE;
 		bool hardware_active_ = false;
+		// What description() and using_hardware() report, readable while a picture is being decoded
+		bool reported_hardware_ = false;
+		std::string reported_description_;
 		// The decoder returns pictures some time after their data went in (Android's MediaCodec)
 		std::atomic<bool> async_output_{false};
 		bool hw_format_refused_ = false;
@@ -101,10 +134,30 @@ class VideoDecoder
 		// kept for a decoder that is started in the middle of the stream
 		std::vector<uint8_t> header_;
 		size_t header_size_ = 0;
+
+		std::mutex info_mutex_; // statistics and what is reported about the decoder
 		Stats stats_;
 
 		std::mutex frame_mutex_; // the picture waiting to be shown
 		AVFrame *pending_ = nullptr;
+		Timing pending_timing_;
+
+		// The decoding thread and the samples waiting for it
+		struct Sample
+		{
+			std::vector<uint8_t> data; // padded as FFmpeg wants it
+			size_t size = 0;
+			uint64_t arrival_ns = 0;
+		};
+		std::thread thread_;
+		std::mutex queue_mutex_;
+		std::condition_variable queue_filled_;
+		std::condition_variable queue_room_;
+		std::deque<Sample> queue_;
+		std::vector<std::vector<uint8_t>> spare_buffers_;
+		bool thread_running_ = false; // guarded by queue_mutex_
+		bool thread_stop_ = false;
+		std::atomic<bool> wants_keyframe_{false};
 };
 
 } // namespace fp

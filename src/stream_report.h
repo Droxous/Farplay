@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace fp {
+
+// Keeps track of how a stream went: when each picture arrived, how long decoding it took,
+// how long it waited for the app and for the display, what the network lost and how the
+// sound queue did. At the end this becomes a text with a summary in plain words and one
+// line per second, which says where a problem was (the network, this device, the display)
+// instead of leaving it at "it stuttered".
+//
+// Nothing in it identifies the user, the console or the network.
+// arrived() may be called from any thread, everything else from one thread.
+class StreamReport
+{
+	public:
+		struct Setup
+		{
+			std::string app_version;
+			std::string system; // "Windows", "iOS"...
+			std::string when;   // date and time the stream started, as text
+			int width = 0;
+			int height = 0;
+			int fps = 60;
+			int bitrate_kbps = 0;
+			std::string codec; // "H.265"
+			bool home_network = true;
+		};
+
+		// What shows the picture. Can change during a stream (a decoder that gives up).
+		struct Device
+		{
+			std::string decoder;
+			std::string renderer;
+			double refresh_hz = 0;
+			bool vsync = true;
+		};
+
+		// One picture that made it to the display. Times on one steady clock, in nanoseconds.
+		struct Picture
+		{
+			uint64_t arrival_ns = 0; // its data was complete
+			uint64_t decoded_ns = 0; // ready to be shown
+			uint64_t taken_ns = 0;   // the app picked it up
+			uint64_t shown_ns = 0;   // handed to the display
+			double decode_ms = 0;
+			double display_wait_ms = 0; // of the time until shown_ns: waiting for the display to take it
+		};
+
+		// Readings taken about once a second. "total" counts from the start of the stream.
+		struct Reading
+		{
+			double ping_ms = 0;
+			double loss = 0; // 0..1
+			double mbit = 0;
+			uint64_t lost_total = 0;     // pictures that never arrived whole
+			uint64_t replaced_total = 0; // decoded, but a newer one was ready before they were shown
+			uint64_t skipped_total = 0;  // left out on purpose to get rid of a delay
+			uint64_t decode_errors_total = 0;
+			int audio_queue_ms = 0;
+			double audio_speed = 1.0;
+			uint64_t audio_dry_total = 0;     // times the sound ran dry
+			uint64_t audio_dropped_total = 0; // times queued sound was thrown away as too old
+		};
+
+		struct Summary
+		{
+			double seconds = 0;
+			uint64_t arrived = 0, shown = 0, lost = 0, replaced = 0, skipped = 0, decode_errors = 0;
+			// Milliseconds: typical (half are below), 95 % and 99 % are below, the worst
+			struct Spread
+			{
+				double typical = 0, p95 = 0, p99 = 0, worst = 0;
+			};
+			Spread gap;          // between one picture's arrival and the next
+			Spread decode;       // decoding
+			Spread app_wait;     // decoded, waiting for the app to pick it up
+			Spread display_wait; // waiting for the display
+			Spread in_app;       // from arrival to handed to the display
+			double ping_avg = 0, ping_worst = 0;
+			double loss_avg = 0, loss_worst = 0; // 0..1
+			double mbit_avg = 0;
+			int audio_typical_ms = 0, audio_low_ms = 0, audio_high_ms = 0;
+			double audio_speed_low = 1.0, audio_speed_high = 1.0;
+			uint64_t audio_dry = 0, audio_dropped = 0;
+			// What the numbers mean, one sentence each
+			std::vector<std::string> findings;
+			// Whether any finding is about something that went wrong
+			bool trouble = false;
+		};
+
+		void begin(const Setup &setup, uint64_t now_ns);
+		void set_device(const Device &device);
+		void arrived(uint64_t now_ns, size_t bytes);
+		void shown(const Picture &picture);
+		void reading(const Reading &reading, uint64_t now_ns);
+		// Something worth knowing when it happened ("asked for a keyframe")
+		void note(const std::string &text, uint64_t now_ns);
+		void end(uint64_t now_ns);
+
+		bool started() const;
+		Summary summary() const;
+		// The whole report. max_rows: how many of the per-second lines to include, the
+		// latest ones; 0 = all of them.
+		std::string text(size_t max_rows = 0) const;
+
+	private:
+		// Counts values in steps of a quarter millisecond, for the spread of each measurement
+		struct Histogram
+		{
+			static constexpr int kBins = 1600; // up to 400 ms; anything longer counts as that
+			std::vector<uint32_t> bins;
+			uint64_t count = 0;
+			double sum = 0;
+			double worst = 0;
+			void add(double ms);
+			double percentile(double share) const;
+			Summary::Spread spread() const;
+		};
+
+		struct Row
+		{
+			uint32_t arrived = 0, shown = 0, bytes = 0;
+			uint32_t lost = 0, replaced = 0, skipped = 0, errors = 0;
+			float gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
+			float ping = 0, loss = 0, mbit = 0;
+			int audio_ms = -1;
+			float audio_speed = 1.0f;
+			uint32_t audio_dry = 0, audio_dropped = 0;
+			bool has_reading = false;
+		};
+
+		Row &row_at(uint64_t now_ns);
+		Summary summary_locked() const;
+
+		mutable std::mutex mutex_;
+		bool started_ = false;
+		Setup setup_;
+		Device device_;
+		uint64_t begin_ns_ = 0;
+		uint64_t end_ns_ = 0;
+		uint64_t last_arrival_ns_ = 0;
+		std::vector<Row> rows_;
+		std::vector<std::pair<size_t, std::string>> notes_;
+		Histogram gap_, decode_, app_wait_, display_wait_, in_app_, audio_queue_;
+		uint64_t arrived_ = 0, shown_ = 0;
+		Reading last_reading_;
+		bool has_reading_ = false;
+		double ping_sum_ = 0, ping_worst_ = 0, loss_sum_ = 0, loss_worst_ = 0, mbit_sum_ = 0;
+		uint64_t readings_ = 0;
+		double audio_speed_low_ = 1.0, audio_speed_high_ = 1.0;
+		int audio_low_ms_ = -1, audio_high_ms_ = 0;
+};
+
+} // namespace fp

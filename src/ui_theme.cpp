@@ -209,6 +209,7 @@ void App::setup_fonts()
 		font_regular_ = io.Fonts->AddFontDefault();
 	if(!font_bold_)
 		font_bold_ = font_regular_;
+	font_mono_ = io.Fonts->AddFontDefaultVector();
 	io.FontDefault = font_regular_;
 	ui::g_font_regular = font_regular_;
 	ui::g_font_bold = font_bold_;
