@@ -9,7 +9,8 @@ extern "C" {
 // Only where FFmpeg was built with Direct3D 11 decoding
 #if defined(_WIN32) && __has_include(<libavutil/hwcontext_d3d11va.h>)
 #define FARPLAY_DIRECT_VIDEO 1
-#include <d3d10.h>
+// In this order: the Windows headers refuse d3d10.h ahead of d3d10_1.h, which d3d11.h brings along
+#include <d3d10_1.h>
 #include <d3d11.h>
 extern "C" {
 #include <libavutil/hwcontext_d3d11va.h>
