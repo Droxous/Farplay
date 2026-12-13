@@ -1,7 +1,10 @@
 name: Build
 
 on:
+  # Branches are built through their pull request, so nothing is built twice
   push:
+    branches: [main]
+    tags: ['v*']
     paths-ignore: ['**.md', 'LICENSE']
   pull_request:
     paths-ignore: ['**.md', 'LICENSE']
