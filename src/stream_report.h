@@ -90,6 +90,10 @@ class StreamReport
 			double loss_avg = 0, loss_worst = 0; // 0..1
 			// Video data as it arrived: over the whole stream, and in its busiest second
 			double mbit_avg = 0, mbit_peak = 0;
+			// Seconds in which several pictures were lost at once (when the app shows
+			// "Unstable connection"), and when the first of them were
+			uint64_t dropouts = 0;
+			std::string dropout_times;
 			// Pictures the console sent each second (arrived or lost), over the seconds
 			// in which it was sending at all. 0 when there were too few of those.
 			double sent_per_second = 0;

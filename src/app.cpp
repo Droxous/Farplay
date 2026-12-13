@@ -2102,10 +2102,10 @@ void App::pace_picture(Uint64 now)
 		frame_pacer_.set_refresh_rate(mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0);
 		report_display();
 	}
-	frame_pacer_.shown(last_present_wait_ms_, now);
+	frame_pacer_.shown(session_->picture_held_ms(), session_->picture_work_ms(), last_present_wait_ms_, now);
 	if(frame_pacer_.take_skip())
 	{
-		LOGI("Pictures were waiting for the display: leaving one out to get rid of the delay");
+		LOGI("Pictures were waiting behind one another: leaving one out to get rid of the delay");
 		session_->skip_next_picture();
 	}
 #endif

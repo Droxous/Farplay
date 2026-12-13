@@ -132,6 +132,10 @@ class StreamSession
 		// Call when the picture update() returned true for has been handed to the display.
 		// display_wait_ms: how long the display took to accept it.
 		void picture_presented(double display_wait_ms);
+		// Of the picture shown last: the time from its arrival until the app took it, and
+		// what decoding and drawing it took, in milliseconds
+		double picture_held_ms() const { return picture_held_ms_; }
+		double picture_work_ms() const { return picture_work_ms_; }
 		// What the pictures are shown with, for the stream report
 		void set_display(const std::string &renderer, double refresh_hz, bool vsync);
 		// How the stream went, see StreamReport. Empty when reports are turned off.
@@ -261,6 +265,7 @@ class StreamSession
 		// For the report: "in use", or why not. Empty when it wasn't asked for.
 		std::string direct_text();
 		double app_ms_ = 0;
+		double picture_held_ms_ = 0, picture_work_ms_ = 0;
 		Uint64 last_reading_ms_ = 0;
 		// Keyframes asked for because a picture couldn't be decoded (streaming thread)
 		std::atomic<int> keyframe_requests_{0};

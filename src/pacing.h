@@ -66,36 +66,61 @@ class AudioPacer
 // With vertical sync the display takes one picture per refresh. When two pictures arrive
 // within the same refresh (a late packet is enough), the second has to wait its turn, and
 // from then on every picture after it waits as well: the stream stays a whole refresh
-// behind, and the app spends its time waiting for the display instead of reading the
-// controller. Leaving a single picture out ends that. The pacer asks for this only when
-// the waiting has gone on for a while, and less and less often when it doesn't help.
+// behind. Leaving a single picture out ends that. The pacer asks for this only when the
+// waiting has gone on for a while, and less and less often when it doesn't help.
+//
+// Displays differ in how this shows, so the pacer looks for it in two ways:
+//  - Held up: the picture was there, but the app was still handing the one before it to
+//    the display. That is the state itself wherever handing over lasts until the refresh.
+//  - Waiting: the display made the app wait for long when handing over. Where the
+//    display takes a picture at once and keeps it for its turn, that is the state as
+//    well; where every picture waits for the refresh, it means nothing. Leaving a picture
+//    out shows which: when the waiting is back right away, this is asked for ever more
+//    rarely.
 class FramePacer
 {
 	public:
 		void set_refresh_rate(double hz);
 		// Called after a new picture went to the display.
+		// held_ms: the time from the picture's arrival until the app took it to show it.
+		// work_ms: what decoding and drawing this picture took. Some of the first is always
+		// the second; only what goes beyond the least it ever takes counts as held up.
 		// wait_ms: how long the display made the app wait for it. now_ms: any steady clock.
-		void shown(double wait_ms, uint64_t now_ms);
+		void shown(double held_ms, double work_ms, double wait_ms, uint64_t now_ms);
 		// True once when the next picture should be left out
 		bool take_skip();
 		void reset();
 
 		uint64_t skips() const { return skips_; }
-		// Whether pictures have currently been waiting for the display for a while
-		bool waiting() const { return level_ >= kTriggerLevel / 2; }
+		// Whether pictures have currently been held up or waiting for a while
+		bool waiting() const { return held_.level >= kTriggerLevel / 2 || wait_.level >= kTriggerLevel / 2; }
 
 		static constexpr int kTriggerLevel = 40;
 		static constexpr uint64_t kBaseIntervalMs = 10000;
 		static constexpr uint64_t kMaxIntervalMs = 80000;
+		// For the waiting alone, which may mean nothing on this display
+		static constexpr uint64_t kMaxWaitIntervalMs = 600000;
 
 	private:
+		// One of the two ways of looking
+		struct Watch
+		{
+			int level = 0;
+			bool skipped_once = false;
+			// The state was back soon after the last picture left out for it
+			bool back_soon = false;
+			uint64_t last_skip_ms = 0;
+			uint64_t interval_ms = kBaseIntervalMs;
+			// True when a picture should be left out now
+			bool step(bool seen, uint64_t now_ms, uint64_t max_interval_ms);
+		};
+
 		double period_ms_ = 1000.0 / 60.0;
-		int level_ = 0;
+		// The least a picture's work took, over this stretch of pictures and the one before
+		double work_low_ = -1, work_low_before_ = -1;
+		int work_count_ = 0;
+		Watch held_, wait_;
 		bool skip_pending_ = false;
-		bool skipped_once_ = false;
-		uint64_t streak_start_ms_ = 0;
-		uint64_t last_skip_ms_ = 0;
-		uint64_t interval_ms_ = kBaseIntervalMs;
 		uint64_t skips_ = 0;
 };
 

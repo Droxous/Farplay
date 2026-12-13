@@ -41,6 +41,12 @@ struct Scenario
 	double draw_stall_ms = 0;
 	// Every so many pictures the console leaves one out (nothing is lost)
 	int unsent_every = 0;
+	// Every so many pictures decoding one takes this long instead
+	int decode_slow_every = 0;
+	double decode_slow_ms = 0;
+	// Every so many seconds this many pictures are lost at once
+	int dropout_every_s = 0;
+	int dropout_pictures = 0;
 	std::string decoder = "hevc (d3d11va)";
 	std::string direct_video;
 };
@@ -93,7 +99,9 @@ void run(StreamReport &report, const Scenario &sc)
 		StreamReport::Picture p;
 		p.arrival_ns = arrival;
 		p.decode_ms = sc.decode_ms;
-		p.decoded_ns = arrival + (uint64_t)(sc.decode_ms * (double)kMs);
+		if(sc.decode_slow_every && i % sc.decode_slow_every == sc.decode_slow_every - 1)
+			p.decode_ms = sc.decode_slow_ms;
+		p.decoded_ns = arrival + (uint64_t)(p.decode_ms * (double)kMs);
 		p.taken_ns = p.decoded_ns + (uint64_t)(sc.app_wait_ms * (double)kMs);
 		p.display_wait_ms = sc.display_wait_ms;
 		p.shown_ns = p.taken_ns + kMs + (uint64_t)(sc.display_wait_ms * (double)kMs);
@@ -107,6 +115,8 @@ void run(StreamReport &report, const Scenario &sc)
 			reading.audio_queue_ms = 45;
 			if(sc.audio_dry_every_s && next_reading % sc.audio_dry_every_s == 0)
 				reading.audio_dry_total++;
+			if(sc.dropout_every_s && next_reading % sc.dropout_every_s == 0)
+				reading.lost_total += (uint64_t)sc.dropout_pictures;
 			if(dry_pending)
 				reading.audio_dry_total++;
 			dry_pending = false;
@@ -328,6 +338,8 @@ TEST(report_says_when_the_console_sent_fewer_pictures)
 	CHECK_NEAR(s.sent_per_second, 58.5, 0.1);
 	CHECK(!s.trouble);
 	CHECK(mentions(s, "The console sent fewer pictures than the 60 a second it was asked for: 58.5 on average"));
+	CHECK(mentions(s, "decided on the console's side"));
+	CHECK(!mentions(s, "bitrate"));
 	CHECK(!mentions(s, "arrived unevenly"));
 	CHECK(report.text().find("Sent by the console: 58.5 pictures a second") != std::string::npos);
 
@@ -357,6 +369,39 @@ TEST(report_says_when_the_console_sent_fewer_pictures)
 	run(brief, sc);
 	CHECK_NEAR(brief.summary().sent_per_second, 0.0, 0.001);
 	CHECK(!mentions(brief.summary(), "sent fewer pictures"));
+}
+
+TEST(report_names_the_dropouts_the_app_showed)
+{
+	// Twice in two minutes a handful of pictures were lost at once
+	StreamReport report;
+	Scenario sc;
+	sc.seconds = 120;
+	sc.dropout_every_s = 50;
+	sc.dropout_pictures = 6;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.dropouts, (uint64_t)2);
+	CHECK_EQ(s.lost, (uint64_t)12);
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "2 times several pictures were lost at once (at 0:50, 1:40): short dropouts of the network"));
+	CHECK(mentions(s, "Unstable connection"));
+
+	// Every ten seconds: that is trouble, and more of them than are listed
+	StreamReport often;
+	sc.dropout_every_s = 10;
+	run(often, sc);
+	s = often.summary();
+	CHECK_EQ(s.dropouts, (uint64_t)11);
+	CHECK(s.trouble);
+	CHECK(mentions(s, "(at 0:10, 0:20, 0:30, 0:40 and 7 more)"));
+
+	// A picture lost here and there is not a dropout
+	StreamReport single;
+	sc.dropout_pictures = 2;
+	run(single, sc);
+	CHECK_EQ(single.summary().dropouts, (uint64_t)0);
+	CHECK(!mentions(single.summary(), "Unstable connection"));
 }
 
 TEST(report_says_whether_direct_video_was_used)
@@ -404,6 +449,27 @@ TEST(report_names_this_device)
 	CHECK(mentions(s, "had to wait for the app"));
 	CHECK(!mentions(s, "The network lost data"));
 	CHECK(!mentions(s, "arrived unevenly"));
+
+	// With direct video, a decoder that is quick but sometimes kept waiting is not slow
+	StreamReport direct;
+	Scenario shared;
+	shared.decode_ms = 1;
+	shared.decode_slow_every = 10;
+	shared.decode_slow_ms = 14;
+	shared.decoder = "hevc (d3d11va, direct)";
+	shared.direct_video = "in use";
+	run(direct, shared);
+	CHECK(!direct.summary().trouble);
+	CHECK(!mentions(direct.summary(), "Decoding takes long"));
+	CHECK(mentions(direct.summary(), "Decoding itself was quick, "));
+	CHECK(mentions(direct.summary(), "One picture in twenty took more than 14.0 ms: the decoder had to wait"));
+	// Without it, the same numbers are a decoder that stumbles
+	StreamReport usual;
+	shared.decoder = "hevc (d3d11va)";
+	shared.direct_video.clear();
+	run(usual, shared);
+	CHECK(usual.summary().trouble);
+	CHECK(mentions(usual.summary(), "Decoding takes long"));
 
 	// The same decoding time is no problem at 30 pictures a second
 	StreamReport slow;

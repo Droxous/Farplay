@@ -35,9 +35,17 @@ constexpr int kCushionCalmMaxMs = 600000;
 
 // --- Picture ---
 
-// A wait of at least this share of a refresh means the display was still busy with the picture before
+// Held up for at least this share of a refresh beyond the work a picture needs: it would
+// have made an earlier refresh had the app been free
+constexpr double kHeldShare = 0.1;
+constexpr double kHeldFloorMs = 2.0;
+// A wait of at least this share of a refresh may mean the display was still busy with the picture before
 constexpr double kWaitShare = 0.3;
 constexpr double kWaitFloorMs = 4.0;
+// The least work is taken over this many pictures and as many before them (5 to 10 minutes
+// at 60 a second): longer than any time the pacer waits before leaving a picture out, so
+// that pictures being held up all that time can't pass for work
+constexpr int kWorkStretch = 18000;
 // The waiting state coming back this soon after a picture was left out means leaving it out didn't help
 constexpr uint64_t kSkipDidNotHoldMs = 3000;
 
@@ -156,34 +164,59 @@ void FramePacer::reset()
 	period_ms_ = period;
 }
 
-void FramePacer::shown(double wait_ms, uint64_t now_ms)
+bool FramePacer::Watch::step(bool seen, uint64_t now_ms, uint64_t max_interval_ms)
 {
-	double threshold = std::max(kWaitFloorMs, period_ms_ * kWaitShare);
-	if(wait_ms >= threshold)
+	if(seen)
 	{
-		if(level_ == 0)
-			streak_start_ms_ = now_ms;
-		level_++;
+		if(level == 0 && skipped_once && now_ms - last_skip_ms < kSkipDidNotHoldMs)
+			back_soon = true;
+		level++;
 	}
 	else
 		// Quick pictures among slow ones don't end the state, mostly quick ones do
-		level_ = std::max(0, level_ - 2);
+		level = std::max(0, level - 2);
 
-	if(level_ < kTriggerLevel || skip_pending_)
-		return;
-	if(skipped_once_ && now_ms - last_skip_ms_ < interval_ms_)
+	if(level < kTriggerLevel)
+		return false;
+	if(skipped_once && now_ms - last_skip_ms < interval_ms)
 	{
-		level_ = kTriggerLevel; // stays armed without growing forever
-		return;
+		level = kTriggerLevel; // stays armed without growing forever
+		return false;
 	}
-	if(skipped_once_ && streak_start_ms_ - last_skip_ms_ < kSkipDidNotHoldMs)
-		interval_ms_ = std::min(interval_ms_ * 2, kMaxIntervalMs);
+	if(skipped_once && back_soon)
+		interval_ms = std::min(interval_ms * 2, max_interval_ms);
 	else
-		interval_ms_ = kBaseIntervalMs;
+		interval_ms = kBaseIntervalMs;
+	skipped_once = true;
+	back_soon = false;
+	last_skip_ms = now_ms;
+	level = 0;
+	return true;
+}
+
+void FramePacer::shown(double held_ms, double work_ms, double wait_ms, uint64_t now_ms)
+{
+	if(!(work_ms >= 0))
+		work_ms = 0;
+	if(work_low_ < 0 || work_ms < work_low_)
+		work_low_ = work_ms;
+	if(++work_count_ >= kWorkStretch)
+	{
+		work_low_before_ = work_low_;
+		work_low_ = -1;
+		work_count_ = 0;
+	}
+	double least = work_low_ < 0 ? work_low_before_ : work_low_before_ < 0 ? work_low_ : std::min(work_low_, work_low_before_);
+	bool held = held_ms >= std::max(least, 0.0) + std::max(kHeldFloorMs, period_ms_ * kHeldShare);
+	bool waited = wait_ms >= std::max(kWaitFloorMs, period_ms_ * kWaitShare);
+	bool skip = held_.step(held, now_ms, kMaxIntervalMs);
+	// One picture left out is enough for both
+	if(wait_.step(waited, now_ms, kMaxWaitIntervalMs))
+		skip = true;
+	if(!skip || skip_pending_)
+		return;
+	held_.level = wait_.level = 0;
 	skip_pending_ = true;
-	skipped_once_ = true;
-	last_skip_ms_ = now_ms;
-	level_ = 0;
 	skips_++;
 }
 

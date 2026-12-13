@@ -18,6 +18,8 @@ constexpr double kMinSeconds = 10.0;
 constexpr uint64_t kMinPictures = 300;
 // No picture for this long is a pause rather than a late picture
 constexpr float kPauseMs = 1000.0f;
+// This many pictures lost within a second is a dropout (the app's "Unstable connection")
+constexpr uint32_t kDropoutPictures = 3;
 
 std::string fmt(const char *format, ...)
 {
@@ -296,6 +298,17 @@ StreamReport::Summary StreamReport::summary_locked() const
 		else
 			s.longest_standstill_ms = std::max(s.longest_standstill_ms, (double)row.gap_max);
 	}
+	// Several pictures lost in one second: a dropout, as the app counts them too
+	for(size_t i = 0; i < rows_.size(); i++)
+	{
+		if(rows_[i].lost < kDropoutPictures)
+			continue;
+		s.dropouts++;
+		if(s.dropouts <= 4)
+			s.dropout_times += fmt("%s%d:%02d", s.dropouts > 1 ? ", " : "", (int)(i / 60), (int)(i % 60));
+	}
+	if(s.dropouts > 4)
+		s.dropout_times += fmt(" and %llu more", (unsigned long long)(s.dropouts - 4));
 	// How many pictures the console sent in a second: over whole seconds only, and not
 	// those around a pause, in which it wasn't sending for reasons of its own
 	{
@@ -365,7 +378,7 @@ StreamReport::Summary StreamReport::summary_locked() const
 		if(s.sent_per_second < 0.95 * fps)
 			s.trouble = true;
 		s.findings.push_back(fmt("The console sent fewer pictures than the %d a second it was asked for: %.1f on average, with none of the missing ones lost on the way. "
-			"It leaves pictures out when it can't get the data across fast enough. A lower bitrate in Settings > Video usually cures that.",
+			"That is decided on the console's side: its picture is busy and it leaves some out, or the game itself runs slower.",
 			setup_.fps, s.sent_per_second));
 	}
 	if(s.gap.p99 > 2.5 * frame_ms)
@@ -376,7 +389,12 @@ StreamReport::Summary StreamReport::summary_locked() const
 			"(%.1f ms would be even). That is the network; on Wi-Fi usually a weak signal or other devices using it.",
 			s.gap.p99, frame_ms));
 	}
-	if(s.decode.p95 > 0.7 * frame_ms)
+	const bool direct_in_use = device_.direct_video == "in use";
+	if(s.decode.p95 > 0.7 * frame_ms && direct_in_use && s.decode.typical < 0.3 * frame_ms)
+		// With direct video the decoder shares the graphics device with drawing
+		s.findings.push_back(fmt("Decoding itself was quick, %.1f ms typically. One picture in twenty took more than %.1f ms: "
+			"the decoder had to wait while another picture was being handed to the display.", s.decode.typical, s.decode.p95));
+	else if(s.decode.p95 > 0.7 * frame_ms)
 	{
 		s.trouble = true;
 		bool software = device_.decoder.find("software") != std::string::npos;
@@ -399,7 +417,11 @@ StreamReport::Summary StreamReport::summary_locked() const
 	else if(s.draw.worst > 6 * frame_ms)
 		s.findings.push_back(fmt("Now and then drawing a picture took long, %.0f ms at the worst. The second by second part shows when (draw_max).",
 			s.draw.worst));
-	if(s.app_wait.p95 > 0.5 * frame_ms)
+	if(s.app_wait.p95 > 0.5 * frame_ms && device_.vsync && s.display_wait.p95 > 0.5 * refresh_ms)
+		// The app wasn't busy, it was waiting itself
+		s.findings.push_back(fmt("Decoded pictures had to wait their turn, more than %.1f ms for one in twenty, while the picture before "
+			"them was being handed to the display. That comes with vertical sync.", s.app_wait.p95));
+	else if(s.app_wait.p95 > 0.5 * frame_ms)
 	{
 		s.trouble = true;
 		s.findings.push_back(fmt("Decoded pictures had to wait for the app: more than %.1f ms for one in twenty. Something is "
@@ -417,6 +439,18 @@ StreamReport::Summary StreamReport::summary_locked() const
 		s.findings.push_back(fmt("%s a picture was left out on purpose, to keep the delay short.", Times(s.skipped).c_str()));
 	if(device_.vsync && s.display_wait.typical > 0.3 * refresh_ms)
 		s.findings.push_back(fmt("Pictures usually waited %.0f ms for the display to take them.", s.display_wait.typical));
+	if(s.dropouts)
+	{
+		// Now and then is how Wi-Fi is; more than once a minute is trouble
+		if((double)s.dropouts > std::max(3.0, minutes))
+		{
+			s.trouble = true;
+			network_named = true;
+		}
+		s.findings.push_back(fmt("%s several pictures were lost at once (at %s): short dropouts of the network, which is when "
+			"\"Unstable connection\" is shown. A cable instead of Wi-Fi, for the console above all, is what helps against them.",
+			Times(s.dropouts).c_str(), s.dropout_times.c_str()));
+	}
 	// More than now and then: more than once a minute
 	if((double)s.audio_dry > std::max(3.0, minutes))
 	{

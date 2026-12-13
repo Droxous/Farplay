@@ -110,16 +110,23 @@ double no_delay(int)
 	return 0;
 }
 
-// A display that shows one picture per refresh and lets at most one wait for its turn
+// A display that shows one picture per refresh. One kind takes a picture at once and
+// lets at most one wait for its turn; the other kind keeps the app until the refresh.
 struct DisplaySim
 {
 	double period_ms = 1000.0 / 60.0;
 	double queued_until = -1;
+	bool keeps_until_refresh = false;
 
 	// Hands a picture to the display at time t. Returns when the call comes back;
 	// on_screen is when the picture becomes visible.
 	double present(double t, double &on_screen)
 	{
+		if(keeps_until_refresh)
+		{
+			on_screen = (std::floor(t / period_ms + 1e-9) + 1.0) * period_ms;
+			return on_screen;
+		}
 		double back = t;
 		if(queued_until > t)
 			back = queued_until; // the one before has to go out first
@@ -162,7 +169,7 @@ FrameRun run_frames(const std::vector<double> &arrivals, DisplaySim display, Fra
 		double on_screen = 0;
 		double back = display.present(t, on_screen) + extra_wait_ms;
 		if(pacer)
-			pacer->shown(back - t, (uint64_t)back);
+			pacer->shown(t - arrivals[i], 0.0, back - t, (uint64_t)back);
 		free_at = back;
 		run.shown++;
 		run.delay_sum += on_screen - arrivals[i];
@@ -410,7 +417,7 @@ TEST(frame_pacer_backs_off_when_skipping_does_not_help)
 	FramePacer pacer;
 	pacer.set_refresh_rate(60.0);
 	FrameRun run = run_frames(arrivals, DisplaySim(), &pacer);
-	// Ten minutes: at 10 s, then 20, 40, 80 s apart, not every two seconds
+	// Ten minutes: at 10 s, then 20, 40, 80 s and more apart, not every two seconds
 	CHECK(run.skipped >= 5);
 	CHECK(run.skipped <= 11);
 
@@ -431,7 +438,7 @@ TEST(frame_pacer_backs_off_when_skipping_does_not_help)
 	fast_display.period_ms = 0.001; // never makes anything wait
 	FrameRun slow_run = run_frames(steady_arrivals(60 * 600, period, 2.0), fast_display, &slow, 9.0);
 	CHECK(slow_run.skipped >= 1);
-	CHECK(slow_run.skipped <= 11);
+	CHECK(slow_run.skipped <= 7);
 }
 
 TEST(frame_pacer_keeps_up_with_a_slightly_slower_display)
@@ -456,19 +463,85 @@ TEST(frame_pacer_reset_keeps_the_refresh_rate)
 	FramePacer pacer;
 	pacer.set_refresh_rate(60.0);
 	for(int i = 0; i < 100; i++)
-		pacer.shown(12.0, (uint64_t)(i * 17));
+		pacer.shown(12.0, 0.0, 0.0, (uint64_t)(i * 17));
 	CHECK(pacer.take_skip());
 	CHECK(!pacer.take_skip());
 	pacer.reset();
 	CHECK_EQ(pacer.skips(), (uint64_t)0);
 	CHECK(!pacer.waiting());
-	// Still judged against a 60 Hz refresh: 5 ms would not count on a slower display
+	// Still judged against a 60 Hz refresh: 3 ms would not count on a 24 Hz display
 	for(int i = 0; i < 39; i++)
-		pacer.shown(6.5, (uint64_t)(i * 17));
+		pacer.shown(3.0, 0.0, 0.0, (uint64_t)(i * 17));
 	CHECK(pacer.waiting());
 	CHECK(!pacer.take_skip());
-	pacer.shown(6.5, 700);
+	pacer.shown(3.0, 0.0, 0.0, 700);
 	CHECK(pacer.take_skip());
+	FramePacer cinema;
+	cinema.set_refresh_rate(24.0);
+	for(int i = 0; i < 100; i++)
+		cinema.shown(3.0, 0.0, 0.0, (uint64_t)(i * 42));
+	CHECK(!cinema.waiting());
+
+	// What a picture needs anyway is not being held up: 7 ms of work, taken after 8
+	FramePacer busy;
+	busy.set_refresh_rate(60.0);
+	for(int i = 0; i < 200; i++)
+		busy.shown(8.0, 7.0, 0.0, (uint64_t)(i * 17));
+	CHECK(!busy.waiting());
+	CHECK_EQ(busy.skips(), (uint64_t)0);
+	// Taken after 14 with the same work, it was
+	for(int i = 200; i < 300; i++)
+		busy.shown(14.0, 13.0, 0.0, (uint64_t)(i * 17));
+	CHECK_EQ(busy.skips(), (uint64_t)1);
+}
+
+TEST(frame_pacer_on_a_display_that_keeps_the_app_until_the_refresh)
+{
+	// There every picture waits for the refresh when handed over, whether anything is
+	// queued or not: a stream a little slower than the display runs through every wait
+	// there is, again and again
+	const double period = 1000.0 / 60.0;
+	DisplaySim display;
+	display.keeps_until_refresh = true;
+	std::vector<double> drifting = steady_arrivals(60 * 600, period * 1.003, 5.0);
+	FrameRun alone = run_frames(drifting, display, nullptr);
+	FramePacer pacer;
+	pacer.set_refresh_rate(60.0);
+	FrameRun run = run_frames(drifting, display, &pacer);
+	// Nothing is queued, so nothing is gained by leaving pictures out: it is tried at
+	// 10 s, then 20, 40, 80... apart, six times in these ten minutes
+	CHECK(run.skipped <= 7);
+	CHECK(run.average_delay() > alone.average_delay() - 1.0);
+
+	// A late picture, and the next one arrives while the app is still handing it over:
+	// from then on each is shown a refresh later than it could be
+	std::vector<double> arrivals = steady_arrivals(600, period, 5.0);
+	FrameRun before = run_frames(arrivals, display, nullptr);
+	CHECK_NEAR(before.late_delay, period - 5.0, 0.01);
+	arrivals[120] += 14.0;
+	FrameRun stuck = run_frames(arrivals, display, nullptr);
+	CHECK_NEAR(stuck.late_delay, 2 * period - 5.0, 0.01);
+	// One picture left out, well within a second, puts that right
+	FramePacer second;
+	second.set_refresh_rate(60.0);
+	FrameRun fixed = run_frames(arrivals, display, &second);
+	// (one more may go at the very start, to find out what the waiting means here)
+	CHECK(fixed.skipped >= 1);
+	CHECK(fixed.skipped <= 2);
+	CHECK_NEAR(fixed.late_delay, period - 5.0, 0.01);
+	CHECK(fixed.average_delay() < stuck.average_delay() - 10.0);
+
+	// Held up again and again, every 15 seconds: put right every time
+	std::vector<double> often = steady_arrivals(60 * 300, period, 5.0);
+	for(size_t i = 300; i < often.size(); i += 900)
+		often[i] += 14.0;
+	FramePacer third;
+	third.set_refresh_rate(60.0);
+	FrameRun repaired = run_frames(often, display, &third);
+	FrameRun left = run_frames(often, display, nullptr);
+	CHECK(repaired.average_delay() < left.average_delay() - 12.0);
+	CHECK(repaired.skipped >= 18);
+	CHECK(repaired.skipped <= 26);
 }
 
 // The real sound code, on SDL's device that plays into nothing. That device takes 1024

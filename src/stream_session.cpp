@@ -685,6 +685,7 @@ bool StreamSession::update()
 
 void StreamSession::picture_presented(double display_wait_ms)
 {
+	picture_held_ms_ = picture_work_ms_ = 0;
 	if(!picture_pending_)
 		return;
 	picture_pending_ = false;
@@ -692,6 +693,10 @@ void StreamSession::picture_presented(double display_wait_ms)
 		return;
 	picture_.shown_ns = SDL_GetTicksNS();
 	picture_.display_wait_ms = display_wait_ms;
+	if(picture_.taken_ns > picture_.arrival_ns)
+		picture_held_ms_ = (double)(picture_.taken_ns - picture_.arrival_ns) / 1e6;
+	double draw = picture_.shown_ns > picture_.taken_ns ? (double)(picture_.shown_ns - picture_.taken_ns) / 1e6 - std::max(display_wait_ms, 0.0) : 0;
+	picture_work_ms_ = std::max(picture_.decode_ms, 0.0) + std::max(draw, 0.0);
 	double in_app = picture_.shown_ns > picture_.arrival_ns ? (double)(picture_.shown_ns - picture_.arrival_ns) / 1e6 : 0;
 	app_ms_ = app_ms_ > 0 ? app_ms_ * 0.95 + in_app * 0.05 : in_app;
 	report_.shown(picture_);
