@@ -531,8 +531,8 @@ bool wait_for(int timeout_ms, const std::function<bool()> &condition)
 
 TEST(decoder_thread_decodes_everything_in_order)
 {
-	// More samples at once than the queue holds: the one handing them over has to wait
-	// for the decoder, and nothing may get lost or out of order on the way
+	// Many samples at once, as after a hold-up in the network: they wait for the decoder,
+	// and nothing may get lost or out of order on the way
 	const int count = 16;
 	auto stream = encode_stream(AV_CODEC_ID_H264, count, true);
 	if(stream.empty())
@@ -587,6 +587,121 @@ TEST(decoder_thread_decodes_everything_in_order)
 	CHECK(decoder.take_frame() == nullptr);
 	// The others were replaced before anyone collected them
 	CHECK_EQ(decoder.stats().frames_dropped, (uint64_t)count - 1);
+	decoder.shutdown();
+}
+
+TEST(decoder_intake_never_waits_and_lets_go_when_far_behind)
+{
+	typedef VideoDecoder::Intake Intake;
+	Intake intake;
+	bool ask = true;
+	// Whatever arrives joins the queue, a burst of pictures after a hold-up included
+	for(size_t waiting = 0; waiting < Intake::kLimit; waiting++)
+	{
+		CHECK(!intake.needs_keyframe_flag(waiting));
+		CHECK(intake.decide(waiting, false, false, ask) == Intake::Do::Queue);
+		CHECK(!ask);
+	}
+	// Half a second behind: what waits is let go, and a keyframe asked for
+	CHECK(intake.needs_keyframe_flag(Intake::kLimit));
+	CHECK(intake.decide(Intake::kLimit, false, false, ask) == Intake::Do::FlushAndDrop);
+	CHECK(ask);
+	CHECK(intake.awaiting_keyframe);
+	// Pictures that build on what was let go are no use, however few are waiting now
+	CHECK(intake.decide(0, false, false, ask) == Intake::Do::Drop);
+	CHECK(!ask);
+	// The parameter sets always get through
+	CHECK(intake.decide(0, true, false, ask) == Intake::Do::Queue);
+	CHECK(intake.awaiting_keyframe);
+	// If pictures keep coming, the request didn't arrive: it is made again
+	int asked = 0;
+	for(int i = 0; i < 2 * Intake::kAskAgainAfter; i++)
+	{
+		CHECK(intake.decide(0, false, false, ask) == Intake::Do::Drop);
+		asked += ask ? 1 : 0;
+	}
+	CHECK_EQ(asked, 2);
+	// The keyframe ends it
+	CHECK(intake.decide(0, false, true, ask) == Intake::Do::Queue);
+	CHECK(!ask);
+	CHECK(!intake.awaiting_keyframe);
+	CHECK(intake.decide(1, false, false, ask) == Intake::Do::Queue);
+
+	// Far behind when a keyframe happens to arrive: it starts afresh without asking
+	Intake lucky;
+	CHECK(lucky.decide(Intake::kLimit + 3, false, true, ask) == Intake::Do::FlushAndQueue);
+	CHECK(!ask);
+	CHECK(!lucky.awaiting_keyframe);
+
+	// Telling the kinds of sample apart
+	const uint8_t h264_key[] = {0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9};
+	const uint8_t h264_other[] = {0, 0, 0, 1, 0x41, 9, 9, 9};
+	const uint8_t h264_sets[] = {0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3};
+	CHECK(VideoDecoder::is_keyframe(h264_key, sizeof(h264_key), false));
+	CHECK(!VideoDecoder::is_keyframe(h264_other, sizeof(h264_other), false));
+	CHECK(!VideoDecoder::is_keyframe(h264_sets, sizeof(h264_sets), false));
+	CHECK(VideoDecoder::is_header(h264_sets, sizeof(h264_sets), false));
+	CHECK(!VideoDecoder::is_header(h264_key, sizeof(h264_key), false));
+	// H.265: the kind is in bits 1 to 6. 19 is a keyframe, 1 an ordinary picture, 32 to 34 the sets
+	const uint8_t hevc_key[] = {0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 19 << 1, 1, 9};
+	const uint8_t hevc_other[] = {0, 0, 0, 1, 1 << 1, 1, 9, 9};
+	CHECK(VideoDecoder::is_keyframe(hevc_key, sizeof(hevc_key), true));
+	CHECK(!VideoDecoder::is_keyframe(hevc_other, sizeof(hevc_other), true));
+	CHECK(!VideoDecoder::is_keyframe(nullptr, 0, true));
+}
+
+TEST(decoder_thread_survives_a_flood)
+{
+	// Far more at once than the decoder can have waiting, handed over without a pause:
+	// the one handing over is never held up for long, and the decoder ends up with a
+	// picture again once a keyframe has come
+	const int count = 12;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.start_thread();
+	Uint64 before = SDL_GetTicks();
+	const int rounds = 40;
+	for(int round = 0; round < rounds; round++)
+		for(auto &sample : stream)
+			CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	Uint64 handing_over_ms = SDL_GetTicks() - before;
+	std::printf("    %d samples handed over in %d ms, the decoder fell behind %d times\n", rounds * (int)stream.size(),
+		(int)handing_over_ms, (int)decoder.stats().fell_behind);
+	// Decoding them all takes far longer than taking them in may
+	CHECK(handing_over_ms < 2000);
+	CHECK(decoder.stats().fell_behind > 0);
+	// Once it has worked off what was left waiting...
+	uint64_t decoded = 0;
+	CHECK(wait_for(10000, [&] {
+		uint64_t now = decoder.stats().frames_decoded;
+		bool settled = now == decoded;
+		decoded = now;
+		SDL_Delay(100);
+		return settled;
+	}));
+	// ...a stream that starts with a keyframe is decoded whole again, whatever came before
+	for(auto &sample : stream)
+		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	CHECK(wait_for(10000, [&] { return decoder.stats().frames_decoded == decoded + (uint64_t)count; }));
+	AVFrame *frame = decoder.take_frame();
+	CHECK(frame != nullptr);
+	if(frame)
+	{
+		CHECK_EQ(frame->width, kWidth);
+		av_frame_free(&frame);
+	}
 	decoder.shutdown();
 }
 

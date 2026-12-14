@@ -22,6 +22,10 @@ constexpr float kHapticsRumbleThreshold = 0.004f;
 constexpr Uint64 kHapticsProbeIntervalMs = 3000;
 // Resend the state now and then even when idle, so the console never works from a lost update
 constexpr Uint64 kInputKeepaliveMs = 200;
+constexpr double kLossToldMaxHome = 0.05;
+constexpr double kLossToldMaxInternet = 0.15;
+// Room in the system for stream data that arrives while it isn't being read
+constexpr int kReceiveBufferBytes = 2 * 1024 * 1024;
 
 #ifndef FARPLAY_VERSION
 #define FARPLAY_VERSION "dev"
@@ -247,7 +251,10 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	info.enable_dualsense = true;
 	info.audio_video_disabled = params_.controller_only ? CHIAKI_AUDIO_VIDEO_DISABLED : CHIAKI_NONE_DISABLED;
 	info.auto_regist = params_.auto_regist;
-	info.packet_loss_max = 0.05;
+	// How much loss the console is told about at most; it sends less when it hears of
+	// loss. At home a burst on the Wi-Fi shouldn't cost the picture its quality for long.
+	// Over the internet loss usually means the path is full, and the console has to know.
+	info.packet_loss_max = params_.psn || !params_.local ? kLossToldMaxInternet : kLossToldMaxHome;
 	info.enable_idr_on_fec_failure = true;
 	info.holepunch_session = nullptr;
 
@@ -755,6 +762,12 @@ void StreamSession::report_reading(Uint64 now)
 		report_device_.direct_video = direct;
 		report_.set_device(report_device_);
 	}
+	uint64_t fell_behind = decoder_.stats().fell_behind;
+	if(fell_behind != fell_behind_noted_)
+	{
+		fell_behind_noted_ = fell_behind;
+		report_.note("the decoder fell behind: pictures left out up to the next keyframe", now_ns);
+	}
 	int requests = keyframe_requests_;
 	if(requests != keyframe_requests_noted_)
 	{
@@ -883,6 +896,11 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			status_.clear();
 			input_dirty_ = true;
 			LOGI("Stream connected");
+			{
+				int room = stream_receive_buffer((uintptr_t)session_.stream_connection.takion.sock, kReceiveBufferBytes);
+				if(room > 0)
+					LOGI("Room for arriving stream data: %d KB", room / 1024);
+			}
 			if(settings_.stream_reports && !params_.controller_only)
 			{
 				StreamReport::Setup setup;
@@ -894,7 +912,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 				setup.fps = (int)profile_.max_fps;
 				setup.bitrate_kbps = (int)profile_.bitrate;
 				setup.codec = codec_text(profile_.codec);
-				setup.home_network = !params_.psn;
+				setup.home_network = !params_.psn && params_.local;
 				report_.begin(setup, SDL_GetTicksNS());
 				report_device_.decoder = decoder_.description();
 				report_device_.direct_video = direct_text();
@@ -1024,16 +1042,18 @@ bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frame
 		return true;
 	if(!VideoDecoder::is_header(buf, buf_size, self->profile_.codec != CHIAKI_CODEC_H264))
 		self->report_.arrived(SDL_GetTicksNS(), buf_size);
+	self->recorder_.on_video(buf, buf_size, frames_lost);
+	bool ok = VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
 	if(self->decoder_.take_keyframe_request())
 	{
-		// A picture before this one couldn't be decoded. What follows builds on it, so
-		// only a fresh keyframe helps; the receiver leaves out what comes before that.
+		// A picture couldn't be decoded, or the decoder fell behind and let go of what
+		// was waiting. What follows builds on it, so only a fresh keyframe helps; the
+		// receiver leaves out what comes before that.
 		if(chiaki_session_request_idr(&self->session_) == CHIAKI_ERR_SUCCESS && self->session_.stream_connection.video_receiver)
 			chiaki_video_receiver_set_waiting_for_idr(self->session_.stream_connection.video_receiver, true);
 		self->keyframe_requests_++;
 	}
-	self->recorder_.on_video(buf, buf_size, frames_lost);
-	return VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
+	return ok;
 }
 
 void StreamSession::opus_header_cb(ChiakiAudioHeader *header, void *user)

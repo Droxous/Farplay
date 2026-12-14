@@ -5,7 +5,10 @@
 #include <SDL3/SDL.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
+#else
+#include <sys/socket.h>
 #endif
 
 namespace fp {
@@ -194,6 +197,30 @@ void stream_tuning_end()
 	g_active = false;
 	platform_end();
 	SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
+}
+
+int stream_receive_buffer(uintptr_t socket, int bytes)
+{
+#ifdef _WIN32
+	SOCKET s = (SOCKET)socket;
+	typedef int Length;
+#else
+	int s = (int)socket;
+	typedef socklen_t Length;
+#endif
+	int size = 0;
+	Length length = sizeof(size);
+	if(getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&size, &length) != 0)
+		return 0;
+	if(size >= bytes)
+		return size;
+	// The system may grant less than is asked for; what it did grant is read back
+	setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&bytes, sizeof(bytes));
+	int after = 0;
+	length = sizeof(after);
+	if(getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&after, &length) != 0)
+		return 0;
+	return after;
 }
 
 void stream_thread_raise_priority()

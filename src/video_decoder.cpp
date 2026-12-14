@@ -38,7 +38,8 @@ enum AVCodecID codec_id(ChiakiCodec codec)
 // After this many failed frames in a row a hardware decoder is given up on
 constexpr int kHardwareErrorLimit = 5;
 // Samples that may wait for the decoding thread: a tenth of a second at 60 pictures a second
-constexpr size_t kQueueLimit = 6;
+// Buffers of decoded-from samples kept for reuse
+constexpr size_t kSpareBuffers = 8;
 
 } // namespace
 
@@ -117,6 +118,8 @@ void VideoDecoder::start_thread()
 	thread_stop_ = false;
 	thread_running_ = true;
 	wants_keyframe_ = false;
+	intake_ = Intake();
+	pictures_waiting_ = 0;
 	thread_ = std::thread(&VideoDecoder::thread_main, this);
 }
 
@@ -129,7 +132,6 @@ void VideoDecoder::stop_thread()
 		thread_stop_ = true;
 	}
 	queue_filled_.notify_all();
-	queue_room_.notify_all();
 	thread_.join();
 	std::lock_guard<std::mutex> lock(queue_mutex_);
 	thread_running_ = false;
@@ -149,12 +151,13 @@ void VideoDecoder::thread_main()
 				return;
 			sample = std::move(queue_.front());
 			queue_.pop_front();
+			if(!sample.header && pictures_waiting_ > 0)
+				pictures_waiting_--;
 		}
-		queue_room_.notify_one();
 		if(!push_sample(sample.data.data(), sample.size, sample.arrival_ns))
 			wants_keyframe_ = true;
 		std::lock_guard<std::mutex> lock(queue_mutex_);
-		if(spare_buffers_.size() < kQueueLimit)
+		if(spare_buffers_.size() < kSpareBuffers)
 			spare_buffers_.push_back(std::move(sample.data));
 	}
 }
@@ -388,12 +391,38 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 		lock.unlock();
 		return self->push_sample(buf, buf_size, arrival_ns);
 	}
-	// Pictures build on the ones before them, so when the decoder is behind this waits
-	// for it rather than leaving one out
-	self->queue_room_.wait(lock, [self] { return self->thread_stop_ || self->queue_.size() < kQueueLimit; });
 	if(self->thread_stop_)
 		return true;
+	const bool hevc = self->config_.codec != CHIAKI_CODEC_H264;
+	const bool header = is_header(buf, buf_size, hevc);
+	const bool keyframe = !header && self->intake_.needs_keyframe_flag(self->pictures_waiting_) && is_keyframe(buf, buf_size, hevc);
+	bool ask = false;
+	Intake::Do what = self->intake_.decide(self->pictures_waiting_, header, keyframe, ask);
+	if(ask)
+		self->wants_keyframe_ = true;
+	if(what == Intake::Do::FlushAndQueue || what == Intake::Do::FlushAndDrop)
+	{
+		// The parameter sets stay: the keyframe that comes needs them
+		std::deque<Sample> kept;
+		for(Sample &waiting : self->queue_)
+		{
+			if(waiting.header)
+				kept.push_back(std::move(waiting));
+			else if(self->spare_buffers_.size() < kSpareBuffers)
+				self->spare_buffers_.push_back(std::move(waiting.data));
+		}
+		self->queue_ = std::move(kept);
+		self->pictures_waiting_ = 0;
+		LOGW("The decoder fell behind: leaving pictures out up to the next keyframe");
+		std::lock_guard<std::mutex> info(self->info_mutex_);
+		self->stats_.fell_behind++;
+	}
+	if(what == Intake::Do::Drop || what == Intake::Do::FlushAndDrop)
+		return true;
 	Sample sample;
+	sample.header = header;
+	if(!header)
+		self->pictures_waiting_++;
 	if(!self->spare_buffers_.empty())
 	{
 		sample.data = std::move(self->spare_buffers_.back());
@@ -452,6 +481,63 @@ static bool contains_picture(const uint8_t *buf, size_t size, bool hevc)
 		i += 3;
 	}
 	return false;
+}
+
+bool VideoDecoder::is_keyframe(const uint8_t *buf, size_t buf_size, bool hevc)
+{
+	// The first slice says what kind of picture it is
+	for(size_t i = 0; i + 3 < buf_size; i++)
+	{
+		if(buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1)
+			continue;
+		uint8_t nal = buf[i + 3];
+		if(hevc)
+		{
+			int type = (nal >> 1) & 0x3f;
+			if(type < 32)
+				return type >= 16 && type <= 23;
+		}
+		else
+		{
+			int type = nal & 0x1f;
+			if(type >= 1 && type <= 5)
+				return type == 5;
+		}
+		i += 3;
+	}
+	return false;
+}
+
+VideoDecoder::Intake::Do VideoDecoder::Intake::decide(size_t waiting, bool header, bool keyframe, bool &ask)
+{
+	ask = false;
+	// Parameter sets are a few bytes and nothing works without them
+	if(header)
+		return Do::Queue;
+	if(awaiting_keyframe)
+	{
+		if(keyframe)
+		{
+			awaiting_keyframe = false;
+			return Do::Queue;
+		}
+		// Normally nothing arrives until the keyframe does. If pictures keep coming,
+		// the request didn't get through.
+		if(++dropped_since_asked >= kAskAgainAfter)
+		{
+			dropped_since_asked = 0;
+			ask = true;
+		}
+		return Do::Drop;
+	}
+	if(waiting < kLimit)
+		return Do::Queue;
+	if(keyframe)
+		return Do::FlushAndQueue;
+	awaiting_keyframe = true;
+	dropped_since_asked = 0;
+	ask = true;
+	return Do::FlushAndDrop;
 }
 
 bool VideoDecoder::is_header(const uint8_t *buf, size_t buf_size, bool hevc)

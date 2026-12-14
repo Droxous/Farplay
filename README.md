@@ -13,7 +13,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Finds consoles on your network by itself, also on networks that block broadcasts; consoles elsewhere can be added by address
 - Pairs with the 8-digit code from the console, wakes the console from rest mode and connects with one click or tap
 - Play over the internet through your PlayStation Network account, without forwarding ports
-- 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away
+- 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away (away starts at 720p and 8 Mbit/s, which fits through most home connections; raise it in Settings > Video if yours carries more)
 - Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
 - DualSense and DualShock 4 support: touchpad, motion sensors, rumble, and on PS5 adaptive triggers and haptic feedback; any other controller SDL knows works too
 - Every controller button can be given another job, back paddles included; sticks can be swapped; a DualSense's mute button switches the microphone

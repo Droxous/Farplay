@@ -18,6 +18,14 @@ std::string RegisteredHost::mac_string() const
 	return format_mac(mac.data());
 }
 
+VideoSettings VideoSettings::internet_default()
+{
+	VideoSettings v;
+	v.resolution = 720;
+	v.bitrate = 8000;
+	return v;
+}
+
 int VideoSettings::default_bitrate() const
 {
 	switch(resolution)
@@ -716,10 +724,13 @@ void Settings::remove_registered(const uint8_t mac[6])
 		[&](const ManualHost &h) { return h.mac_hex == mac_hex; }), manual_hosts.end());
 }
 
+// 2: streams over the internet start at 720p and 8 Mbit/s
+constexpr int kSettingsVersion = 2;
+
 std::string Settings::to_json() const
 {
 	json j;
-	j["version"] = 1;
+	j["version"] = kSettingsVersion;
 	j["psn"] = {
 		{"account_id", psn_account_id},
 		{"online_id", psn_online_id},
@@ -837,6 +848,12 @@ bool Settings::from_json(const std::string &text)
 			video_from_json((*it)["local"], video_local);
 		if(it->contains("remote"))
 			video_from_json((*it)["remote"], video_remote);
+		// Up to version 1 a stream over the internet started like one at home, at 1080p
+		// and 15 Mbit/s. Where that was never changed, it becomes what it starts with now.
+		int version = 1;
+		get(j, "version", version);
+		if(version < 2 && video_remote == VideoSettings())
+			video_remote = VideoSettings::internet_default();
 		get(*it, "hardware_decoding", hardware_decoding);
 		get(*it, "direct_video", direct_video);
 		get(*it, "vsync", vsync);

@@ -38,6 +38,8 @@ class StreamSession
 			std::string address;
 			std::array<char, CHIAKI_SESSION_AUTH_SIZE> regist_key{};
 			std::array<uint8_t, 0x10> morning{};
+			// The address is on this device's own network (not reached over the internet)
+			bool local = true;
 			// Over the internet through PSN
 			bool psn = false;
 			std::string duid;           // console device id, hex
@@ -270,6 +272,7 @@ class StreamSession
 		// Keyframes asked for because a picture couldn't be decoded (streaming thread)
 		std::atomic<int> keyframe_requests_{0};
 		int keyframe_requests_noted_ = 0;
+		uint64_t fell_behind_noted_ = 0;
 		double fps_ = 0;
 };
 

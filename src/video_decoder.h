@@ -50,8 +50,40 @@ class VideoDecoder
 			uint64_t decode_errors = 0;
 			uint64_t frames_lost = 0; // never arrived whole from the network
 			uint64_t bytes = 0;       // video data received
+			uint64_t fell_behind = 0; // times so much was waiting that it was let go
 			double decode_ms = 0; // smoothed time per frame
 		};
+
+		// What happens to a sample that arrives for the decoder's thread. The thread the
+		// stream arrives on never waits for the decoder: it has the network to read, and
+		// what it doesn't read in time is lost. So samples queue up, and that is fine after
+		// a hold-up, when many come at once and the decoder works them off. Only when the
+		// decoder is this far behind is what waits let go, and everything after it up to
+		// the next keyframe, which is asked for: pictures build on the ones before them.
+		struct Intake
+		{
+			enum class Do
+			{
+				Queue,
+				Drop,          // waiting for a keyframe, and this isn't one
+				FlushAndQueue, // too much is waiting, and this keyframe starts afresh
+				FlushAndDrop,  // too much is waiting: a keyframe is needed
+			};
+			// Half a second of pictures at 60 a second
+			static constexpr size_t kLimit = 30;
+			// While waiting, the keyframe is asked for again after this many samples
+			static constexpr int kAskAgainAfter = 30;
+
+			bool awaiting_keyframe = false;
+			int dropped_since_asked = 0;
+			// waiting: pictures in the queue. keyframe is only looked at when it matters.
+			// ask is set when a keyframe has to be asked for.
+			Do decide(size_t waiting, bool header, bool keyframe, bool &ask);
+			// Whether decide() needs to know if the sample is a keyframe
+			bool needs_keyframe_flag(size_t waiting) const { return awaiting_keyframe || waiting >= kLimit; }
+		};
+		// Whether the sample starts a picture that needs none before it
+		static bool is_keyframe(const uint8_t *buf, size_t buf_size, bool hevc);
 
 		// When the picture handed out by take_frame() passed through the decoder
 		struct Timing
@@ -168,11 +200,15 @@ class VideoDecoder
 			std::vector<uint8_t> data; // padded as FFmpeg wants it
 			size_t size = 0;
 			uint64_t arrival_ns = 0;
+			bool header = false;
 		};
+		Intake intake_;
+		// Pictures in the queue, without the parameter sets: those are a few bytes each
+		// and must not make it look full
+		size_t pictures_waiting_ = 0;
 		std::thread thread_;
 		std::mutex queue_mutex_;
 		std::condition_variable queue_filled_;
-		std::condition_variable queue_room_;
 		std::deque<Sample> queue_;
 		std::vector<std::vector<uint8_t>> spare_buffers_;
 		bool thread_running_ = false; // guarded by queue_mutex_

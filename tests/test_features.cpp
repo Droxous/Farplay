@@ -6,12 +6,14 @@
 #include "input_assist.h"
 #include "settings.h"
 #include "sharpen.h"
+#include "stream_tuning.h"
 #include "shortcuts.h"
 #include "touch_controls.h"
 
 #include <SDL3/SDL.h>
 
 #include <chiaki/controller.h>
+#include <chiaki/sock.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -457,6 +459,68 @@ TEST(settings_without_the_new_sections)
 	CHECK_EQ(s.hold_buttons.size(), (size_t)1); // stick directions aren't buttons
 	CHECK_EQ(s.profiles.size(), (size_t)1);
 	CHECK(s.active_profile.empty());
+}
+
+TEST(streams_over_the_internet_start_smaller)
+{
+	// The upload of the connection at home is usually the narrowest part of the way
+	Settings fresh;
+	CHECK_EQ(fresh.video_local.resolution, 1080);
+	CHECK_EQ(fresh.video_local.bitrate, 0);
+	CHECK_EQ(fresh.video_remote.resolution, 720);
+	CHECK_EQ(fresh.video_remote.bitrate, 8000);
+	CHECK_EQ(fresh.video_remote.fps, 60);
+	CHECK(fresh.video_remote == VideoSettings::internet_default());
+	CHECK_EQ(fresh.video_remote.to_profile(true).bitrate, 8000u);
+
+	// Settings saved before that, never changed from what they started as: moved once
+	// (codec 1 is H.265)
+	Settings old;
+	CHECK(old.from_json(R"({"version":1,"video":{"local":{"resolution":1080,"fps":60,"bitrate":0,"codec":1},
+		"remote":{"resolution":1080,"fps":60,"bitrate":0,"codec":1}}})"));
+	CHECK_EQ(old.video_remote.resolution, 720);
+	CHECK_EQ(old.video_remote.bitrate, 8000);
+	CHECK_EQ(old.video_local.resolution, 1080);
+	CHECK_EQ(old.video_local.bitrate, 0);
+
+	// Chosen by hand: left alone
+	Settings chosen;
+	CHECK(chosen.from_json(R"({"version":1,"video":{"remote":{"resolution":1080,"fps":60,"bitrate":20000}}})"));
+	CHECK_EQ(chosen.video_remote.resolution, 1080);
+	CHECK_EQ(chosen.video_remote.bitrate, 20000);
+	Settings small;
+	CHECK(small.from_json(R"({"version":1,"video":{"remote":{"resolution":540,"fps":30,"bitrate":0}}})"));
+	CHECK_EQ(small.video_remote.resolution, 540);
+	CHECK_EQ(small.video_remote.fps, 30);
+
+	// And once saved again, 1080p there is a choice like any other
+	Settings again;
+	again.video_remote = VideoSettings();
+	std::string saved = again.to_json();
+	CHECK(saved.find("\"version\": 2") != std::string::npos || saved.find("\"version\":2") != std::string::npos);
+	Settings loaded;
+	CHECK(loaded.from_json(saved));
+	CHECK_EQ(loaded.video_remote.resolution, 1080);
+	CHECK_EQ(loaded.video_remote.bitrate, 0);
+}
+
+TEST(room_for_arriving_stream_data)
+{
+	chiaki_socket_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	CHECK(!CHIAKI_SOCKET_IS_INVALID(sock));
+	if(CHIAKI_SOCKET_IS_INVALID(sock))
+		return;
+	// As little as the system offers by itself, whatever that is
+	int before = stream_receive_buffer((uintptr_t)sock, 1);
+	CHECK(before > 0);
+	int after = stream_receive_buffer((uintptr_t)sock, 2 * 1024 * 1024);
+	std::printf("    %d KB by itself, %d KB when asked for 2048\n", before / 1024, after / 1024);
+	CHECK(after >= before);
+	// Never smaller again
+	CHECK(stream_receive_buffer((uintptr_t)sock, 4096) >= after);
+	CHIAKI_SOCKET_CLOSE(sock);
+	// Not a socket at all: says so instead of pretending
+	CHECK_EQ(stream_receive_buffer((uintptr_t)-1, 1024), 0);
 }
 
 TEST(automatic_quality_steps)

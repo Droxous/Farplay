@@ -879,6 +879,7 @@ void App::begin_local_session()
 	params.regist_key = reg->regist_key;
 	params.morning = reg->rp_key;
 	stream_is_local_ = is_local_address(console.address);
+	params.local = stream_is_local_;
 	params.video = stream_video(stream_is_local_);
 	params.controller_only = flow_.controller_only;
 	start_session(params);
@@ -909,6 +910,7 @@ void App::begin_psn_session()
 	flow_.linked = false;
 	params.port_guessing = settings.port_guessing;
 	stream_is_local_ = false;
+	params.local = false;
 	params.video = stream_video(false);
 	params.controller_only = flow_.controller_only;
 	start_session(params);

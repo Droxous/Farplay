@@ -60,6 +60,13 @@ struct VideoSettings
 	int bitrate = 0;
 	ChiakiCodec codec = CHIAKI_CODEC_H265;
 
+	// What a stream over the internet starts with: 720p at 8 Mbit/s
+	static VideoSettings internet_default();
+	bool operator==(const VideoSettings &other) const
+	{
+		return resolution == other.resolution && fps == other.fps && bitrate == other.bitrate && codec == other.codec;
+	}
+
 	ChiakiConnectVideoProfile to_profile(bool ps5) const;
 	int default_bitrate() const;
 	// The same settings some steps of resolution lower (1080 > 720 > 540 > 360), with a
@@ -172,7 +179,9 @@ struct Settings
 
 	// --- Video ---
 	VideoSettings video_local;
-	VideoSettings video_remote;
+	// Over the internet the stream has to fit through the upload of the connection at
+	// home, which is usually the narrowest part of the way
+	VideoSettings video_remote = VideoSettings::internet_default();
 	bool hardware_decoding = true;
 	// Windows: the graphics card decodes the pictures and they stay on it until they are
 	// shown, instead of being copied to memory and back. Experimental.

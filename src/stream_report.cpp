@@ -507,8 +507,9 @@ std::string StreamReport::text(size_t max_rows) const
 	out += fmt("Pictures: %llu arrived, %llu shown, %llu lost on the way, %llu replaced by a newer one, %llu left out, %llu not decodable\n",
 		(unsigned long long)s.arrived, (unsigned long long)s.shown, (unsigned long long)s.lost, (unsigned long long)s.replaced,
 		(unsigned long long)s.skipped, (unsigned long long)s.decode_errors);
-	out += fmt("Network: ping %.0f ms on average (worst %.0f), loss %.2f %% on average (worst %.1f %%)\n",
-		s.ping_avg, s.ping_worst, s.loss_avg * 100.0, s.loss_worst * 100.0);
+	// The ping is measured once, while connecting
+	out += fmt("Network: ping %.0f ms when connecting, loss %.2f %% on average (worst %.1f %%)\n",
+		s.ping_avg, s.loss_avg * 100.0, s.loss_worst * 100.0);
 	out += fmt("Video data: %.1f Mbit/s on average, %.1f in the busiest second\n", s.mbit_avg, s.mbit_peak);
 	out += fmt("Sound: %d ms queued typically (between %d and %d), ran dry %s, old sound dropped %s, speed %.3f to %.3f\n",
 		s.audio_typical_ms, s.audio_low_ms, s.audio_high_ms, times(s.audio_dry).c_str(), times(s.audio_dropped).c_str(),
