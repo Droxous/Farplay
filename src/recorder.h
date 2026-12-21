@@ -24,7 +24,8 @@ double opus_packet_ms(const uint8_t *data, size_t size);
 //
 // A file has to start with a picture that stands by itself. A console only sends such a
 // picture when the stream starts and when it is asked for one, so the owner of this object
-// asks whenever wants_keyframe() says so.
+// asks whenever wants_keyframe() says so: to have somewhere to start, and every few seconds
+// after that, because these pictures are also the only places a player can jump to.
 class StreamRecorder
 {
 	public:
@@ -41,6 +42,8 @@ class StreamRecorder
 		{
 			std::string path;
 			bool ok = false;
+			// Not everything could be written (a full disk), but what there is can be played
+			bool partial = false;
 			bool replay = false;
 			double seconds = 0;
 		};
@@ -92,7 +95,7 @@ class StreamRecorder
 		int64_t clock_ms() const;
 		void trim_replay_locked();
 		void record_thread_main();
-		void finish(const std::string &path, bool ok, bool replay, double seconds);
+		void finish(const std::string &path, bool ok, bool partial, bool replay, double seconds);
 		std::vector<uint8_t> parameter_sets_locked() const;
 
 		Config config_;

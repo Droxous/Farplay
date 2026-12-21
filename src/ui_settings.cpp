@@ -193,7 +193,12 @@ void App::draw_settings()
 		for(int i = 0; i < tab_count; i++)
 		{
 			if(i > 0)
+			{
+				// On to the next line where the window is too small for all of them
 				ImGui::SameLine(0, dp(6));
+				if(ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(tabs[i]).x + ImGui::GetStyle().FramePadding.x * 2)
+					ImGui::NewLine();
+			}
 			bool selected = settings_tab_ == i;
 			ImGui::PushStyleColor(ImGuiCol_Button, selected ? col::accent : col::surface_hi);
 			if(ImGui::Button(tabs[i]))
@@ -295,7 +300,7 @@ void App::draw_settings()
 			{
 				row("Volume");
 				changed |= ImGui::SliderInt("##volume", &settings.volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
-				row("Output device", "Applies from the next connection.");
+				row("Output device", "If it is unplugged, the sound moves to the system's default until it is back.");
 				changed |= device_combo("##out", settings.audio_out_device, audio_playback_device_names());
 				row("Microphone", "Applies the next time the microphone is turned on.");
 				changed |= device_combo("##in", settings.audio_in_device, audio_recording_device_names());

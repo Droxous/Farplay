@@ -50,7 +50,7 @@ done
 
 mkdir -p "$OUT/usr/share/doc/farplay"
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/usr/share/doc/farplay/"
-cp "$ROOT/THIRD_PARTY_NOTICES.md" "$OUT/usr/share/doc/farplay/" 2>/dev/null || true
+cp -R "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/licenses" "$OUT/usr/share/doc/farplay/"
 
 # What a desktop and appimagetool look for
 mkdir -p "$OUT/usr/share/applications" "$OUT/usr/share/icons/hicolor/256x256/apps"

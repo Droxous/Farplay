@@ -16,6 +16,8 @@ const Uint64 kMouseSliceMs = 8;
 void KeyboardInput::reset()
 {
 	chiaki_controller_state_set_idle(&state_);
+	held_keys_.clear();
+	held_mouse_ = 0;
 	mouse_touch_id_ = -1;
 	mouse_dx_ = mouse_dy_ = 0;
 	prev_dx_ = prev_dy_ = prev_dt_ms_ = 0;
@@ -24,25 +26,67 @@ void KeyboardInput::reset()
 	camera_driving_ = false;
 }
 
+void KeyboardInput::set_key_map(const std::map<int, PadInput> &map)
+{
+	if(map == key_map_)
+		return;
+	key_map_ = map;
+	rebuild();
+}
+
+void KeyboardInput::rebuild()
+{
+	state_.buttons = 0;
+	state_.l2_state = state_.r2_state = 0;
+	state_.left_x = state_.left_y = 0;
+	int16_t camera_x = state_.right_x, camera_y = state_.right_y;
+	state_.right_x = state_.right_y = 0;
+	// In the order they were pressed: of two opposite directions the newer one counts, and
+	// letting go of it goes back to the older one
+	for(int key : held_keys_)
+	{
+		auto it = key_map_.find(key);
+		if(it != key_map_.end())
+			apply(state_, it->second, true);
+	}
+	if(camera_driving_)
+	{
+		state_.right_x = camera_x;
+		state_.right_y = camera_y;
+	}
+	auto mouse = [this](int button) { return (held_mouse_ & (1u << button)) != 0; };
+	if(mouse_mode_ == MouseMode::Camera)
+	{
+		// The usual layout of shooters: fire, aim, and a click of the stick
+		if(mouse(SDL_BUTTON_LEFT))
+			state_.r2_state = 0xff;
+		if(mouse(SDL_BUTTON_RIGHT))
+			state_.l2_state = 0xff;
+		if(mouse(SDL_BUTTON_MIDDLE))
+			apply(state_, PadInput::R3, true);
+		if(mouse(SDL_BUTTON_X1) || mouse(SDL_BUTTON_X2))
+			apply(state_, PadInput::Touchpad, true);
+	}
+	else if(mouse_mode_ == MouseMode::Touchpad && (held_mouse_ & ~(1u << SDL_BUTTON_LEFT)) != 0)
+		// Any button but the left one clicks the touchpad
+		apply(state_, PadInput::Touchpad, true);
+}
+
 void KeyboardInput::set_mouse_mode(MouseMode mode)
 {
 	if(mode == mouse_mode_)
 		return;
-	bool was_camera = mouse_mode_ == MouseMode::Camera;
 	mouse_mode_ = mode;
 	// Nothing the previous mode was holding may stay held
 	if(mouse_touch_id_ >= 0)
 		chiaki_controller_state_stop_touch(&state_, (uint8_t)mouse_touch_id_);
 	mouse_touch_id_ = -1;
-	state_.buttons &= ~(uint32_t)(CHIAKI_CONTROLLER_BUTTON_TOUCHPAD | CHIAKI_CONTROLLER_BUTTON_R3);
-	if(was_camera)
-		state_.r2_state = state_.l2_state = 0; // the mouse buttons were the triggers
-	if(camera_driving_)
-		state_.right_x = state_.right_y = 0;
+	held_mouse_ = 0;
 	mouse_dx_ = mouse_dy_ = 0;
 	prev_dx_ = prev_dy_ = prev_dt_ms_ = 0;
 	stick_x_ = stick_y_ = 0;
 	camera_driving_ = false;
+	rebuild();
 }
 
 void KeyboardInput::mouse_to_stick(float dx, float dy, float dt_ms, int sensitivity_percent, float &x, float &y)
@@ -99,6 +143,12 @@ bool KeyboardInput::tick(Uint64 now_ms)
 	state_.right_x = x;
 	state_.right_y = y;
 	camera_driving_ = moving;
+	if(!moving)
+	{
+		// The stick goes back to the keys bound to it, should any be held
+		rebuild();
+		changed = changed || state_.right_x != x || state_.right_y != y;
+	}
 	return changed;
 }
 
@@ -159,10 +209,17 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 		{
 			if(event.key.repeat)
 				return false;
-			auto it = key_map_.find((int)event.key.scancode);
-			if(it == key_map_.end())
+			const int key = (int)event.key.scancode;
+			auto held = std::find(held_keys_.begin(), held_keys_.end(), key);
+			if(event.key.down == (held != held_keys_.end()))
 				return false;
-			apply(state_, it->second, event.key.down);
+			if(event.key.down)
+				held_keys_.push_back(key);
+			else
+				held_keys_.erase(held);
+			if(key_map_.find(key) == key_map_.end())
+				return false;
+			rebuild();
 			return true;
 		}
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -171,16 +228,13 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 			// Touches arrive as their own events; don't also treat their emulated mouse as one
 			if(mouse_mode_ == MouseMode::Off || event.button.which == SDL_TOUCH_MOUSEID)
 				return false;
+			if(event.button.button < 1 || event.button.button > SDL_BUTTON_X2)
+				return false;
+			const uint32_t bit = 1u << event.button.button;
+			held_mouse_ = event.button.down ? held_mouse_ | bit : held_mouse_ & ~bit;
 			if(mouse_mode_ == MouseMode::Camera)
 			{
-				// The usual layout of shooters: fire, aim, and a click of the stick
-				switch(event.button.button)
-				{
-					case SDL_BUTTON_LEFT: state_.r2_state = event.button.down ? 0xff : 0; break;
-					case SDL_BUTTON_RIGHT: state_.l2_state = event.button.down ? 0xff : 0; break;
-					case SDL_BUTTON_MIDDLE: apply(state_, PadInput::R3, event.button.down); break;
-					default: apply(state_, PadInput::Touchpad, event.button.down); break;
-				}
+				rebuild();
 				return true;
 			}
 			if(event.button.button == SDL_BUTTON_LEFT)
@@ -204,10 +258,7 @@ bool KeyboardInput::handle_event(const SDL_Event &event, const SDL_FRect &video_
 				return false;
 			}
 			// Any other button clicks the touchpad
-			if(event.button.down)
-				state_.buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
-			else
-				state_.buttons &= ~CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+			rebuild();
 			return true;
 		}
 		case SDL_EVENT_MOUSE_MOTION:
@@ -292,8 +343,21 @@ void DeviceMotion::set_enabled(bool enabled)
 		close(); // orientation needs both
 }
 
-void DeviceMotion::remap(SDL_DisplayOrientation orientation, const float in[3], float out[3])
+void DeviceMotion::remap(SDL_DisplayOrientation orientation, const float in[3], float out[3], SDL_DisplayOrientation natural)
 {
+	if(natural == SDL_ORIENTATION_LANDSCAPE)
+	{
+		// The orientation is given as for a phone. Seen from the way this device is naturally
+		// held it is a quarter turn less.
+		switch(orientation)
+		{
+			case SDL_ORIENTATION_LANDSCAPE: orientation = SDL_ORIENTATION_PORTRAIT; break;
+			case SDL_ORIENTATION_PORTRAIT_FLIPPED: orientation = SDL_ORIENTATION_LANDSCAPE; break;
+			case SDL_ORIENTATION_LANDSCAPE_FLIPPED: orientation = SDL_ORIENTATION_PORTRAIT_FLIPPED; break;
+			case SDL_ORIENTATION_PORTRAIT: orientation = SDL_ORIENTATION_LANDSCAPE_FLIPPED; break;
+			default: break;
+		}
+	}
 	// First into screen space: x to the right of the picture, y to its top, z out of the screen
 	float sx = in[0], sy = in[1], sz = in[2];
 	switch(orientation)
@@ -329,7 +393,13 @@ bool DeviceMotion::handle_event(const SDL_Event &event)
 		return false;
 	SDL_DisplayOrientation orientation = SDL_GetCurrentDisplayOrientation(SDL_GetPrimaryDisplay());
 	float v[3];
-	remap(orientation, event.sensor.data, v);
+#ifdef __ANDROID__
+	SDL_DisplayOrientation natural = SDL_GetNaturalDisplayOrientation(SDL_GetPrimaryDisplay());
+#else
+	// Apple's sensors always count from the device held upright
+	SDL_DisplayOrientation natural = SDL_ORIENTATION_PORTRAIT;
+#endif
+	remap(orientation, event.sensor.data, v, natural);
 	Uint64 ns = event.sensor.sensor_timestamp ? event.sensor.sensor_timestamp : event.sensor.timestamp;
 	uint32_t timestamp_us = (uint32_t)(ns / 1000);
 	if(is_accel)

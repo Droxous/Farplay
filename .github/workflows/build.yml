@@ -45,7 +45,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build pkg-config protobuf-compiler python3-protobuf xvfb \
+            ninja-build pkg-config protobuf-compiler python3-protobuf xvfb desktop-file-utils \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev libjson-c-dev libminiupnpc-dev libevent-dev libssl-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev libdrm-dev libgbm-dev \
@@ -70,13 +70,11 @@ jobs:
         run: |
           mkdir -p dist/Farplay
           cp build/Farplay LICENSE README.md dist/Farplay/
-          cp THIRD_PARTY_NOTICES.md dist/Farplay/ 2>/dev/null || true
+          cp -R THIRD_PARTY_NOTICES.md licenses dist/Farplay/
           tar -C dist -czf Farplay-linux-x64.tar.gz Farplay
 
       # One file that brings its libraries along, for other distributions and the Steam Deck.
-      # Allowed to fail: the plain build above is the package this job has to deliver.
       - name: Package as an AppImage
-        continue-on-error: true
         run: |
           platform/linux/make-appdir.sh build/Farplay Farplay.AppDir
           # It has to start from that folder, through its own start script
@@ -90,7 +88,9 @@ jobs:
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run Farplay.AppDir Farplay-linux-x86_64.AppImage
           ls -l Farplay-linux-x86_64.AppImage
 
+      # The plain build is worth having even if the AppImage couldn't be made
       - uses: actions/upload-artifact@v7
+        if: success() || failure()
         with:
           name: Farplay-linux-x64
           path: |
@@ -217,7 +217,7 @@ jobs:
           Copy-Item build\vcpkg_installed\x64-windows\bin\*.dll dist\Farplay
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT\*.dll" dist\Farplay
           Copy-Item LICENSE, README.md dist\Farplay
-          if (Test-Path THIRD_PARTY_NOTICES.md) { Copy-Item THIRD_PARTY_NOTICES.md dist\Farplay }
+          Copy-Item -Recurse THIRD_PARTY_NOTICES.md, licenses dist\Farplay
           Get-ChildItem dist\Farplay | Format-Table Name, Length
 
       - name: Start the app once
@@ -580,7 +580,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --dir artifacts
           mkdir release
           cp artifacts/Farplay-linux-x64/Farplay-linux-x64.tar.gz release/
-          cp artifacts/Farplay-linux-x64/Farplay-linux-x86_64.AppImage release/ 2>/dev/null || true
+          cp artifacts/Farplay-linux-x64/Farplay-linux-x86_64.AppImage release/
           cp artifacts/Farplay-macos-arm64/Farplay-macos-arm64.zip release/
           cp artifacts/Farplay-ios/Farplay-ios.ipa release/
           cp artifacts/Farplay-android-arm64/Farplay-android-arm64.apk release/

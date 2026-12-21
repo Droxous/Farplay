@@ -506,6 +506,7 @@ bool MkvWriter::open(const std::string &path, const Video &video, const Audio &a
 		error = SDL_GetError();
 		return false;
 	}
+	path_ = path;
 	failed_ = false;
 	written_ = 0;
 	has_audio_ = audio.present;
@@ -607,7 +608,8 @@ bool MkvWriter::flush_cluster()
 	out.insert(out.end(), time.begin(), time.end());
 	if(cluster_starts_with_key_)
 		cues_.push_back({cluster_time_, written_ - segment_start_});
-	bool ok = write(out) && write(cluster_);
+	out.insert(out.end(), cluster_.begin(), cluster_.end());
+	bool ok = write(out);
 	cluster_.clear();
 	cluster_time_ = -1;
 	cluster_starts_with_key_ = false;
@@ -699,12 +701,32 @@ bool MkvWriter::close()
 		ok = write(out);
 	}
 	uint64_t end = written_;
+	bool complete = ok && !failed_;
+	if(complete && !SDL_FlushIO(io_))
+		complete = false;
+	if(!complete)
+	{
+		// The disk is full, usually. Length and duration go where there is room for them
+		// already, so the part that was written becomes an ordinary file all the same.
+		SDL_CloseIO(io_);
+		io_ = SDL_IOFromFile(path_.c_str(), "r+b");
+		Sint64 size = io_ ? SDL_GetIOSize(io_) : -1;
+		if(size < (Sint64)segment_start_)
+		{
+			if(io_)
+				SDL_CloseIO(io_);
+			io_ = nullptr;
+			return false;
+		}
+		end = std::min(end, (uint64_t)size);
+		cues_.clear();
+	}
+	ok = true;
 
 	auto patch = [&](uint64_t position, const std::vector<uint8_t> &bytes) {
 		if(SDL_SeekIO(io_, (Sint64)position, SDL_IO_SEEK_SET) < 0 || SDL_WriteIO(io_, bytes.data(), bytes.size()) != bytes.size())
 			ok = false;
 	};
-	if(ok)
 	{
 		std::vector<uint8_t> bytes;
 		put_size8(bytes, end - segment_start_);
@@ -740,7 +762,7 @@ bool MkvWriter::close()
 	if(!SDL_CloseIO(io_))
 		ok = false;
 	io_ = nullptr;
-	return ok && !failed_;
+	return ok && complete;
 }
 
 } // namespace fp

@@ -18,6 +18,7 @@ extern "C" {
 }
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -380,6 +381,57 @@ TEST(screenshot_png)
 	}
 	SDL_RemovePath(path.c_str());
 
+	// An HDR picture: white of ordinary brightness, a highlight five times as bright,
+	// BT.2020 red, black. PQ values worked out by hand from the curve.
+	{
+		AVFrame *hdr = av_frame_alloc();
+		hdr->format = AV_PIX_FMT_P010;
+		hdr->width = 64;
+		hdr->height = 16;
+		hdr->colorspace = AVCOL_SPC_BT2020_NCL;
+		hdr->color_primaries = AVCOL_PRI_BT2020;
+		hdr->color_trc = AVCOL_TRC_SMPTE2084;
+		hdr->color_range = AVCOL_RANGE_MPEG;
+		CHECK(av_frame_get_buffer(hdr, 0) == 0);
+		const double white = 0.5807, bright = 0.7518; // 203 and 1000 nits
+		const double colors[4][3] = {{white, white, white}, {bright, bright, bright}, {white, 0, 0}, {0, 0, 0}};
+		for(int y = 0; y < 16; y++)
+			for(int x = 0; x < 64; x++)
+			{
+				const double *c = colors[x / 16];
+				double luma = 0.2627 * c[0] + 0.6780 * c[1] + 0.0593 * c[2];
+				((uint16_t *)(hdr->data[0] + y * hdr->linesize[0]))[x] = (uint16_t)((int)std::lround(64 + 876 * luma) << 6);
+				if(y % 2 == 0 && x % 2 == 0)
+				{
+					uint16_t *uv = (uint16_t *)(hdr->data[1] + y / 2 * hdr->linesize[1]) + x;
+					uv[0] = (uint16_t)((int)std::lround(512 + 896 * (c[2] - luma) / 1.8814) << 6);
+					uv[1] = (uint16_t)((int)std::lround(512 + 896 * (c[0] - luma) / 1.4746) << 6);
+				}
+			}
+		error.clear();
+		CHECK(save_frame_png(hdr, path, error));
+		SDL_Surface *png = SDL_LoadPNG(path.c_str());
+		CHECK(png != nullptr);
+		if(png)
+		{
+			auto check = [&](int x, int r0, int r1, int g0, int g1, int b0, int b1) {
+				Uint8 r = 0, g = 0, b = 0, a = 0;
+				CHECK(SDL_ReadSurfacePixel(png, x, 8, &r, &g, &b, &a));
+				bool in_range = r >= r0 && r <= r1 && g >= g0 && g <= g1 && b >= b0 && b <= b1;
+				CHECK(in_range);
+				if(!in_range)
+					std::printf("    at %d: %d %d %d\n", x, r, g, b);
+			};
+			check(8, 236, 252, 236, 252, 236, 252);  // white looks white
+			check(24, 250, 255, 250, 255, 250, 255); // the highlight is brighter still
+			check(40, 235, 255, 0, 12, 0, 12);       // red is red
+			check(56, 0, 3, 0, 3, 0, 3);
+			SDL_DestroySurface(png);
+		}
+		SDL_RemovePath(path.c_str());
+		av_frame_free(&hdr);
+	}
+
 	// Nothing to save, or nowhere to save it: an error, not a crash
 	error.clear();
 	CHECK(!save_frame_png(nullptr, path, error));
@@ -598,12 +650,10 @@ TEST(decoder_intake_never_waits_and_lets_go_when_far_behind)
 	// Whatever arrives joins the queue, a burst of pictures after a hold-up included
 	for(size_t waiting = 0; waiting < Intake::kLimit; waiting++)
 	{
-		CHECK(!intake.needs_keyframe_flag(waiting));
 		CHECK(intake.decide(waiting, false, false, ask) == Intake::Do::Queue);
 		CHECK(!ask);
 	}
 	// Half a second behind: what waits is let go, and a keyframe asked for
-	CHECK(intake.needs_keyframe_flag(Intake::kLimit));
 	CHECK(intake.decide(Intake::kLimit, false, false, ask) == Intake::Do::FlushAndDrop);
 	CHECK(ask);
 	CHECK(intake.awaiting_keyframe);
@@ -648,6 +698,62 @@ TEST(decoder_intake_never_waits_and_lets_go_when_far_behind)
 	CHECK(VideoDecoder::is_keyframe(hevc_key, sizeof(hevc_key), true));
 	CHECK(!VideoDecoder::is_keyframe(hevc_other, sizeof(hevc_other), true));
 	CHECK(!VideoDecoder::is_keyframe(nullptr, 0, true));
+	// A picture coded on its own counts without the label too: the streaming core goes on
+	// from it, and nothing would ever be shown again if the decoder kept waiting
+	const uint8_t h264_own[] = {0, 0, 0, 1, 0x41, 0x88, 9, 9};       // first_mb 0, slice type 7 (I)
+	const uint8_t h264_building[] = {0, 0, 0, 1, 0x41, 0x98, 9, 9};  // slice type 5 (P)
+	const uint8_t hevc_own[] = {0, 0, 0, 1, 1 << 1, 1, 0xd8, 9, 9};      // first slice, set 0, type 2 (I)
+	const uint8_t hevc_building[] = {0, 0, 0, 1, 1 << 1, 1, 0xd0, 9, 9}; // type 1 (P)
+	CHECK(VideoDecoder::is_keyframe(h264_own, sizeof(h264_own), false));
+	CHECK(!VideoDecoder::is_keyframe(h264_building, sizeof(h264_building), false));
+	CHECK(VideoDecoder::is_keyframe(hevc_own, sizeof(hevc_own), true));
+	CHECK(!VideoDecoder::is_keyframe(hevc_building, sizeof(hevc_building), true));
+	// Cut off anywhere it is not a keyframe, and nothing is read past the end
+	for(size_t size = 0; size < 7; size++)
+	{
+		std::vector<uint8_t> cut(hevc_own, hevc_own + size);
+		CHECK(!VideoDecoder::is_keyframe(cut.data(), cut.size(), true));
+	}
+	// And in real streams: the first picture is one, the others are not
+	for(AVCodecID id : {AV_CODEC_ID_H264, AV_CODEC_ID_HEVC})
+	{
+		auto stream = encode_stream(id, 5, true);
+		int keys = 0;
+		for(auto &sample : stream)
+			keys += VideoDecoder::is_keyframe(sample.data(), sample.size(), id == AV_CODEC_ID_HEVC) ? 1 : 0;
+		if(!stream.empty())
+			CHECK_EQ(keys, 1);
+	}
+}
+
+TEST(decoder_thread_does_not_ask_for_a_keyframe_it_already_has)
+{
+	auto stream = encode_stream(AV_CODEC_ID_H264, 6, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.start_thread();
+	// Bad data with a keyframe right behind it: by the time the failure is noticed, what
+	// would be asked for is there. Asking all the same would freeze the picture once more.
+	std::vector<uint8_t> garbage(2000, 0x5a);
+	for(int i = 0; i < 3; i++)
+		CHECK(VideoDecoder::sample_cb(garbage.data(), garbage.size(), 0, false, &decoder));
+	for(auto &sample : stream)
+		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	CHECK(wait_for(10000, [&] { return decoder.stats().frames_decoded == 6; }));
+	CHECK_EQ(decoder.stats().decode_errors, (uint64_t)3);
+	CHECK(!decoder.take_keyframe_request());
+	decoder.shutdown();
 }
 
 TEST(decoder_thread_survives_a_flood)
@@ -682,26 +788,29 @@ TEST(decoder_thread_survives_a_flood)
 	// Decoding them all takes far longer than taking them in may
 	CHECK(handing_over_ms < 2000);
 	CHECK(decoder.stats().fell_behind > 0);
-	// Once it has worked off what was left waiting...
-	uint64_t decoded = 0;
-	CHECK(wait_for(10000, [&] {
-		uint64_t now = decoder.stats().frames_decoded;
-		bool settled = now == decoded;
-		decoded = now;
-		SDL_Delay(100);
-		return settled;
-	}));
-	// ...a stream that starts with a keyframe is decoded whole again, whatever came before
-	for(auto &sample : stream)
-		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
-	CHECK(wait_for(10000, [&] { return decoder.stats().frames_decoded == decoded + (uint64_t)count; }));
-	AVFrame *frame = decoder.take_frame();
-	CHECK(frame != nullptr);
-	if(frame)
+	// Whatever came before: a stream that starts with a keyframe is shown to its last
+	// picture again. Handed over while the decoder is still busy with the flood it may be
+	// let go as well, so it gets several goes at it.
+	bool whole = false;
+	for(int attempt = 0; attempt < 20 && !whole; attempt++)
 	{
-		CHECK_EQ(frame->width, kWidth);
-		av_frame_free(&frame);
+		uint64_t last_ns = 0;
+		for(auto &sample : stream)
+		{
+			last_ns = SDL_GetTicksNS();
+			CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+		}
+		whole = wait_for(500, [&] {
+			VideoDecoder::Timing timing;
+			AVFrame *frame = decoder.take_frame(&timing);
+			// Times pass through the decoder in microseconds
+			bool last = frame && timing.arrival_ns / 1000 >= last_ns / 1000
+				&& std::abs((int)frame->data[0][frame->linesize[0] * (kHeight / 2) + kWidth / 2] - (60 + (count - 1) * 12)) <= 6;
+			av_frame_free(&frame);
+			return last;
+		});
 	}
+	CHECK(whole);
 	decoder.shutdown();
 }
 

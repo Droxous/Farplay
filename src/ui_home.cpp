@@ -247,10 +247,13 @@ void App::draw_home()
 		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
 		float text_h = ImGui::GetFontSize();
 		draw_icon(dl, icon, ImVec2(safe_min_.x + margin + dp(10), y + footer_h * 0.5f), dp(18), u32(names.empty() ? col::text_dim : col::good));
-		dl->AddText(ImVec2(safe_min_.x + margin + dp(28), y + (footer_h - text_h) * 0.5f), u32(col::text_dim), text.c_str());
+		const float text_x = safe_min_.x + margin + dp(28);
+		dl->AddText(ImVec2(text_x, y + (footer_h - text_h) * 0.5f), u32(col::text_dim), text.c_str());
 		const char *version = "Farplay " FARPLAY_VERSION;
 		ImVec2 vs = ImGui::CalcTextSize(version);
-		dl->AddText(ImVec2(safe_max_.x - margin - vs.x, y + (footer_h - text_h) * 0.5f), u32(col::text_dim, 0.7f), version);
+		// Only where there is room for both
+		if(text_x + ImGui::CalcTextSize(text.c_str()).x + dp(16) < safe_max_.x - margin - vs.x)
+			dl->AddText(ImVec2(safe_max_.x - margin - vs.x, y + (footer_h - text_h) * 0.5f), u32(col::text_dim, 0.7f), version);
 		ImGui::PopFont();
 	}
 	draw_root_end();

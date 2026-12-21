@@ -76,11 +76,8 @@ class VideoDecoder
 
 			bool awaiting_keyframe = false;
 			int dropped_since_asked = 0;
-			// waiting: pictures in the queue. keyframe is only looked at when it matters.
-			// ask is set when a keyframe has to be asked for.
+			// waiting: pictures in the queue. ask is set when a keyframe has to be asked for.
 			Do decide(size_t waiting, bool header, bool keyframe, bool &ask);
-			// Whether decide() needs to know if the sample is a keyframe
-			bool needs_keyframe_flag(size_t waiting) const { return awaiting_keyframe || waiting >= kLimit; }
 		};
 		// Whether the sample starts a picture that needs none before it
 		static bool is_keyframe(const uint8_t *buf, size_t buf_size, bool hevc);
@@ -101,9 +98,8 @@ class VideoDecoder
 		bool init(const Config &config, std::string &error);
 		void shutdown();
 		// From here on sample_cb only queues the data and returns; a thread decodes it, in
-		// order. A picture that can't be decoded is reported through take_keyframe_request().
-		// When decoding can't keep up, sample_cb waits for room in the queue: pictures
-		// depend on the ones before them, so none can be left out.
+		// order. A picture that can't be decoded is reported through take_keyframe_request(),
+		// and so is decoding that can't keep up (see Intake).
 		void start_thread();
 		// True once after decoding failed on the thread: the stream needs a fresh keyframe
 		bool take_keyframe_request() { return wants_keyframe_.exchange(false); }
@@ -201,7 +197,9 @@ class VideoDecoder
 			size_t size = 0;
 			uint64_t arrival_ns = 0;
 			bool header = false;
+			uint64_t epoch = 0;
 		};
+		uint64_t epoch_ = 0; // counts the keyframes that were queued
 		Intake intake_;
 		// Pictures in the queue, without the parameter sets: those are a few bytes each
 		// and must not make it look full

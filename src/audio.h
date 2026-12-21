@@ -26,6 +26,11 @@ class AudioOutput
 		bool open(const std::string &device_name, int channels, int rate);
 		void close();
 		bool is_open() const { return stream_ != nullptr; }
+		// Moves to another device while playing. Nothing happens if it is the one in use.
+		void set_device(const std::string &device_name);
+		// To be called when a playback device came or went. A chosen device that is gone
+		// would be played to without a sound, so the default takes over until it is back.
+		void devices_changed();
 		void push(const int16_t *samples, size_t frames);
 		void set_volume(float gain);
 		// How much sound is waiting to be played
@@ -41,6 +46,11 @@ class AudioOutput
 
 	private:
 		SDL_AudioStream *stream_ = nullptr;
+		// The device asked for, and whether it is the one playing (not the default instead).
+		// Only used on the thread that opens and closes.
+		std::string device_name_;
+		bool on_chosen_ = false;
+		float gain_ = 1.0f;
 		int channels_ = 0;
 		int rate_ = 0;
 		// Keeps the queue short without letting it run dry, see pacing.h
@@ -59,11 +69,15 @@ class MicInput
 		bool open(const std::string &device_name, int channels, int rate, size_t frames_per_block, FrameCallback cb);
 		void close();
 		bool is_open() const { return stream_ != nullptr; }
+		// Whether it is open on this device (or on the default because this one is missing)
+		bool usable(const std::string &device_name) const;
 		void set_paused(bool paused);
 
 	private:
 		static void SDLCALL stream_cb(void *userdata, SDL_AudioStream *stream, int additional, int total);
 		SDL_AudioStream *stream_ = nullptr;
+		std::string device_name_;
+		bool on_chosen_ = false;
 		FrameCallback cb_;
 		size_t block_bytes_ = 0;
 		std::vector<int16_t> block_;

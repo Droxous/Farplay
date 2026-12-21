@@ -24,6 +24,11 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#ifdef __linux__
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 using namespace fp;
 
 // In test_video.cpp. Empty if this FFmpeg has no software encoder for the format.
@@ -318,6 +323,8 @@ Bytes h264_picture(bool key, uint8_t fill, size_t size = 200)
 {
 	Bytes unit(size, fill);
 	unit[0] = key ? 0x65 : 0x41;
+	// The start of the slice's header: at the picture's first block, and of which kind
+	unit[1] = key ? 0x88 : 0x98; // I, or P
 	Bytes out;
 	add_unit(out, {0x09, 0xf0}); // the delimiter a console puts first
 	add_unit(out, unit);
@@ -529,7 +536,7 @@ TEST(video_file_structure)
 			{
 				CHECK_EQ(units[0].second, (size_t)2);
 				CHECK_EQ((int)units[1].first[0], b.key ? 0x65 : 0x41);
-				CHECK_EQ((int)units[1].first[1], (int)(uint8_t)(found_pictures + 1));
+				CHECK_EQ((int)units[1].first[2], (int)(uint8_t)(found_pictures + 1));
 				CHECK_EQ(units[1].second, b.key ? (size_t)3000 : 150 + (size_t)(found_pictures % 7) * 40);
 			}
 			found_pictures++;
@@ -686,6 +693,120 @@ struct Feed
 
 } // namespace
 
+TEST(recording_has_places_to_jump_to)
+{
+	// Without instant replay the recording has to ask for them itself
+	std::string path = temp_file("farplay-test-jump.mkv");
+	Feed feed;
+	std::string error;
+	CHECK(feed.recorder.start_recording(path, error));
+	feed.step(true);
+	int asked = 0;
+	for(int t = 0; t < 60000; t += 20)
+	{
+		// A console that does as it is asked
+		bool key = feed.recorder.wants_keyframe((uint64_t)feed.now + 5000);
+		asked += key;
+		feed.step(key);
+	}
+	CHECK(asked >= 5 && asked <= 6);
+	feed.recorder.stop_recording();
+	StreamRecorder::Finished finished;
+	CHECK(feed.wait_finished(finished));
+	CHECK(finished.ok);
+	ParsedFile parsed = parse(read_file(path));
+	CHECK(parsed.ok);
+	CHECK_EQ((int)parsed.cues.size(), asked + 1);
+	SDL_RemovePath(path.c_str());
+	// Nothing is recorded any more: nothing is asked for either
+	CHECK(!feed.recorder.wants_keyframe((uint64_t)feed.now + 60000));
+}
+
+TEST(recording_follows_a_change_of_the_picture_size)
+{
+	std::string path = temp_file("farplay-test-resize.mkv");
+	Feed feed;
+	std::string error;
+	CHECK(feed.recorder.start_recording(path, error));
+	feed.step(true);
+	feed.run_ms(200);
+	// The console sends the new parameter sets by themselves, then a full picture
+	Bytes sets = h264_sets();
+	auto units = split_annexb(sets.data(), sets.size());
+	Bytes changed;
+	for(const auto &[nal, len] : units)
+	{
+		Bytes unit(nal, nal + len);
+		unit.back() ^= 0x10;
+		add_unit(changed, unit);
+	}
+	feed.recorder.on_video(changed.data(), changed.size(), 0);
+	feed.step(true);
+	feed.run_ms(200);
+	feed.recorder.stop_recording();
+	StreamRecorder::Finished finished;
+	CHECK(feed.wait_finished(finished));
+	CHECK(finished.ok);
+	ParsedFile parsed = parse(read_file(path));
+	std::vector<Bytes> seen;
+	for(const Block &b : parsed.blocks)
+		if(b.track == 1 && b.key)
+		{
+			Bytes back = to_annexb(b.data);
+			auto inside = split_annexb(back.data(), back.size());
+			for(const auto &[nal, len] : inside)
+				if((nal[0] & 0x1f) == 7)
+					seen.push_back(Bytes(nal, nal + len));
+		}
+	CHECK_EQ(seen.size(), (size_t)2);
+	if(seen.size() == 2)
+		CHECK(seen[0] != seen[1]);
+	SDL_RemovePath(path.c_str());
+}
+
+#ifdef __linux__
+// The duration element while it hasn't been filled in
+static const uint8_t kDurationZero[] = {0x44, 0x89, 0x88, 0, 0, 0, 0, 0, 0, 0, 0};
+
+TEST(recording_until_the_disk_is_full)
+{
+	// No file may grow beyond a megabyte: to the writer that is a full disk
+	std::string path = temp_file("farplay-test-full.mkv");
+	struct rlimit before;
+	getrlimit(RLIMIT_FSIZE, &before);
+	auto handler = signal(SIGXFSZ, SIG_IGN);
+	struct rlimit small = before;
+	small.rlim_cur = 1024 * 1024;
+	setrlimit(RLIMIT_FSIZE, &small);
+	StreamRecorder::Finished finished;
+	{
+		Feed feed;
+		std::string error;
+		CHECK(feed.recorder.start_recording(path, error));
+		for(int i = 0; i < 3000 && feed.recorder.recording(); i++)
+		{
+			Bytes picture = h264_picture(i % 50 == 0, 1, 2000);
+			feed.recorder.on_video(picture.data(), picture.size(), 0);
+			feed.now += 20;
+			if(i % 100 == 0)
+				SDL_Delay(5);
+		}
+		feed.recorder.stop_recording();
+		CHECK(feed.wait_finished(finished));
+	}
+	setrlimit(RLIMIT_FSIZE, &before);
+	signal(SIGXFSZ, handler);
+	CHECK(!finished.ok);
+	CHECK(finished.partial);
+	// What was written until then is an ordinary file, with a length
+	Bytes file = read_file(path);
+	CHECK(file.size() > 500 * 1024);
+	CHECK(file.size() <= 1024 * 1024);
+	CHECK(std::search(file.begin(), file.end(), std::begin(kDurationZero), std::end(kDurationZero)) == file.end());
+	SDL_RemovePath(path.c_str());
+}
+#endif
+
 TEST(recording_starts_at_a_full_picture)
 {
 	std::string path = temp_file("farplay-test-recording.mkv");
@@ -712,6 +833,7 @@ TEST(recording_starts_at_a_full_picture)
 	feed.step(true);
 	CHECK(!feed.recorder.wants_keyframe(9000));
 	feed.run_ms(2000);
+	CHECK(!feed.recorder.wants_keyframe(11000));
 	CHECK_NEAR((double)feed.recorder.recording_ms(), 2000.0, 30.0);
 	feed.recorder.stop_recording();
 	CHECK(!feed.recorder.recording());
@@ -744,11 +866,12 @@ TEST(recording_starts_at_a_full_picture)
 		}
 		Bytes back = to_annexb(b.data);
 		auto units = split_annexb(back.data(), back.size());
-		CHECK_EQ(units.size(), (size_t)2);
-		if(units.size() != 2)
+		// The full one brings its parameter sets along
+		CHECK_EQ(units.size(), (size_t)(pictures == 0 ? 4 : 2));
+		if(units.size() < 2)
 			continue;
 		// The first picture in the file is the full one, at time zero; none is missing after it
-		CHECK_EQ((int)units[1].first[1], (int)picture_mark(first + pictures));
+		CHECK_EQ((int)units.back().first[2], (int)picture_mark(first + pictures));
 		CHECK_EQ(b.key, pictures == 0);
 		if(pictures == 0)
 			CHECK_EQ(b.time_ms, (int64_t)0);
@@ -841,14 +964,14 @@ TEST(instant_replay_keeps_the_last_seconds)
 		}
 		Bytes back = to_annexb(b.data);
 		auto units = split_annexb(back.data(), back.size());
-		if(units.size() != 2)
+		if(units.size() < 2)
 			continue;
 		if(pictures == 0)
 		{
 			CHECK(b.key);
 			CHECK_EQ(b.time_ms, (int64_t)0);
 		}
-		last_number = units[1].first[1];
+		last_number = units.back().first[2];
 		last_time = b.time_ms;
 		pictures++;
 	}

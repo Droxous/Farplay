@@ -4,7 +4,8 @@ HERE=$(dirname "$(readlink -f "$0")")
 LIBS="$HERE/usr/lib"
 
 # Hardware video decoding: the system's own libraries fit its drivers. Ours only where it has none.
-if ! ldconfig -p 2>/dev/null | grep -q 'libva\.so\.2'; then
+# (Not every system has ldconfig on an ordinary user's path.)
+if ! PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null | grep -q 'libva\.so\.2'; then
 	LIBS="$LIBS:$HERE/usr/lib-fallback"
 	# ...and then the drivers are looked for where distributions keep them
 	if [ -z "$LIBVA_DRIVERS_PATH" ]; then

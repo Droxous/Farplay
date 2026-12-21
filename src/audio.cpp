@@ -55,6 +55,11 @@ SDL_AudioDeviceID find_device(const std::string &name, bool recording)
 	return found;
 }
 
+bool is_default_device(SDL_AudioDeviceID id)
+{
+	return id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK || id == SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+}
+
 } // namespace
 
 std::vector<std::string> audio_playback_device_names()
@@ -81,19 +86,26 @@ bool AudioOutput::open(const std::string &device_name, int channels, int rate)
 	spec.format = SDL_AUDIO_S16;
 	spec.channels = channels;
 	spec.freq = rate;
-	SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(find_device(device_name, false), &spec, nullptr, nullptr);
-	if(!stream && !device_name.empty())
+	SDL_AudioDeviceID device = find_device(device_name, false);
+	device_name_ = device_name;
+	channels_ = channels;
+	rate_ = rate;
+	on_chosen_ = !is_default_device(device);
+	SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
+	if(!stream && on_chosen_)
+	{
+		on_chosen_ = false;
 		stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+	}
 	if(!stream)
 	{
 		LOGE("Could not open an audio output: %s", SDL_GetError());
 		return false;
 	}
+	SDL_SetAudioStreamGain(stream, gain_);
 	SDL_ResumeAudioStreamDevice(stream);
 	std::lock_guard<std::mutex> lock(mutex_);
 	stream_ = stream;
-	channels_ = channels;
-	rate_ = rate;
 	pacer_.reset();
 	ratio_ = 1.0f;
 	LOGI("Audio output opened: %d channels at %d Hz", channels, rate);
@@ -110,6 +122,30 @@ void AudioOutput::close()
 	}
 	if(stream)
 		SDL_DestroyAudioStream(stream);
+}
+
+void AudioOutput::set_device(const std::string &device_name)
+{
+	if(channels_ > 0 && device_name != device_name_)
+		open(device_name, channels_, rate_);
+}
+
+void AudioOutput::devices_changed()
+{
+	if(channels_ <= 0)
+		return;
+	if(!is_open())
+	{
+		// There was nothing to play on before
+		open(std::string(device_name_), channels_, rate_);
+		return;
+	}
+	// The system's default is followed by SDL
+	if(device_name_.empty())
+		return;
+	bool there = !is_default_device(find_device(device_name_, false));
+	if(there != on_chosen_)
+		open(std::string(device_name_), channels_, rate_);
 }
 
 void AudioOutput::push(const int16_t *samples, size_t frames)
@@ -143,8 +179,9 @@ void AudioOutput::push(const int16_t *samples, size_t frames)
 void AudioOutput::set_volume(float gain)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
+	gain_ = gain < 0 ? 0 : gain;
 	if(stream_)
-		SDL_SetAudioStreamGain(stream_, gain < 0 ? 0 : gain);
+		SDL_SetAudioStreamGain(stream_, gain_);
 }
 
 int AudioOutput::queued_ms()
@@ -191,9 +228,15 @@ bool MicInput::open(const std::string &device_name, int channels, int rate, size
 	spec.format = SDL_AUDIO_S16;
 	spec.channels = channels;
 	spec.freq = rate;
-	stream_ = SDL_OpenAudioDeviceStream(find_device(device_name, true), &spec, stream_cb, this);
-	if(!stream_ && !device_name.empty())
+	SDL_AudioDeviceID device = find_device(device_name, true);
+	device_name_ = device_name;
+	on_chosen_ = !is_default_device(device);
+	stream_ = SDL_OpenAudioDeviceStream(device, &spec, stream_cb, this);
+	if(!stream_ && on_chosen_)
+	{
+		on_chosen_ = false;
 		stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, stream_cb, this);
+	}
 	if(!stream_)
 	{
 		LOGE("Could not open a microphone: %s", SDL_GetError());
@@ -201,6 +244,13 @@ bool MicInput::open(const std::string &device_name, int channels, int rate, size
 	}
 	LOGI("Microphone opened: %d channels at %d Hz", channels, rate);
 	return true;
+}
+
+bool MicInput::usable(const std::string &device_name) const
+{
+	if(!stream_ || device_name != device_name_)
+		return false;
+	return device_name.empty() || on_chosen_ == !is_default_device(find_device(device_name, true));
 }
 
 void MicInput::close()

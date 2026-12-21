@@ -63,11 +63,26 @@ void App::draw_connecting()
 
 bool App::stream_handle_hotkey(const SDL_Event &event)
 {
+	// Ctrl, Alt and the like introduce shortcuts, except where one of them is a button of
+	// the game itself (crouching, often): then it is that, and nothing but that
+	SDL_Keymod shortcut_mods = SDL_KMOD_NONE;
+	if(event.type == SDL_EVENT_KEY_DOWN)
+	{
+		shortcut_mods = event.key.mod;
+		static const struct { SDL_Scancode key; SDL_Keymod mod; } modifiers[] = {
+			{SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL}, {SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL},
+			{SDL_SCANCODE_LALT, SDL_KMOD_LALT}, {SDL_SCANCODE_RALT, SDL_KMOD_RALT},
+			{SDL_SCANCODE_LGUI, SDL_KMOD_LGUI}, {SDL_SCANCODE_RGUI, SDL_KMOD_RGUI},
+		};
+		for(const auto &m : modifiers)
+			if(settings.key_map.count((int)m.key))
+				shortcut_mods &= (SDL_Keymod)~m.mod;
+	}
 	if(event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
 	{
 		SDL_Scancode sc = event.key.scancode;
-		bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
-		bool alt = (event.key.mod & SDL_KMOD_ALT) != 0;
+		bool ctrl = (shortcut_mods & SDL_KMOD_CTRL) != 0;
+		bool alt = (shortcut_mods & SDL_KMOD_ALT) != 0;
 		if(sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_AC_BACK || sc == SDL_SCANCODE_MENU || (ctrl && sc == SDL_SCANCODE_M))
 		{
 			toggle_stream_menu();
@@ -89,7 +104,8 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			request_disconnect();
 			return true;
 		}
-		if(sc == SDL_SCANCODE_F12 || (ctrl && sc == SDL_SCANCODE_P))
+		// Phones and tablets have nowhere the user could reach to put a file
+		if((sc == SDL_SCANCODE_F12 || (ctrl && sc == SDL_SCANCODE_P)) && !is_mobile_platform())
 		{
 			save_stream_screenshot();
 			return true;
@@ -105,7 +121,7 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			return true;
 		}
 	}
-	if(event.type == SDL_EVENT_KEY_DOWN && (event.key.mod & SDL_KMOD_CTRL)
+	if(event.type == SDL_EVENT_KEY_DOWN && (shortcut_mods & SDL_KMOD_CTRL)
 		&& (event.key.scancode == SDL_SCANCODE_UP || event.key.scancode == SDL_SCANCODE_DOWN))
 	{
 		// Holding the key keeps going
@@ -119,8 +135,7 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 		return true;
 	}
 	// Keys held with Ctrl or Alt are shortcuts, not buttons
-	if((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))
-		&& event.type == SDL_EVENT_KEY_DOWN)
+	if(event.type == SDL_EVENT_KEY_DOWN && (shortcut_mods & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
 		return true;
 	if(event.type == SDL_EVENT_FINGER_DOWN)
 	{
@@ -394,7 +409,7 @@ void App::draw_stream_menu()
 		{
 			ImGui::BeginDisabled(session_ && !session_->mic_allowed());
 			if(ui::button(!session_ || session_->mic_muted() ? "Turn the microphone on" : "Mute the microphone", wide) && session_)
-				session_->toggle_mic();
+				toggle_microphone(false);
 			ImGui::EndDisabled();
 		}
 		if(ui::button("PlayStation home screen", wide) && session_)

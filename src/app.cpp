@@ -21,7 +21,9 @@ extern "C" {
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
+#include <system_error>
 #include <thread>
 
 extern "C" {
@@ -74,6 +76,8 @@ const Uint64 kRetryWindowMs = 25000;
 const int kMaxAttempts = 3;
 const Uint64 kCancelForceMs = 6000;
 const Uint64 kSettingsSaveDelayMs = 800;
+// How long a console may take to answer before it counts as not being on this network
+const Uint64 kDiscoveryGraceMs = 3000;
 // Pictures of a running stream are never further apart than this (30 a second is 33 ms)
 const Uint64 kPictureFlowMs = 50;
 
@@ -378,6 +382,8 @@ bool App::init(int argc, char **argv)
 	// On Windows the graphics device is otherwise made for one thread only, and the
 	// decoder, which works on a thread of its own, could not share it (direct video)
 	SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
+	// What closing the window means is decided here (see close_requested)
+	SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 
 	if(!wake_target_.empty())
 	{
@@ -410,7 +416,26 @@ bool App::init(int argc, char **argv)
 	if(settings_path_.empty())
 		settings_path_ = pref_path() + "settings.json";
 	if(demo_mode_.empty() || demo_mode_ == "saved")
-		settings.load(settings_path_);
+	{
+		switch(settings.load_or_recover(settings_path_))
+		{
+			case Settings::LoadResult::Recovered:
+				toast("The settings file was damaged. The settings from an earlier start are used.");
+				break;
+			case Settings::LoadResult::Damaged:
+				toast("The settings file was damaged and couldn't be repaired. Consoles have to be paired again.");
+				break;
+			case Settings::LoadResult::Locked:
+				settings_locked_ = true;
+				toast("The settings file can't be read right now. Changes won't be kept; try starting Farplay again.");
+				break;
+			case Settings::LoadResult::Loaded:
+				note_settings_saved();
+				break;
+			case Settings::LoadResult::Missing:
+				break;
+		}
+	}
 	if(verbose)
 		settings.verbose_log = true;
 	log_set_verbose(settings.verbose_log);
@@ -449,7 +474,21 @@ bool App::init(int argc, char **argv)
 	}
 	if(!mobile)
 	{
-		SDL_SetWindowMinimumSize(window_, 640, 360);
+		// In the window's own units, which are pixels where the system scales by itself
+		float scale = 1.0f;
+		if(scale_override_ > 0)
+			scale = scale_override_;
+		else if(SDL_GetWindowPixelDensity(window_) > 0 && SDL_GetWindowDisplayScale(window_) > 0)
+			scale = std::clamp(SDL_GetWindowDisplayScale(window_) / SDL_GetWindowPixelDensity(window_), 1.0f, 2.0f);
+		// Made big enough first: the limit alone would leave the window and what is drawn
+		// into it with different sizes until the next resize
+		const int min_w = (int)(640 * scale), min_h = (int)(360 * scale);
+		if(window_w < min_w || window_h < min_h)
+		{
+			SDL_SetWindowSize(window_, std::max(window_w, min_w), std::max(window_h, min_h));
+			SDL_SyncWindow(window_);
+		}
+		SDL_SetWindowMinimumSize(window_, min_w, min_h);
 #if !defined(SDL_PLATFORM_APPLE)
 		// Apple platforms take the icon from the app bundle
 		if(SDL_Surface *icon = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_png, icon_png_size), true))
@@ -535,15 +574,28 @@ void App::shutdown()
 		return;
 	initialized_ = false;
 	alive_.reset();
+	if(window_)
+		SDL_HideWindow(window_); // the rest can take a moment
 	if(session_ && settings.disconnect_action == DisconnectAction::Sleep && session_->connected())
 		session_->sleep_console();
 	title_probe_.reset();
 	test_.probe.reset();
+	if(session_ && !pending_session_delete_)
+	{
+		// Closing the window is an ordinary way to end a stream: what belongs to its end
+		// is done here as well
+		if(session_connected_once_ && !flow_.controller_only)
+			settle_auto_quality();
+		session_->finish_captures();
+		keep_stream_report();
+	}
 	session_.reset();
+	session_end_.reset();
+	if(screenshot_thread_.joinable())
+		screenshot_thread_.join(); // the file is still wanted
 	registration_.reset();
 	discovery_.reset();
-	if(demo_mode_.empty() || demo_mode_ == "saved")
-		settings.save(settings_path_);
+	save_settings();
 	video_.reset();
 	ImGui_ImplSDLRenderer3_Shutdown();
 	ImGui_ImplSDL3_Shutdown();
@@ -562,7 +614,16 @@ void App::save_settings()
 	settings_dirty_ = false;
 	if(!demo_mode_.empty() && demo_mode_ != "saved")
 		return;
-	if(!settings.save(settings_path_))
+	if(settings_locked_)
+		return;
+	// Without a change the file is left alone: another Farplay that is running may have
+	// put something new in it, such as a console that was just paired
+	std::string now = settings.to_json();
+	if(now == settings_on_disk_)
+		return;
+	if(settings.save(settings_path_))
+		settings_on_disk_ = std::move(now);
+	else
 		LOGE("Saving the settings to %s failed", settings_path_.c_str());
 }
 
@@ -705,7 +766,7 @@ void App::refresh_consoles()
 
 bool App::streaming_input() const
 {
-	return screen_ == Screen::Stream && session_ && !stream_menu_open_ && dialog_ == Dialog::None;
+	return screen_ == Screen::Stream && session_ && !stream_menu_open_ && dialog_ == Dialog::None && !covered_;
 }
 
 void App::set_fullscreen(bool fullscreen)
@@ -775,9 +836,29 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 {
 	if(session_ || flow_.phase != ConnectPhase::Idle)
 		return;
+	if(session_ending())
+	{
+		// The console and PlayStation Network still have the last stream open: this one
+		// starts as soon as that has ended
+		pending_connect_.active = true;
+		pending_connect_.console = console;
+		pending_connect_.psn = force_psn;
+		pending_connect_.controller_only = controller_only;
+		flow_ = ConnectFlow();
+		flow_.console = console;
+		flow_.status = "Ending the last stream...";
+		screen_ = Screen::Connecting;
+		request_redraw();
+		return;
+	}
 	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
-	bool can_local = !console.address.empty() && !force_psn;
 	bool psn_ready = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
+	bool can_local = !console.address.empty() && !force_psn;
+	// The address of a console that doesn't answer there is of no use when the account can
+	// reach it. It gets a moment to answer after the start, though.
+	if(can_local && console.remote_only() && !console.duid.empty() && psn_ready && (console.ps5 || reg)
+		&& SDL_GetTicks() - discovery_started_ms_ > kDiscoveryGraceMs)
+		can_local = false;
 
 	if(can_local && !reg)
 	{
@@ -971,7 +1052,7 @@ void App::start_session(const StreamSession::Params &params)
 		if(settings.fullscreen && !was_fullscreen_before_stream_)
 			set_fullscreen(true);
 		if(settings.start_mic_unmuted && session_ && session_->mic_muted())
-			session_->toggle_mic();
+			toggle_microphone(false);
 		request_redraw();
 	};
 	cbs.quit = [this](ChiakiQuitReason reason, const std::string &message, bool error) {
@@ -1052,6 +1133,7 @@ void App::start_session(const StreamSession::Params &params)
 
 void App::fail_connect(const std::string &text)
 {
+	continue_recording_ = false;
 	end_session();
 	show_message("Couldn't connect", text);
 }
@@ -1064,6 +1146,8 @@ void App::end_session()
 		// A recording is completed before the session goes, so that it can still be reported
 		if(!pending_session_delete_)
 		{
+			if(session_->recording())
+				continue_recording_ = true;
 			session_->finish_captures();
 			keep_stream_report();
 		}
@@ -1071,6 +1155,7 @@ void App::end_session()
 	}
 	flow_.phase = ConnectPhase::Idle;
 	stream_menu_open_ = false;
+	settings_return_ = Screen::Home; // the settings may be open, and there is no stream to go back to
 	if(dialog_ == Dialog::LoginPin || dialog_ == Dialog::ConsoleKeyboard)
 		close_dialog();
 	if(screen_ == Screen::Stream || screen_ == Screen::Connecting)
@@ -1195,6 +1280,11 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	ConsoleEntry console = flow_.console;
 	bool cancelled = flow_cancelled_;
 	end_session();
+	if(quit_after_stream_)
+	{
+		quit_ = true;
+		return;
+	}
 	if(pending_connect_.active)
 	{
 		// Ended on purpose to start again (another resolution): no detour over the home screen
@@ -1204,7 +1294,10 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		return;
 	}
 	if(!error || cancelled)
+	{
+		continue_recording_ = false;
 		return;
+	}
 	std::string text = describe_quit_reason(reason, message, psn);
 	// A stream that was running and then broke off (Wi-Fi hiccup, the device slept for a
 	// moment): get it back without asking, but not over and over
@@ -1225,6 +1318,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		toast("The connection was lost. Reconnecting...");
 		return;
 	}
+	continue_recording_ = false;
 	if(was_connected)
 		show_confirm("Connection lost", text, "Reconnect", [this, console, psn, controller_only] {
 			ConsoleEntry *current = find_console(console.key());
@@ -1237,6 +1331,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 void App::cancel_connect()
 {
 	pending_connect_ = PendingConnect();
+	continue_recording_ = false;
 	if(flow_.phase == ConnectPhase::Idle && !session_)
 	{
 		go_home();
@@ -1326,7 +1421,7 @@ void App::update_connect_flow()
 			break;
 		}
 		case ConnectPhase::Retrying:
-			if(!session_ && now - flow_.phase_started_ms >= kRetryDelayMs)
+			if(!session_ && !session_ending() && now - flow_.phase_started_ms >= kRetryDelayMs)
 			{
 				if(ConsoleEntry *current = find_console(flow_.console.key()))
 					if(!current->address.empty())
@@ -1374,12 +1469,15 @@ void App::psn_finish_sign_in(const std::string &redirect_url)
 	}
 	psn_login_.busy = true;
 	psn_login_.error.clear();
+	const unsigned generation = psn_generation_;
 	std::weak_ptr<bool> alive = alive_;
-	std::thread([this, alive, code] {
+	std::thread([this, alive, code, generation] {
 		psn::TokenResult result = psn::sign_in(code);
-		post_to_main([this, alive, result] {
+		post_to_main([this, alive, result, generation] {
 			if(alive.expired())
 				return;
+			if(generation != psn_generation_)
+				return; // signed out in the meantime
 			psn_login_.busy = false;
 			if(!result.ok)
 			{
@@ -1393,6 +1491,8 @@ void App::psn_finish_sign_in(const std::string &redirect_url)
 			settings.psn_refresh_token = result.refresh_token;
 			settings.psn_token_expiry = unix_time() + result.expires_in;
 			save_settings();
+			for(const auto &waiter : psn_account_changed())
+				waiter(true);
 			psn_login_ = PsnLoginState();
 			if(dialog_ == Dialog::PsnLogin)
 				close_dialog();
@@ -1408,8 +1508,19 @@ void App::psn_finish_sign_in(const std::string &redirect_url)
 	}).detach();
 }
 
+std::vector<std::function<void(bool ok)>> App::psn_account_changed()
+{
+	psn_generation_++;
+	psn_devices_loading_ = false;
+	std::vector<std::function<void(bool ok)>> waiters;
+	waiters.swap(psn_token_waiters_);
+	return waiters;
+}
+
 void App::psn_sign_out()
 {
+	auto waiters = psn_account_changed();
+	psn_login_.busy = false;
 	settings.psn_account_id.clear();
 	settings.psn_online_id.clear();
 	settings.psn_access_token.clear();
@@ -1420,6 +1531,8 @@ void App::psn_sign_out()
 	consoles_dirty_ = true;
 	save_settings();
 	toast("Signed out");
+	for(const auto &waiter : waiters)
+		waiter(false);
 }
 
 void App::psn_with_token(std::function<void(bool ok)> then)
@@ -1434,12 +1547,17 @@ void App::psn_with_token(std::function<void(bool ok)> then)
 		then(false);
 		return;
 	}
+	psn_token_waiters_.push_back(std::move(then));
+	if(psn_token_waiters_.size() > 1)
+		return; // already on its way
 	std::string refresh_token = settings.psn_refresh_token;
+	const unsigned generation = psn_generation_;
 	std::weak_ptr<bool> alive = alive_;
-	std::thread([this, alive, refresh_token, then] {
+	std::thread([this, alive, refresh_token, generation] {
 		psn::TokenResult result = psn::refresh(refresh_token);
-		post_to_main([this, alive, result, then] {
-			if(alive.expired())
+		post_to_main([this, alive, result, generation] {
+			// An answer from before signing out or in again must not bring the old account back
+			if(alive.expired() || generation != psn_generation_)
 				return;
 			if(result.ok)
 			{
@@ -1462,7 +1580,10 @@ void App::psn_with_token(std::function<void(bool ok)> then)
 			}
 			else
 				LOGW("Renewing the PlayStation Network sign-in failed: %s", result.error.c_str());
-			then(result.ok);
+			std::vector<std::function<void(bool ok)>> waiters;
+			waiters.swap(psn_token_waiters_);
+			for(const auto &waiter : waiters)
+				waiter(result.ok);
 		});
 	}).detach();
 }
@@ -1480,13 +1601,14 @@ void App::psn_refresh_devices()
 			return;
 		}
 		std::string token = settings.psn_access_token;
+		const unsigned generation = psn_generation_;
 		std::weak_ptr<bool> alive = alive_;
-		std::thread([this, alive, token] {
+		std::thread([this, alive, token, generation] {
 			std::vector<psn::Device> devices;
 			std::string error;
 			bool ok = psn::list_devices(token, devices, error);
-			post_to_main([this, alive, ok, devices, error] {
-				if(alive.expired())
+			post_to_main([this, alive, ok, devices, error, generation] {
+				if(alive.expired() || generation != psn_generation_)
 					return;
 				psn_devices_loading_ = false;
 				psn_devices_loaded_ms_ = SDL_GetTicks();
@@ -1626,12 +1748,37 @@ void App::handle_event(const SDL_Event &event)
 			quit_ = true;
 			return;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-			if(event.window.windowID == SDL_GetWindowID(window_))
+			if(event.window.windowID == SDL_GetWindowID(window_) && close_requested())
 				quit_ = true;
 			break;
+		case SDL_EVENT_RENDER_DEVICE_RESET:
+			graphics_reset();
+			break;
+		case SDL_EVENT_RENDER_DEVICE_LOST:
+			LOGE("The graphics device was lost and didn't come back");
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Farplay", "The graphics driver stopped working. Please start Farplay again.", window_);
+			quit_ = true;
+			return;
+#if defined(SDL_PLATFORM_IOS)
 		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+			// iOS says this whenever something lies over the app: control centre, a call, the
+			// question whether the microphone may be used. The stream goes on underneath.
+			covered_ = true;
+			request_redraw();
+			return;
+		case SDL_EVENT_DID_ENTER_BACKGROUND:
+#else
+		case SDL_EVENT_WILL_ENTER_BACKGROUND:
+#endif
 			// Phones suspend apps in the background; end the stream properly while we still can
 			background_ = true;
+			if(session_ && !pending_session_delete_ && session_->connected() && !flow_cancelled_)
+			{
+				resume_offer_ = true;
+				resume_console_ = flow_.console;
+				resume_psn_ = flow_.psn;
+				resume_controller_only_ = flow_.controller_only;
+			}
 			if(session_ && !pending_session_delete_)
 			{
 				flow_cancelled_ = true;
@@ -1644,6 +1791,7 @@ void App::handle_event(const SDL_Event &event)
 			return;
 		case SDL_EVENT_DID_ENTER_FOREGROUND:
 			background_ = false;
+			covered_ = false;
 			consoles_dirty_ = true;
 			auto_scanned_ = false;
 			discovery_started_ms_ = SDL_GetTicks();
@@ -1680,12 +1828,18 @@ void App::handle_event(const SDL_Event &event)
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
 			if(!is_mobile_platform() && !(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.which == SDL_TOUCH_MOUSEID))
 				ui::g_prefer_onscreen_keys = false;
+			pad_navigation_ = false;
 			break;
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			ui::g_prefer_onscreen_keys = true;
+			pad_navigation_ = true;
+			break;
 		case SDL_EVENT_FINGER_DOWN:
 			ui::g_prefer_onscreen_keys = true;
+			pad_navigation_ = false;
 			break;
 		case SDL_EVENT_MOUSE_MOTION:
+			pad_navigation_ = false;
 			if(!mouse_captured_)
 				last_mouse_activity_ms_ = SDL_GetTicks();
 			break;
@@ -1705,8 +1859,7 @@ void App::handle_event(const SDL_Event &event)
 			int target = source >= 0 ? settings.resolved_pad_map()[source] : kPadTargetNone;
 			if(target == kPadTargetMic && session_->mic_allowed())
 			{
-				session_->toggle_mic();
-				toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
+				toggle_microphone(true);
 			}
 			else if(target == kPadTargetReplay)
 				save_replay();
@@ -1759,15 +1912,18 @@ void App::handle_event(const SDL_Event &event)
 			request_redraw();
 			return;
 		}
-		ImGui_ImplSDL3_ProcessEvent(&event);
+		// Alt+Enter is the full screen, and not also a press of the selected button
+		const bool alt_enter = event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_RETURN
+			&& (event.key.mod & SDL_KMOD_ALT) != 0;
+		if(!alt_enter)
+			ImGui_ImplSDL3_ProcessEvent(&event);
 		if(session_)
 			session_->handle_event(event);
 
 		if(event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
 		{
 			SDL_Scancode sc = event.key.scancode;
-			bool alt = (event.key.mod & SDL_KMOD_ALT) != 0;
-			if(sc == SDL_SCANCODE_F11 || (sc == SDL_SCANCODE_RETURN && alt))
+			if(sc == SDL_SCANCODE_F11 || alt_enter)
 				set_fullscreen(!(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
 			else if(sc == SDL_SCANCODE_AC_BACK || (sc == SDL_SCANCODE_ESCAPE && dialog_ == Dialog::None && rebinding_input_ < 0))
 			{
@@ -1813,16 +1969,36 @@ bool App::iterate()
 	if(pending_session_delete_)
 	{
 		pending_session_delete_ = false;
-		session_.reset();
+		dispose_session();
 	}
-	if(pending_connect_.active && !session_ && flow_.phase == ConnectPhase::Idle)
+	if(session_end_ && session_end_->done)
+		session_end_.reset();
+	// The question that closing the window raised was answered with "play on"
+	if(quit_after_stream_ && session_ && !flow_cancelled_ && screen_ == Screen::Stream && !stream_menu_open_)
+		quit_after_stream_ = false;
+	// Nothing to go back to, whichever way this came about
+	if(screen_ == Screen::Stream && !session_ && demo_mode_.empty())
+		go_home();
+	if(resume_offer_ && !background_ && !session_ && flow_.phase == ConnectPhase::Idle && dialog_ == Dialog::None)
+	{
+		resume_offer_ = false;
+		show_confirm("The stream has ended", "Apps in the background can't keep a stream open, so it was ended when Farplay was left.", "Reconnect",
+			[this, console = resume_console_, psn = resume_psn_, controller_only = resume_controller_only_] {
+				ConsoleEntry *current = find_console(console.key());
+				connect_to(current && !current->address.empty() ? *current : console, psn, controller_only);
+			});
+	}
+	if(pending_connect_.active && !session_ && !session_ending() && flow_.phase == ConnectPhase::Idle)
 	{
 		PendingConnect pending = pending_connect_;
 		pending_connect_ = PendingConnect();
 		// Whatever connect_to decides (connect, or a dialog because something changed), it starts from here
 		screen_ = Screen::Home;
 		ConsoleEntry *current = find_console(pending.console.key());
-		connect_to(current ? *current : pending.console, pending.psn, pending.controller_only);
+		// The search for consoles rests during a stream, so the list may have lost the address
+		connect_to(current && (pending.psn || !current->address.empty()) ? *current : pending.console, pending.psn, pending.controller_only);
+		if(flow_.phase == ConnectPhase::Idle)
+			continue_recording_ = false;
 		request_redraw();
 	}
 	update_connect_flow();
@@ -1837,7 +2013,17 @@ bool App::iterate()
 		new_picture = session_->update();
 		// A picture that is left out is still a sign that pictures are flowing
 		if(session_->picture_arrived())
+		{
 			last_picture_ms_ = now;
+			if(continue_recording_)
+			{
+				// The stream was started again under a running recording. It goes on in a new
+				// file, now that the first picture says what the stream looks like.
+				continue_recording_ = false;
+				if(!session_->recording())
+					toggle_recording();
+			}
+		}
 		if(screen_ == Screen::Stream)
 		{
 			// L1 + R1 + L3 + R3 opens the menu from a controller
@@ -1935,13 +2121,19 @@ bool App::iterate()
 	}
 	if(!screenshot_path_.empty())
 		request_redraw();
-	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy
+	// A direction that is held moves on by itself, which takes frames to happen in
+	static const ImGuiKey repeating[] = {ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight,
+		ImGuiKey_GamepadLStickUp, ImGuiKey_GamepadLStickDown, ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight,
+		ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
+	bool direction_held = !streaming_input()
+		&& std::any_of(std::begin(repeating), std::end(repeating), [](ImGuiKey key) { return ImGui::IsKeyDown(key); });
+	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy || direction_held
 		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
 			|| (session_ && session_->recording())))
 		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
 		|| (screen_ == Screen::Home && consoles_.empty());
 	// Animations don't need more than the display can show, with or without vsync
-	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream ? 250u : 16u);
+	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream && !direction_held ? 250u : 16u);
 
 	// While pictures keep coming, the interface is drawn together with the next one. A frame
 	// of its own in between would take that picture's turn on the display and make it late.
@@ -1977,6 +2169,11 @@ void App::render()
 		io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard);
 	else
 		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
+
+	// With a controller in hand the selection has to be visible: without it the first
+	// presses would do nothing
+	if(pad_navigation_ && !streaming_input())
+		ImGui::SetNavCursorVisible(true);
 
 	ImGui_ImplSDLRenderer3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
@@ -2183,6 +2380,7 @@ void App::reconnect_stream()
 	pending_connect_.psn = flow_.psn;
 	pending_connect_.controller_only = flow_.controller_only;
 	flow_cancelled_ = true;
+	quit_after_stream_ = false;
 	stream_menu_open_ = false;
 	session_->stop();
 }
@@ -2252,6 +2450,7 @@ void App::toggle_recording()
 		return;
 	if(session_->recording())
 	{
+		continue_recording_ = false;
 		session_->stop_recording();
 		return; // the result is announced when the file is complete
 	}
@@ -2300,6 +2499,11 @@ void App::on_capture_finished(const StreamRecorder::Finished &file)
 	{
 		LOGI("%s saved: %s (%.0f seconds)", what, file.path.c_str(), file.seconds);
 		toast(std::string(what) + " saved to " + file.path);
+	}
+	else if(file.partial)
+	{
+		LOGW("%s cut short after %.0f seconds: %s", what, file.seconds, file.path.c_str());
+		toast(std::string(what) + " cut short: the disk is full or can't be written to. What there was until then is in " + file.path);
 	}
 	else
 	{
@@ -2389,20 +2593,113 @@ void App::save_stream_screenshot()
 {
 	if(!session_)
 		return;
+	if(screenshot_busy_)
+		return; // the key pressed twice
 	std::string path = next_screenshot_path();
 	std::string error;
 	if(path.empty())
 		error = "no folder to save it in";
-	if(error.empty() && session_->save_screenshot(path, error))
-	{
-		LOGI("Screenshot saved: %s", path.c_str());
-		toast("Screenshot saved to " + path);
-	}
-	else
+	AVFrame *frame = error.empty() ? session_->screenshot_frame(error) : nullptr;
+	if(!frame)
 	{
 		LOGW("Screenshot failed: %s", error.c_str());
 		toast("The screenshot couldn't be saved (" + error + ")");
+		return;
 	}
+	// Turning the picture into a file takes a good part of a second, in which the game
+	// must not stand still
+	if(screenshot_thread_.joinable())
+		screenshot_thread_.join();
+	screenshot_busy_ = true;
+	std::weak_ptr<bool> alive = alive_;
+	screenshot_thread_ = std::thread([this, alive, frame, path] {
+		AVFrame *f = frame;
+		std::string error;
+		bool ok = save_frame_png(f, path, error);
+		av_frame_free(&f);
+		post_to_main([this, alive, ok, path, error] {
+			if(alive.expired())
+				return;
+			screenshot_busy_ = false;
+			if(ok)
+			{
+				LOGI("Screenshot saved: %s", path.c_str());
+				toast("Screenshot saved to " + path);
+			}
+			else
+			{
+				LOGW("Screenshot failed: %s", error.c_str());
+				toast("The screenshot couldn't be saved (" + error + ")");
+			}
+		});
+	});
+}
+
+void App::toggle_microphone(bool announce)
+{
+	if(!session_)
+		return;
+	if(!session_->toggle_mic())
+		toast("The microphone couldn't be opened. Check that Farplay may use it, and which one is chosen under Settings > Audio.");
+	else if(announce)
+		toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
+}
+
+void App::graphics_reset()
+{
+	// After a driver update or crash the graphics card has forgotten the letters and the
+	// picture. Both are made again: the letters right away, the picture with the next one.
+	LOGW("The graphics device was reset");
+	ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
+	if(video_)
+		video_->reset();
+	request_redraw();
+}
+
+void App::dispose_session()
+{
+	if(!session_)
+		return;
+	if(!session_->is_psn())
+	{
+		session_.reset();
+		return;
+	}
+	// Tells PlayStation Network that the session is over and waits for the answer. The
+	// window must not stand still for that, least of all when the network is what failed.
+	session_->detach();
+	session_end_.reset();
+	session_end_ = std::make_unique<SessionEnd>();
+	SessionEnd *end = session_end_.get();
+	StreamSession *session = session_.release();
+	auto take_down = [end, session] {
+		delete session;
+		end->done = true;
+		wake_main();
+	};
+	try
+	{
+		end->thread = std::thread(take_down);
+	}
+	catch(const std::system_error &)
+	{
+		take_down();
+	}
+}
+
+bool App::close_requested()
+{
+	if(quit_after_stream_ || !session_ || !session_->connected() || pending_session_delete_ || settings.disconnect_action != DisconnectAction::Ask)
+		return true;
+	// The menu has both ways to end the stream. Closing the window again ends the app at once.
+	quit_after_stream_ = true;
+	if(dialog_ != Dialog::None)
+		close_dialog();
+	screen_ = Screen::Stream;
+	stream_menu_open_ = true;
+	SDL_ShowCursor();
+	toast("Leave the console on or put it in rest mode? Closing again leaves it on.");
+	return false;
 }
 
 void App::take_screenshot()
@@ -2620,6 +2917,13 @@ void App::setup_demo()
 		pair_.console = consoles_.front();
 		SDL_strlcpy(pair_.pin, "1234", sizeof(pair_.pin));
 		open_dialog(Dialog::Pair);
+	}
+	else if(demo_mode_ == "about")
+		open_dialog(Dialog::About);
+	else if(demo_mode_ == "licences")
+	{
+		open_dialog(Dialog::Licences);
+		toast("Recording saved to C:\\Users\\Somebody\\Videos\\Farplay\\Farplay 2026-01-31 20.15.00.mkv, which is a rather long way to say it");
 	}
 	else if(demo_mode_ == "psn")
 	{

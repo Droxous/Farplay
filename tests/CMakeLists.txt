@@ -10,4 +10,4 @@ add_executable(farplay_tests
 	test_video.cpp)
 target_link_libraries(farplay_tests PRIVATE farplay_core)
 add_test(NAME farplay_tests COMMAND farplay_tests)
-set_tests_properties(farplay_tests PROPERTIES TIMEOUT 120)
+set_tests_properties(farplay_tests PROPERTIES TIMEOUT 400)

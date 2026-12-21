@@ -93,12 +93,16 @@ class Gamepads
 		void set_led(uint8_t r, uint8_t g, uint8_t b);
 		void set_player_index(int index);
 		void set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8_t type_right, const uint8_t *right);
+		// Off when trigger resistance is turned off on the console
+		void set_console_triggers(bool on);
 		void set_mic_led(bool muted);
 		void recenter_motion();
-		// Stops rumble and trigger resistance, e.g. when the stream ends
+		// Stops rumble and trigger resistance, e.g. when the stream ends, and forgets what
+		// the console wanted
 		void clear_effects();
 
 	private:
+		friend struct GamepadsTestAccess;
 		struct Pad
 		{
 			SDL_JoystickID id = 0;
@@ -121,12 +125,30 @@ class Gamepads
 		// Works out the buttons and triggers of pad.state from what is held
 		void rebuild_buttons(Pad &pad) const;
 		void dualsense_rumble(Pad &pad, uint8_t left, uint8_t right);
+		bool triggers_on() const { return options_.adaptive_triggers && console_triggers_; }
+		// Sends the trigger resistance the game asked for last, or none
+		void apply_triggers(Pad &pad);
+		void apply_mic_led(Pad &pad);
 
 		std::vector<std::unique_ptr<Pad>> pads_;
 		Options options_;
 		bool streaming_ = false;
 		float console_rumble_scale_ = 1.0f;
 		uint8_t dualsense_intensity_ = 0;
+
+		// What the console asked for last. It says so once: a controller that is connected
+		// during the stream, or an effect that is turned back on, needs it again.
+		struct TriggerEffect
+		{
+			uint8_t type = 0x05; // "off"
+			std::array<uint8_t, 10> data{};
+		};
+		TriggerEffect trigger_left_, trigger_right_;
+		bool console_triggers_ = true;
+		bool led_known_ = false;
+		std::array<uint8_t, 3> led_{};
+		int player_index_ = -1;
+		int mic_muted_ = -1; // -1: not known yet
 };
 
 // Scales a stick position so that everything inside the dead zone reads as centred

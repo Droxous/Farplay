@@ -7,6 +7,10 @@
 #include <deque>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fp {
 
 namespace {
@@ -27,8 +31,24 @@ struct LogState
 
 LogState &state()
 {
-	static LogState s;
-	return s;
+	// Never destroyed: a thread still waiting for the network when the app ends may log
+	static LogState *s = new LogState;
+	return *s;
+}
+
+FILE *open_for_writing(const std::string &path)
+{
+#ifdef _WIN32
+	// fopen() takes the path in the system's old code page, which has no letters for
+	// many user names
+	int length = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+	std::wstring wide((size_t)(length > 0 ? length : 1), L'\0');
+	if(length > 0)
+		MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], length);
+	return _wfopen(wide.c_str(), L"w");
+#else
+	return fopen(path.c_str(), "w");
+#endif
 }
 
 void log_cb(ChiakiLogLevel level, const char *msg, void *)
@@ -93,7 +113,7 @@ void log_init(const std::string &file_path)
 	s.file_bytes = 0;
 	s.file_path = file_path;
 	if(!file_path.empty())
-		s.file = fopen(file_path.c_str(), "w");
+		s.file = open_for_writing(file_path);
 }
 
 void log_shutdown()

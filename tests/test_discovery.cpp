@@ -43,7 +43,8 @@ namespace {
 class FakeConsole
 {
 	public:
-		explicit FakeConsole(bool standby) : standby_(standby)
+		// versioned: whether it says which system software it runs, as every console does
+		explicit FakeConsole(bool standby, bool versioned = true) : standby_(standby), versioned_(versioned)
 		{
 			sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			if(sock_ == INVALID_SOCKET)
@@ -105,8 +106,9 @@ class FakeConsole
 						"host-type:PS5\n"
 						"host-name:Test PS5\n"
 						"host-request-port:997\n"
-						"device-discovery-protocol-version:00030010\n"
-						"system-version:09600004\n";
+						"device-discovery-protocol-version:00030010\n";
+					if(versioned_)
+						reply += "system-version:09600004\n";
 					if(!standby_)
 						reply += "running-app-titleid:PPSA00000\nrunning-app-name:Some Game\n";
 					sendto(sock_, reply.data(), (int)reply.size(), 0, (struct sockaddr *)&from, from_len);
@@ -121,6 +123,7 @@ class FakeConsole
 
 		socket_t sock_ = INVALID_SOCKET;
 		bool standby_;
+		bool versioned_;
 		std::atomic<bool> stop_{false};
 		std::atomic<int> searches_{0};
 		std::mutex mutex_;
@@ -227,6 +230,50 @@ TEST(discovery_reports_standby_and_wakes)
 	char bad[CHIAKI_SESSION_AUTH_SIZE] = {0};
 	CHECK(!Discovery::wakeup("127.0.0.1", bad, true));
 	discovery.set_active(false);
+}
+
+TEST(discovery_survives_an_incomplete_answer)
+{
+	FakeConsole console(false, false);
+	CHECK(console.ok());
+	if(!console.ok())
+		return;
+	Discovery discovery([] {});
+	discovery.set_manual_hosts({"127.0.0.1"});
+	discovery.set_active(true);
+	CHECK(wait_for(10000, [&] { return !discovery.hosts().empty(); }));
+	auto hosts = discovery.hosts();
+	CHECK(!hosts.empty());
+	if(hosts.empty())
+		return;
+	CHECK_EQ(hosts[0].name, std::string("Test PS5"));
+	CHECK(hosts[0].ps5);
+	CHECK(hosts[0].system_version.empty());
+	CHECK(chiaki_target_is_ps5(hosts[0].target));
+}
+
+TEST(discovery_lets_go_of_names_quickly)
+{
+	// Looking up a name can take many seconds. Nothing on the main thread may wait for that.
+	const std::string name = "farplay-test-console.invalid";
+	Uint64 started = SDL_GetTicks();
+	std::atomic<int> late_calls{0};
+	std::atomic<bool> gone{false};
+	{
+		Discovery discovery([&] { if(gone) late_calls++; });
+		discovery.set_manual_hosts({name, "127.0.0.1"});
+		discovery.set_active(true);
+		discovery.set_manual_hosts({"127.0.0.1"});
+		discovery.set_manual_hosts({name});
+		discovery.set_active(false);
+		discovery.set_active(true);
+		HostProbe probe(name, 0, 50, [&](const ProbeResult &) { if(gone) late_calls++; });
+	}
+	gone = true;
+	// Without the lookup, ending a service or a probe takes a few milliseconds
+	CHECK(SDL_GetTicks() - started < 3000);
+	SDL_Delay(300);
+	CHECK_EQ(late_calls.load(), 0);
 }
 
 TEST(connection_grades)

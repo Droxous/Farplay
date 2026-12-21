@@ -72,12 +72,26 @@ StreamSession::StreamSession(const Settings &settings, Gamepads &gamepads, Video
 	chiaki_controller_state_set_idle(&last_sent_);
 }
 
-StreamSession::~StreamSession()
+void StreamSession::detach()
 {
+	if(detached_)
+		return;
+	detached_ = true;
+	// Work that is still queued for the main thread, or is added from now on, is dropped
+	*alive_ = false;
 	// The microphone feeds the encoder, which sends through the session's connection:
 	// it has to be silent before that connection is taken down
 	mic_live_ = false;
 	mic_.close();
+	device_motion_.set_enabled(false);
+	gamepads_.set_streaming(false);
+	av_frame_free(&shown_frame_);
+	renderer_.reset();
+}
+
+StreamSession::~StreamSession()
+{
+	detach();
 	if(psn_thread_.joinable())
 	{
 		psn_cancelled_ = true;
@@ -101,25 +115,24 @@ StreamSession::~StreamSession()
 		chiaki_opus_encoder_fini(&opus_encoder_);
 	}
 	decoder_.shutdown();
-	av_frame_free(&shown_frame_);
 	audio_.close();
 	haptics_.close();
-	device_motion_.set_enabled(false);
-	gamepads_.set_streaming(false);
-	renderer_.reset();
 }
 
 void StreamSession::post(std::function<void()> fn)
 {
 	std::weak_ptr<bool> alive = alive_;
 	post_to_main([alive, fn = std::move(fn)] {
-		if(alive.lock())
+		// The flag itself is only touched by the main thread
+		std::shared_ptr<bool> here = alive.lock();
+		if(here && *here)
 			fn();
 	});
 }
 
 void StreamSession::apply_settings()
 {
+	audio_.set_device(settings_.audio_out_device);
 	audio_.set_volume((float)settings_.volume / 100.0f);
 	keyboard_.set_key_map(settings_.key_map);
 	keyboard_.set_mouse_mode(settings_.mouse_mode);
@@ -146,6 +159,8 @@ void StreamSession::apply_settings()
 	rumble_strength_ = settings_.rumble_strength;
 	if(settings_.haptics != HapticsMode::Auto)
 		haptics_.close();
+	if(settings_.haptics == HapticsMode::Off)
+		stop_rumble();
 
 	Gamepads::Options options;
 	options.map = settings_.resolved_pad_map();
@@ -483,11 +498,13 @@ void StreamSession::keyboard_finish(bool accept)
 		chiaki_session_keyboard_reject(&session_);
 }
 
-void StreamSession::toggle_mic()
+bool StreamSession::toggle_mic()
 {
 	if(!audio_ready_ || !session_started_ || quit_received_)
-		return;
-	if(!mic_connected_)
+		return true;
+	// Opened when it is turned on for the first time, and again when another one was chosen
+	// or the one in use is gone
+	if(mic_muted_ && !mic_.usable(settings_.audio_in_device))
 	{
 		ChiakiOpusEncoder *encoder = &opus_encoder_;
 		std::atomic<bool> *live = &mic_live_;
@@ -499,9 +516,10 @@ void StreamSession::toggle_mic()
 		if(!opened)
 		{
 			LOGE("No microphone could be opened, leaving it muted");
-			return;
+			return false;
 		}
-		chiaki_session_connect_microphone(&session_);
+		if(!mic_connected_)
+			chiaki_session_connect_microphone(&session_);
 		mic_connected_ = true;
 	}
 	chiaki_session_toggle_microphone(&session_, mic_muted_);
@@ -509,6 +527,7 @@ void StreamSession::toggle_mic()
 	mic_live_ = !mic_muted_;
 	mic_.set_paused(mic_muted_);
 	gamepads_.set_mic_led(mic_muted_);
+	return true;
 }
 
 void StreamSession::set_input_blocked(bool blocked)
@@ -523,6 +542,13 @@ void StreamSession::set_input_blocked(bool blocked)
 		// Nothing stays held behind the menu's back
 		assist_.reset();
 	}
+	else
+	{
+		ChiakiControllerState pads = gamepads_.state();
+		held_over_buttons_ = pads.buttons;
+		held_over_l2_ = pads.l2_state > 0;
+		held_over_r2_ = pads.r2_state > 0;
+	}
 	input_dirty_ = true;
 }
 
@@ -531,7 +557,14 @@ bool StreamSession::handle_event(const SDL_Event &event)
 	bool changed = false;
 	switch(event.type)
 	{
+		case SDL_EVENT_AUDIO_DEVICE_ADDED:
+			if(!event.adevice.recording)
+				audio_.devices_changed();
+			return false;
 		case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+			if(event.adevice.recording)
+				return false;
+			audio_.devices_changed();
 			// It may have been the controller; a later probe reopens it if it is still there
 			haptics_.close();
 			return false;
@@ -581,6 +614,14 @@ void StreamSession::send_input(bool force)
 	if(!input_blocked_)
 	{
 		ChiakiControllerState pads = gamepads_.state();
+		held_over_buttons_ &= pads.buttons;
+		pads.buttons &= ~held_over_buttons_;
+		held_over_l2_ = held_over_l2_ && pads.l2_state > 0;
+		held_over_r2_ = held_over_r2_ && pads.r2_state > 0;
+		if(held_over_l2_)
+			pads.l2_state = 0;
+		if(held_over_r2_)
+			pads.r2_state = 0;
 		ChiakiControllerState tmp;
 		chiaki_controller_state_or(&tmp, &pads, const_cast<ChiakiControllerState *>(&keyboard_.state()));
 		chiaki_controller_state_or(&state, &tmp, const_cast<ChiakiControllerState *>(&touch_.state()));
@@ -813,22 +854,18 @@ StreamSession::Stats StreamSession::stats()
 	return s;
 }
 
-bool StreamSession::save_screenshot(const std::string &path, std::string &error)
+AVFrame *StreamSession::screenshot_frame(std::string &error)
 {
-	if(shown_frame_ && shown_frame_->hw_frames_ctx)
+	if(!shown_frame_)
 	{
-		// The picture is on the graphics card: fetch a copy to write out
-		AVFrame *copy = VideoDecoder::download(shown_frame_);
-		if(!copy)
-		{
-			error = "the picture couldn't be read from the graphics card";
-			return false;
-		}
-		bool ok = save_frame_png(copy, path, error);
-		av_frame_free(&copy);
-		return ok;
+		error = "there is no picture yet";
+		return nullptr;
 	}
-	return save_frame_png(shown_frame_, path, error);
+	// A picture on the graphics card is fetched; one in memory only gets another owner
+	AVFrame *frame = shown_frame_->hw_frames_ctx ? VideoDecoder::download(shown_frame_) : av_frame_clone(shown_frame_);
+	if(!frame)
+		error = "the picture couldn't be read from the graphics card";
+	return frame;
 }
 
 bool StreamSession::start_recording(const std::string &path, std::string &error)
@@ -853,6 +890,15 @@ void StreamSession::finish_captures()
 	while(recorder_.poll_finished(file))
 		if(callbacks_.capture_finished)
 			callbacks_.capture_finished(file);
+}
+
+void StreamSession::stop_rumble()
+{
+	// The console's own "stop" isn't listened to any more once rumble is turned off
+	const bool stand_in = rumble_active_.exchange(false);
+	if(console_rumble_ || stand_in)
+		gamepads_.rumble(0, 0);
+	console_rumble_ = false;
 }
 
 void StreamSession::update_dualsense_intensity()
@@ -964,6 +1010,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 		case CHIAKI_EVENT_RUMBLE:
 			if(rumble_intensity_ < 0 || settings_.haptics == HapticsMode::Off)
 				break;
+			console_rumble_ = event.rumble.left != 0 || event.rumble.right != 0;
 			gamepads_.rumble(event.rumble.left, event.rumble.right);
 			break;
 		case CHIAKI_EVENT_LED_COLOR:
@@ -973,8 +1020,6 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			gamepads_.set_player_index(event.player_index);
 			break;
 		case CHIAKI_EVENT_TRIGGER_EFFECTS:
-			if(trigger_intensity_ < 0)
-				break;
 			gamepads_.set_trigger_effects(event.trigger_effects.type_left, event.trigger_effects.left,
 				event.trigger_effects.type_right, event.trigger_effects.right);
 			break;
@@ -993,6 +1038,8 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 				default: rumble_intensity_ = 0x00; gamepads_.set_rumble_scale(1.0f); break;
 			}
 			update_dualsense_intensity();
+			if(rumble_intensity_ < 0)
+				stop_rumble();
 			break;
 		case CHIAKI_EVENT_TRIGGER_INTENSITY:
 			switch((int)event.intensity)
@@ -1003,13 +1050,14 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 				default: trigger_intensity_ = 0x00; break;
 			}
 			update_dualsense_intensity();
+			gamepads_.set_console_triggers(trigger_intensity_ >= 0);
 			break;
 		case CHIAKI_EVENT_VIDEO_FEC_FAILURE:
 			if(!event.video_fec_failure.idr_request_sent && session_started_ && !quit_received_)
 			{
-				// The core couldn't ask for a keyframe itself; ask again from here
-				if(chiaki_session_request_idr(&session_) == CHIAKI_ERR_SUCCESS && session_.stream_connection.video_receiver)
-					chiaki_video_receiver_set_waiting_for_idr(session_.stream_connection.video_receiver, true);
+				// The core couldn't ask for a keyframe itself; ask again from here. Its receiver
+				// belongs to the streaming thread, which may be taking it down just now.
+				chiaki_session_request_idr(&session_);
 			}
 			break;
 		default:
@@ -1033,6 +1081,25 @@ void StreamSession::audio_settings_cb(uint32_t channels, uint32_t rate, void *us
 	});
 }
 
+int StreamSession::pictures_missing()
+{
+	// Runs inside the receiver's own callback, so it is there and doesn't change meanwhile
+	const ChiakiVideoReceiver *receiver = session_.stream_connection.video_receiver;
+	if(!receiver || receiver->frame_index_cur < 0)
+		return -1;
+	uint16_t number = (uint16_t)receiver->frame_index_cur;
+	int missing = 0;
+	if(last_picture_number_ >= 0)
+	{
+		uint16_t step = (uint16_t)(number - (uint16_t)last_picture_number_);
+		// A jump further than any loss is the numbering starting over
+		if(step > 1 && step < 2000)
+			missing = step - 1;
+	}
+	last_picture_number_ = number;
+	return missing;
+}
+
 bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
 	StreamSession *self = (StreamSession *)user;
@@ -1041,7 +1108,7 @@ bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frame
 	if(self->params_.controller_only)
 		return true;
 	if(!VideoDecoder::is_header(buf, buf_size, self->profile_.codec != CHIAKI_CODEC_H264))
-		self->report_.arrived(SDL_GetTicksNS(), buf_size);
+		self->report_.arrived(SDL_GetTicksNS(), buf_size, self->pictures_missing());
 	self->recorder_.on_video(buf, buf_size, frames_lost);
 	bool ok = VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
 	if(self->decoder_.take_keyframe_request())

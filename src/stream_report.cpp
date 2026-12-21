@@ -110,7 +110,8 @@ void StreamReport::begin(const Setup &setup, uint64_t now_ns)
 	rows_.clear();
 	notes_.clear();
 	gap_ = decode_ = app_wait_ = draw_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
-	arrived_ = shown_ = bytes_ = 0;
+	arrived_ = shown_ = bytes_ = missing_ = 0;
+	numbered_ = false;
 	last_reading_ = Reading();
 	has_reading_ = false;
 	ping_sum_ = ping_worst_ = loss_sum_ = loss_worst_ = 0;
@@ -141,7 +142,7 @@ StreamReport::Row &StreamReport::row_at(uint64_t now_ns)
 	return rows_[index];
 }
 
-void StreamReport::arrived(uint64_t now_ns, size_t bytes)
+void StreamReport::arrived(uint64_t now_ns, size_t bytes, int missing)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if(!started_ || end_ns_)
@@ -151,6 +152,12 @@ void StreamReport::arrived(uint64_t now_ns, size_t bytes)
 	row.bytes += (uint32_t)std::min<size_t>(bytes, 0x7fffffff);
 	arrived_++;
 	bytes_ += bytes;
+	if(missing >= 0)
+	{
+		numbered_ = true;
+		missing_ += (uint64_t)missing;
+		row.missing += (uint32_t)missing;
+	}
 	if(last_arrival_ns_ && now_ns >= last_arrival_ns_)
 	{
 		double gap = (double)(now_ns - last_arrival_ns_) / 1e6;
@@ -254,6 +261,8 @@ StreamReport::Summary StreamReport::summary_locked() const
 	s.arrived = arrived_;
 	s.shown = shown_;
 	s.lost = last_reading_.lost_total;
+	if(numbered_)
+		s.missing = (int64_t)missing_;
 	s.replaced = last_reading_.replaced_total;
 	s.skipped = last_reading_.skipped_total;
 	s.decode_errors = last_reading_.decode_errors_total;
@@ -319,7 +328,7 @@ StreamReport::Summary StreamReport::summary_locked() const
 			const Row &next = rows_[i + 1];
 			if(row.arrived == 0 || row.gap_max >= kPauseMs || next.gap_max >= kPauseMs || (next.arrived == 0 && i + 2 < rows_.size()))
 				continue;
-			sent += row.arrived + row.lost;
+			sent += row.arrived + (numbered_ ? row.missing : row.lost);
 			counted++;
 		}
 		if(counted >= 30)
@@ -507,6 +516,9 @@ std::string StreamReport::text(size_t max_rows) const
 	out += fmt("Pictures: %llu arrived, %llu shown, %llu lost on the way, %llu replaced by a newer one, %llu left out, %llu not decodable\n",
 		(unsigned long long)s.arrived, (unsigned long long)s.shown, (unsigned long long)s.lost, (unsigned long long)s.replaced,
 		(unsigned long long)s.skipped, (unsigned long long)s.decode_errors);
+	if(s.missing >= 0)
+		out += fmt("Never reached the decoder, by the console's own numbering: %lld (lost, or useless until a fresh picture came after a loss)\n",
+			(long long)s.missing);
 	// The ping is measured once, while connecting
 	out += fmt("Network: ping %.0f ms when connecting, loss %.2f %% on average (worst %.1f %%)\n",
 		s.ping_avg, s.loss_avg * 100.0, s.loss_worst * 100.0);

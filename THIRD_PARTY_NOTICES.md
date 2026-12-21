@@ -1,6 +1,6 @@
 # Third-party software and assets
 
-Farplay itself is licensed under the GNU Affero General Public License, version 3, with an OpenSSL linking exception (see [LICENSE](LICENSE)). It is built from, and distributed together with, the following works. Each remains under its own licence; the full licence texts are in the source distributions linked below, and the ones that require it are reproduced at the end of this file.
+Farplay itself is licensed under the GNU Affero General Public License, version 3, with an OpenSSL linking exception (see [LICENSE](LICENSE)). It is built from, and distributed together with, the following works. Each remains under its own licence; the full licence texts are in the source distributions linked below. The ones that require it are reproduced at the end of this file; those of the LGPL and the Apache License are in the `licenses` folder. The app shows all of them under Settings > General > About Farplay > Licences.
 
 | Component | Used for | Licence | Source |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ The Windows, macOS, iOS and Android builds link the libraries above as built by 
 
 ## FFmpeg
 
-This software uses libraries from the FFmpeg project under the LGPLv2.1. FFmpeg is built without its GPL and non-free parts. Its source code is available from https://ffmpeg.org, and the build recipe used is the `ffmpeg` port of vcpkg at the revision named in `.github/workflows/build.yml`. Because Farplay's own source code is available under the AGPL, you can rebuild the app against a modified FFmpeg.
+This software uses libraries from the FFmpeg project under the LGPLv2.1. FFmpeg is built without its GPL and non-free parts. The licence's text is in [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt). Its source code is available from https://ffmpeg.org, and the build recipe used is the `ffmpeg` port of vcpkg at the revision named in `.github/workflows/build.yml`. Because Farplay's own source code is available under the AGPL, you can rebuild the app against a modified FFmpeg.
 
 ## Inter
 
@@ -80,7 +80,7 @@ Except as contained in this notice, the name of a copyright holder shall not be 
 
 ## OpenSSL
 
-Copyright (c) 1998-2026 The OpenSSL Project Authors. Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson. All rights reserved. Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+Copyright (c) 1998-2026 The OpenSSL Project Authors. Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson. All rights reserved. Licensed under the Apache License, Version 2.0; its text is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 
 ## Other BSD- and MIT-licensed components
 

@@ -825,7 +825,9 @@ std::string Settings::to_json() const
 	for(const auto &h : manual_hosts)
 		manual.push_back({{"address", h.address}, {"mac", h.mac_hex}});
 	j["manual_hosts"] = manual;
-	return j.dump(2);
+	// A console's name comes from the network and may not be proper text; that must not
+	// keep everything else from being saved
+	return j.dump(2, ' ', false, json::error_handler_t::replace);
 }
 
 bool Settings::from_json(const std::string &text)
@@ -1016,27 +1018,107 @@ bool Settings::load(const std::string &path)
 	return from_json(text);
 }
 
+// Writes a whole file and makes sure it got there: a full disk is often only noticed when
+// the last of the data is handed over
+static bool write_whole_file(const std::string &path, const std::string &text)
+{
+	SDL_IOStream *file = SDL_IOFromFile(path.c_str(), "wb");
+	if(!file)
+		return false;
+	bool ok = SDL_WriteIO(file, text.data(), text.size()) == text.size();
+	ok = SDL_FlushIO(file) && ok;
+	ok = SDL_CloseIO(file) && ok;
+	SDL_PathInfo info;
+	return ok && SDL_GetPathInfo(path.c_str(), &info) && info.size == text.size();
+}
+
+// Puts a file in the place of another one. The old one is never given up before the new one is there.
+static bool replace_file(const std::string &from, const std::string &to)
+{
+	// On Windows a virus scanner or a backup may be holding the file for a moment
+	for(int attempt = 0; attempt < 5; attempt++)
+	{
+		if(attempt > 0)
+			SDL_Delay(20);
+		if(SDL_RenamePath(from.c_str(), to.c_str()))
+			return true;
+	}
+	// Some filesystems refuse to rename over an existing file
+	std::string old = to + ".old";
+	SDL_RemovePath(old.c_str());
+	if(!SDL_RenamePath(to.c_str(), old.c_str()))
+		return false;
+	if(SDL_RenamePath(from.c_str(), to.c_str()))
+	{
+		SDL_RemovePath(old.c_str());
+		return true;
+	}
+	SDL_RenamePath(old.c_str(), to.c_str());
+	return false;
+}
+
 bool Settings::save(const std::string &path) const
 {
 	// Write to a temporary file first so a crash can't leave half a settings file behind
-	std::string text = to_json();
 	std::string tmp = path + ".tmp";
-	if(!SDL_SaveFile(tmp.c_str(), text.data(), text.size()))
+	if(!write_whole_file(tmp, to_json()))
 	{
 		LOGE("Could not write settings to %s: %s", tmp.c_str(), SDL_GetError());
+		SDL_RemovePath(tmp.c_str());
 		return false;
 	}
-	if(!SDL_RenamePath(tmp.c_str(), path.c_str()))
+	if(!replace_file(tmp, path))
 	{
-		// Some filesystems refuse to rename over an existing file
-		SDL_RemovePath(path.c_str());
-		if(!SDL_RenamePath(tmp.c_str(), path.c_str()))
-		{
-			LOGE("Could not replace settings file %s: %s", path.c_str(), SDL_GetError());
-			return false;
-		}
+		LOGE("Could not replace settings file %s: %s", path.c_str(), SDL_GetError());
+		return false;
 	}
 	return true;
+}
+
+Settings::LoadResult Settings::load_or_recover(const std::string &path)
+{
+	const std::string backup = path + ".bak";
+	SDL_PathInfo info;
+	const bool there = SDL_GetPathInfo(path.c_str(), &info);
+	if(there)
+	{
+		size_t size = 0;
+		void *data = nullptr;
+		for(int attempt = 0; attempt < 10 && !data; attempt++)
+		{
+			if(attempt > 0)
+				SDL_Delay(50);
+			data = SDL_LoadFile(path.c_str(), &size);
+		}
+		if(!data)
+		{
+			LOGE("The settings file %s can't be read: %s", path.c_str(), SDL_GetError());
+			load(backup);
+			return LoadResult::Locked;
+		}
+		std::string text((const char *)data, size);
+		SDL_free(data);
+		if(from_json(text))
+		{
+			if(!write_whole_file(backup, text))
+				LOGW("Could not keep a copy of the settings: %s", SDL_GetError());
+			return LoadResult::Loaded;
+		}
+		LOGE("The settings file is damaged. It is kept as %s.damaged", path.c_str());
+		replace_file(path, path + ".damaged");
+	}
+	// A save that was written but didn't get to its place is the newest there is. Without a
+	// settings file and without that, it is simply the first start (or a fresh one on purpose).
+	if(load(path + ".tmp"))
+		return LoadResult::Recovered;
+	if(!there)
+		return LoadResult::Missing;
+	if(load(backup))
+	{
+		LOGW("The settings from the last start are used instead");
+		return LoadResult::Recovered;
+	}
+	return LoadResult::Damaged;
 }
 
 } // namespace fp

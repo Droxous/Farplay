@@ -37,7 +37,6 @@ enum AVCodecID codec_id(ChiakiCodec codec)
 
 // After this many failed frames in a row a hardware decoder is given up on
 constexpr int kHardwareErrorLimit = 5;
-// Samples that may wait for the decoding thread: a tenth of a second at 60 pictures a second
 // Buffers of decoded-from samples kept for reuse
 constexpr size_t kSpareBuffers = 8;
 
@@ -154,9 +153,11 @@ void VideoDecoder::thread_main()
 			if(!sample.header && pictures_waiting_ > 0)
 				pictures_waiting_--;
 		}
-		if(!push_sample(sample.data.data(), sample.size, sample.arrival_ns))
-			wants_keyframe_ = true;
+		bool ok = push_sample(sample.data.data(), sample.size, sample.arrival_ns);
 		std::lock_guard<std::mutex> lock(queue_mutex_);
+		// With a keyframe waiting in the queue already there is no need for another one
+		if(!ok && sample.epoch == epoch_)
+			wants_keyframe_ = true;
 		if(spare_buffers_.size() < kSpareBuffers)
 			spare_buffers_.push_back(std::move(sample.data));
 	}
@@ -395,7 +396,7 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 		return true;
 	const bool hevc = self->config_.codec != CHIAKI_CODEC_H264;
 	const bool header = is_header(buf, buf_size, hevc);
-	const bool keyframe = !header && self->intake_.needs_keyframe_flag(self->pictures_waiting_) && is_keyframe(buf, buf_size, hevc);
+	const bool keyframe = !header && is_keyframe(buf, buf_size, hevc);
 	bool ask = false;
 	Intake::Do what = self->intake_.decide(self->pictures_waiting_, header, keyframe, ask);
 	if(ask)
@@ -419,8 +420,15 @@ bool VideoDecoder::sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 	}
 	if(what == Intake::Do::Drop || what == Intake::Do::FlushAndDrop)
 		return true;
+	if(keyframe)
+	{
+		// Whatever went wrong before it is over with this one
+		self->epoch_++;
+		self->wants_keyframe_ = false;
+	}
 	Sample sample;
 	sample.header = header;
+	sample.epoch = self->epoch_;
 	if(!header)
 		self->pictures_waiting_++;
 	if(!self->spare_buffers_.empty())
@@ -483,9 +491,57 @@ static bool contains_picture(const uint8_t *buf, size_t size, bool hevc)
 	return false;
 }
 
+namespace {
+
+// Reads the first few values of a slice header. They come well before the first place where
+// the format would put an escape byte.
+class SliceBits
+{
+	public:
+		SliceBits(const uint8_t *buf, size_t size) : buf_(buf), bits_(size * 8) {}
+		unsigned bit()
+		{
+			if(pos_ >= bits_)
+			{
+				ok_ = false;
+				return 0;
+			}
+			unsigned b = (buf_[pos_ / 8] >> (7 - pos_ % 8)) & 1;
+			pos_++;
+			return b;
+		}
+		// Exp-Golomb, as both formats write most numbers
+		unsigned ue()
+		{
+			int zeros = 0;
+			while(ok_ && !bit())
+				if(++zeros > 31)
+				{
+					ok_ = false;
+					return 0;
+				}
+			unsigned v = 1;
+			for(int i = 0; i < zeros; i++)
+				v = (v << 1) | bit();
+			return v - 1;
+		}
+		bool ok() const { return ok_; }
+
+	private:
+		const uint8_t *buf_;
+		size_t bits_;
+		size_t pos_ = 0;
+		bool ok_ = true;
+};
+
+} // namespace
+
 bool VideoDecoder::is_keyframe(const uint8_t *buf, size_t buf_size, bool hevc)
 {
-	// The first slice says what kind of picture it is
+	// The first slice says what kind of picture it is. One that is coded without reference
+	// to others counts, whether or not it is labelled as a keyframe: that is what the
+	// streaming core resumes at after it asked for one, and both have to agree. If only the
+	// label counted here, a console that doesn't set it would leave the picture frozen.
 	for(size_t i = 0; i + 3 < buf_size; i++)
 	{
 		if(buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1)
@@ -495,13 +551,31 @@ bool VideoDecoder::is_keyframe(const uint8_t *buf, size_t buf_size, bool hevc)
 		{
 			int type = (nal >> 1) & 0x3f;
 			if(type < 32)
-				return type >= 16 && type <= 23;
+			{
+				if(type >= 16 && type <= 23)
+					return true;
+				if(i + 5 >= buf_size)
+					return false;
+				SliceBits bits(buf + i + 5, buf_size - i - 5);
+				bool first = bits.bit();
+				bits.ue(); // slice_pic_parameter_set_id
+				if(!first)
+					return false; // the start of the picture is missing
+				return bits.ue() == 2 && bits.ok(); // I
+			}
 		}
 		else
 		{
 			int type = nal & 0x1f;
-			if(type >= 1 && type <= 5)
-				return type == 5;
+			if(type == 5)
+				return true;
+			if(type >= 1 && type <= 4)
+			{
+				SliceBits bits(buf + i + 4, buf_size - i - 4);
+				bits.ue(); // first_mb_in_slice
+				unsigned slice = bits.ue();
+				return bits.ok() && (slice == 2 || slice == 7); // I
+			}
 		}
 		i += 3;
 	}

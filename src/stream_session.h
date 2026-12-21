@@ -90,6 +90,10 @@ class StreamSession
 
 		StreamSession(const Settings &settings, Gamepads &gamepads, VideoRenderer &renderer);
 		~StreamSession();
+		// Lets go of everything that belongs to the main thread (controllers, picture, sound)
+		// and answers no more. What is left, the network side, may then be taken down by
+		// destroying the object on any thread: over the internet that can take many seconds.
+		void detach();
 		StreamSession(const StreamSession &) = delete;
 		StreamSession &operator=(const StreamSession &) = delete;
 
@@ -103,7 +107,8 @@ class StreamSession
 		// Text entry on the console: what the field should hold now, then accept or cancel
 		void keyboard_set_text(const std::string &text);
 		void keyboard_finish(bool accept);
-		void toggle_mic();
+		// Returns false if no microphone could be opened
+		bool toggle_mic();
 		bool mic_muted() const { return mic_muted_; }
 		bool mic_allowed() const { return audio_ready_; }
 
@@ -151,8 +156,9 @@ class StreamSession
 
 		TouchControls &touch() { return touch_; }
 		Stats stats();
-		// Saves the picture currently shown as a PNG file
-		bool save_screenshot(const std::string &path, std::string &error);
+		// The picture currently shown, in memory, for saving it (see save_frame_png).
+		// The caller frees it.
+		AVFrame *screenshot_frame(std::string &error);
 		// Recording to a video file, and saving the last seconds kept in memory
 		bool start_recording(const std::string &path, std::string &error);
 		void stop_recording() { recorder_.stop_recording(); }
@@ -168,6 +174,8 @@ class StreamSession
 		static void event_cb(ChiakiEvent *event, void *user);
 		static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user);
 		static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user);
+		// How many pictures the console numbered since the last one that got here
+		int pictures_missing();
 		static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 		static void opus_header_cb(ChiakiAudioHeader *header, void *user);
 		static void opus_frame_cb(uint8_t *buf, size_t buf_size, void *user);
@@ -179,6 +187,7 @@ class StreamSession
 		void send_input(bool force);
 		void post(std::function<void()> fn);
 		void update_dualsense_intensity();
+		void stop_rumble();
 		void report_reading(Uint64 now);
 
 		const Settings &settings_;
@@ -229,6 +238,11 @@ class StreamSession
 
 		bool input_dirty_ = true;
 		bool input_blocked_ = false;
+		// What was held on a controller when the menu closed. The press was meant for the
+		// menu, so the game only sees it once it has been let go and pressed again.
+		uint32_t held_over_buttons_ = 0;
+		bool held_over_l2_ = false, held_over_r2_ = false;
+		bool detached_ = false;
 		ChiakiControllerState last_sent_{};
 		Uint64 last_send_ms_ = 0;
 
@@ -241,6 +255,8 @@ class StreamSession
 		float rumble_accum_left_ = 0, rumble_accum_right_ = 0;
 		int rumble_accum_count_ = 0;
 		std::atomic<bool> rumble_active_{false};
+		// The console set the motors going and hasn't stopped them (main thread)
+		bool console_rumble_ = false;
 
 		// The picture on screen, kept for screenshots
 		AVFrame *shown_frame_ = nullptr;
@@ -272,6 +288,7 @@ class StreamSession
 		// Keyframes asked for because a picture couldn't be decoded (streaming thread)
 		std::atomic<int> keyframe_requests_{0};
 		int keyframe_requests_noted_ = 0;
+		int last_picture_number_ = -1; // only used on the thread the stream arrives on
 		uint64_t fell_behind_noted_ = 0;
 		double fps_ = 0;
 };

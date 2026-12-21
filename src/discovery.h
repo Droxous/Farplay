@@ -60,6 +60,7 @@ class Discovery
 		static bool wakeup(const std::string &host, const char *regist_key, bool ps5);
 
 	private:
+		struct Shared;
 		struct Service;
 		struct Scan;
 		static void hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
@@ -67,9 +68,8 @@ class Discovery
 		std::unique_ptr<Service> make_manual_service(const std::string &host);
 		void rebuild_manual_services();
 
-		ChangedCallback changed_;
+		std::shared_ptr<Shared> shared_;
 		bool active_ = false;
-		std::mutex mutex_; // guards the hosts stored in the services
 		std::unique_ptr<Service> service_v4_;
 		std::unique_ptr<Service> service_v6_;
 		std::vector<std::string> manual_hosts_;

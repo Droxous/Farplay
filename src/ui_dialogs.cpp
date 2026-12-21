@@ -13,6 +13,12 @@
 #define FARPLAY_VERSION "dev"
 #endif
 
+// Made by CMake from the licence files of the project
+extern "C" {
+extern const unsigned char licences_txt[];
+extern const size_t licences_txt_size;
+}
+
 namespace fp {
 
 using namespace ui;
@@ -132,6 +138,9 @@ void App::draw_dialogs()
 			break;
 		case Dialog::About:
 			draw_about_dialog();
+			break;
+		case Dialog::Licences:
+			draw_licences_dialog();
 			break;
 		case Dialog::StreamReport:
 			draw_stream_report_dialog();
@@ -845,14 +854,36 @@ void App::draw_about_dialog()
 	text_dim_wrapped("Farplay is free software under the GNU Affero General Public License, version 3. Its source code is available to you; "
 		"see the project page.");
 	text_dim_wrapped("The streaming protocol is implemented by chiaki-ng (AGPL-3.0). Farplay also builds on SDL, Dear ImGui, FFmpeg, Opus, "
-		"OpenSSL, curl, nanopb, json-c, miniupnpc and the Inter typeface. Their licences are in the THIRD_PARTY_NOTICES file.");
+		"OpenSSL, curl, nanopb, json-c, miniupnpc and the Inter typeface. The button below shows their licences.");
 	text_dim_wrapped("This project is not affiliated with or endorsed by Sony Interactive Entertainment. \"PlayStation\", \"PS5\", \"PS4\" and "
 		"\"DualSense\" are trademarks of Sony Interactive Entertainment Inc.");
+	int pressed = dialog_buttons("Close", "Licences");
+	if(pressed == 2)
+		open_dialog(Dialog::Licences);
+	else if(pressed == 1 || dialog_cancel_pressed())
+		close_dialog();
+	end_dialog(Dialog::About);
+}
+
+void App::draw_licences_dialog()
+{
+	if(!begin_dialog("Licences", 900))
+		return;
+	float height = std::min(dp(440), ImGui::GetMainViewport()->WorkSize.y - dp(190));
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, col::bg);
+	ImGui::BeginChild("text", ImVec2(-FLT_MIN, std::max(height, dp(120))), ImGuiChildFlags_Borders);
+	ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+	ImGui::PushTextWrapPos(0.0f);
+	const char *text = (const char *)licences_txt;
+	ImGui::TextUnformatted(text, text + licences_txt_size);
+	ImGui::PopTextWrapPos();
+	ImGui::PopFont();
+	touch_scroll();
+	ImGui::EndChild();
+	ImGui::PopStyleColor();
 	if(dialog_buttons("Close", nullptr) == 1 || dialog_cancel_pressed())
 		close_dialog();
-	if(dialog_just_opened_)
-		ImGui::SetItemDefaultFocus();
-	end_dialog(Dialog::About);
+	end_dialog(Dialog::Licences);
 }
 
 void App::draw_toasts()
@@ -864,14 +895,16 @@ void App::draw_toasts()
 	ImGui::PushFont(g_font_regular, 0.0f);
 	for(auto it = toasts_.rbegin(); it != toasts_.rend(); ++it)
 	{
-		ImVec2 ts = ImGui::CalcTextSize(it->text.c_str());
 		ImVec2 pad(dp(18), dp(11));
+		const float wrap = std::max(dp(120), std::min(dp(640), safe_max_.x - safe_min_.x - dp(24)) - pad.x * 2);
+		ImVec2 ts = ImGui::CalcTextSize(it->text.c_str(), nullptr, false, wrap);
 		float w = ts.x + pad.x * 2, h = ts.y + pad.y * 2;
 		float x = (safe_min_.x + safe_max_.x - w) * 0.5f;
 		ImVec2 a(x, y - h), b(x + w, y);
-		dl->AddRectFilled(a, b, u32(col::surface_top, 0.97f), h * 0.5f);
-		dl->AddRect(a, b, u32(col::border), h * 0.5f);
-		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text), it->text.c_str());
+		const float round = std::min(h * 0.5f, dp(20));
+		dl->AddRectFilled(a, b, u32(col::surface_top, 0.97f), round);
+		dl->AddRect(a, b, u32(col::border), round);
+		dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(a.x + pad.x, a.y + pad.y), u32(col::text), it->text.c_str(), nullptr, wrap);
 		y -= h + dp(8);
 	}
 	ImGui::PopFont();

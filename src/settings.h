@@ -303,6 +303,18 @@ struct Settings
 	bool from_json(const std::string &text);
 
 	bool load(const std::string &path);
+	enum class LoadResult
+	{
+		Loaded,
+		Missing,   // there is none yet
+		Recovered, // it was damaged; an earlier state was used instead
+		Damaged,   // it was damaged and there was nothing to go back to
+		Locked,    // it is there but can't be read right now: it must not be written over
+	};
+	// Like load(), and doesn't give up on a damaged file: it is put aside under another name
+	// and the state from the last start (or an unfinished save) used. A file that is fine
+	// is kept as that state for the next time.
+	LoadResult load_or_recover(const std::string &path);
 	bool save(const std::string &path) const;
 };
 

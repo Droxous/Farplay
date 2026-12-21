@@ -13,9 +13,11 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fp {
@@ -78,7 +80,7 @@ class App
 
 		// --- used by the screens ---
 		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, StreamReport };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport };
 
 		Settings settings;
 		void save_settings();
@@ -100,6 +102,16 @@ class App
 		void fail_connect(const std::string &text);
 		void take_screenshot();
 		void save_stream_screenshot();
+		void toggle_microphone(bool announce);
+		// Ends the picture's and the interface's use of a graphics device that is gone
+		void graphics_reset();
+		// Takes down the session. Over the internet this goes on in the background.
+		void dispose_session();
+		bool session_ending() const { return session_end_ && !session_end_->done; }
+		// The window's close button. Returns false if the user is asked something first.
+		bool close_requested();
+		// The settings as they were last read from or written to the file
+		void note_settings_saved() { settings_on_disk_ = settings.to_json(); }
 		void watch_stream_health(Uint64 now);
 		// Sends the wake-up signal to the console named on the command line
 		bool run_wake();
@@ -155,6 +167,8 @@ class App
 		void psn_begin_sign_in();
 		void psn_finish_sign_in(const std::string &redirect_url);
 		void psn_sign_out();
+		// Another account from here on, or none: answers for the one before are ignored
+		std::vector<std::function<void(bool ok)>> psn_account_changed();
 		// Runs then() with a usable access token, refreshing it first when needed
 		void psn_with_token(std::function<void(bool ok)> then);
 		void psn_refresh_devices();
@@ -185,6 +199,7 @@ class App
 		void draw_log_dialog();
 		void draw_stream_report_dialog();
 		void draw_about_dialog();
+		void draw_licences_dialog();
 		void draw_toasts();
 		void end_dialog(Dialog shown);
 		bool dialog_cancel_pressed() const;
@@ -220,6 +235,16 @@ class App
 		bool finished_ = false;
 		std::string wake_target_;
 		bool quit_ = false;
+		// The window was closed during a stream; the app ends together with it
+		bool quit_after_stream_ = false;
+		// Something lies over the app (iOS: control centre, a call), which has no input then
+		bool covered_ = false;
+		// The stream that ended because the app went to the background
+		bool resume_offer_ = false;
+		ConsoleEntry resume_console_;
+		bool resume_psn_ = false, resume_controller_only_ = false;
+		// The last input came from a controller: show where it is on the screen
+		bool pad_navigation_ = false;
 		bool background_ = false;
 		bool initialized_ = false;
 		std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
@@ -227,6 +252,9 @@ class App
 		ImVec2 safe_min_{0, 0}, safe_max_{0, 0};
 		float scale_override_ = 0.0f;
 		bool settings_dirty_ = false;
+		std::string settings_on_disk_;
+		// The file is there but couldn't be read: it must not be replaced
+		bool settings_locked_ = false;
 		Uint64 settings_dirty_ms_ = 0;
 		Uint64 last_mouse_activity_ms_ = 0;
 		bool menu_chord_down_ = false;
@@ -269,6 +297,23 @@ class App
 		std::unique_ptr<Discovery> discovery_;
 		Gamepads gamepads_;
 		std::unique_ptr<StreamSession> session_;
+		// A session that is being taken down in the background
+		struct SessionEnd
+		{
+			std::thread thread;
+			std::atomic<bool> done{false};
+			~SessionEnd()
+			{
+				if(thread.joinable())
+					thread.join();
+			}
+		};
+		std::unique_ptr<SessionEnd> session_end_;
+		// Writes the last screenshot; joined before the next one
+		std::thread screenshot_thread_;
+		bool screenshot_busy_ = false;
+		// A recording was running when the connection was lost or started again
+		bool continue_recording_ = false;
 
 		Screen screen_ = Screen::Home;
 		Dialog dialog_ = Dialog::None;
@@ -372,6 +417,10 @@ class App
 		PsnLoginState psn_login_;
 		bool psn_busy_ = false;
 		bool psn_devices_loading_ = false;
+		// Counts sign-ins and sign-outs: an answer to a question from before one is ignored
+		unsigned psn_generation_ = 0;
+		// Everyone waiting for the sign-in to be renewed, which is only asked for once
+		std::vector<std::function<void(bool ok)>> psn_token_waiters_;
 		Uint64 psn_devices_loaded_ms_ = 0;
 		std::string psn_devices_error_;
 

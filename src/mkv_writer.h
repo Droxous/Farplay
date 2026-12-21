@@ -55,7 +55,8 @@ class MkvWriter
 		// and must not go backwards within video or within sound.
 		bool write_video(const uint8_t *data, size_t size, int64_t time_ms, bool keyframe);
 		bool write_audio(const uint8_t *data, size_t size, int64_t time_ms);
-		// Completes the file (length, index). False if anything could not be written.
+		// Completes the file (length, index). False if anything could not be written; what
+		// made it to the disk until then can still be played.
 		bool close();
 		uint64_t bytes_written() const { return written_; }
 
@@ -65,6 +66,7 @@ class MkvWriter
 		bool flush_cluster();
 
 		SDL_IOStream *io_ = nullptr;
+		std::string path_;
 		bool failed_ = false;
 		bool has_audio_ = false;
 		uint64_t written_ = 0;

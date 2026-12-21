@@ -6,6 +6,7 @@
 #include "input_assist.h"
 #include "settings.h"
 #include "sharpen.h"
+#include "audio.h"
 #include "stream_tuning.h"
 #include "shortcuts.h"
 #include "touch_controls.h"
@@ -757,3 +758,49 @@ TEST(shortcut_files_on_linux)
 	SDL_RemovePath(home.c_str());
 }
 #endif
+
+TEST(sound_moves_to_another_device_while_playing)
+{
+	SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+	CHECK(SDL_InitSubSystem(SDL_INIT_AUDIO));
+	std::vector<std::string> names = audio_playback_device_names();
+	{
+		AudioOutput out;
+		// Before a stream has said what its sound is like there is nothing to move
+		out.set_device("Headset");
+		out.devices_changed();
+		CHECK(!out.is_open());
+		// A chosen device that isn't connected: the default plays, and goes on doing so
+		CHECK(out.open("Headset", 2, 48000));
+		out.set_volume(0.5f);
+		std::vector<int16_t> block(960, 100);
+		out.push(block.data(), 480);
+		CHECK(out.queued_ms() > 0);
+		out.devices_changed();
+		CHECK(out.queued_ms() > 0); // still the same one: nothing was interrupted
+		CHECK(!names.empty());
+		if(!names.empty())
+		{
+			out.set_device(names[0]);
+			CHECK(out.is_open());
+			CHECK_EQ(out.queued_ms(), 0); // opened anew
+			CHECK_EQ(out.channels(), 2);
+			CHECK_EQ(out.rate(), 48000);
+			out.push(block.data(), 480);
+			out.devices_changed();
+			CHECK(out.queued_ms() > 0);
+		}
+		out.close();
+	}
+	{
+		MicInput mic;
+		CHECK(!mic.usable(""));
+		CHECK(mic.open("Desk microphone", 2, 48000, 480, [](int16_t *, size_t) {}));
+		CHECK(mic.usable("Desk microphone"));
+		CHECK(!mic.usable("")); // another one was chosen: it has to be opened again
+		mic.close();
+		CHECK(!mic.usable("Desk microphone"));
+	}
+	SDL_QuitSubSystem(SDL_INIT_AUDIO);
+	SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+}

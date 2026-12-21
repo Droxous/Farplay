@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -102,10 +103,16 @@ Gamepads::Options::Options()
 
 void Gamepads::set_options(const Options &options)
 {
+	const bool triggers_before = triggers_on();
 	options_ = options;
-	// Buttons that are held right now follow the new assignment
 	for(auto &pad : pads_)
+	{
+		// Buttons that are held right now follow the new assignment
 		rebuild_buttons(*pad);
+		// The triggers of the controller would stay stiff otherwise
+		if(streaming_ && triggers_on() != triggers_before)
+			apply_triggers(*pad);
+	}
 }
 
 void Gamepads::rebuild_buttons(Pad &pad) const
@@ -183,7 +190,18 @@ void Gamepads::add(SDL_JoystickID id)
 	LOGI("Controller connected: %s (%04x:%04x)%s", name ? name : "unknown", vendor, product,
 		(pad->dualsense || pad->dualsense_edge) ? " [DualSense features available]" : "");
 	if(streaming_)
+	{
+		// It may be one that ran empty or was out of reach for a moment
 		enable_sensors(*pad, true);
+		if(led_known_)
+			SDL_SetGamepadLED(gamepad, led_[0], led_[1], led_[2]);
+		if(player_index_ >= 0)
+			SDL_SetGamepadPlayerIndex(gamepad, player_index_);
+		if(triggers_on())
+			apply_triggers(*pad);
+		if(mic_muted_ >= 0)
+			apply_mic_led(*pad);
+	}
 	pads_.push_back(std::move(pad));
 }
 
@@ -435,50 +453,78 @@ void Gamepads::rumble(uint8_t left, uint8_t right)
 
 void Gamepads::set_led(uint8_t r, uint8_t g, uint8_t b)
 {
+	led_known_ = true;
+	led_ = {r, g, b};
 	for(auto &pad : pads_)
 		SDL_SetGamepadLED(pad->gamepad, r, g, b);
 }
 
 void Gamepads::set_player_index(int index)
 {
+	player_index_ = index;
 	for(auto &pad : pads_)
 		SDL_SetGamepadPlayerIndex(pad->gamepad, index);
 }
 
 void Gamepads::set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8_t type_right, const uint8_t *right)
 {
-	if(!options_.adaptive_triggers)
+	trigger_left_.type = type_left;
+	std::copy(left, left + 10, trigger_left_.data.begin());
+	trigger_right_.type = type_right;
+	std::copy(right, right + 10, trigger_right_.data.begin());
+	if(!triggers_on())
 		return;
 	for(auto &pad : pads_)
-	{
-		if(!pad->dualsense && !pad->dualsense_edge)
-			continue;
-		DualSenseEffects effects;
-		memset(&effects, 0, sizeof(effects));
-		effects.unknown1[4] = dualsense_intensity_;
-		effects.enable_bits2 |= 0x40;
-		effects.enable_bits1 |= 0x04 | 0x08; // left and right trigger
-		effects.left_trigger_effect[0] = type_left;
-		memcpy(effects.left_trigger_effect + 1, left, 10);
-		effects.right_trigger_effect[0] = type_right;
-		memcpy(effects.right_trigger_effect + 1, right, 10);
-		SDL_SendGamepadEffect(pad->gamepad, &effects, sizeof(effects));
-	}
+		apply_triggers(*pad);
+}
+
+void Gamepads::set_console_triggers(bool on)
+{
+	const bool before = triggers_on();
+	console_triggers_ = on;
+	if(triggers_on() == before)
+		return;
+	for(auto &pad : pads_)
+		apply_triggers(*pad);
+}
+
+void Gamepads::apply_triggers(Pad &pad)
+{
+	if(!pad.dualsense && !pad.dualsense_edge)
+		return;
+	const TriggerEffect none;
+	const TriggerEffect &left = triggers_on() ? trigger_left_ : none;
+	const TriggerEffect &right = triggers_on() ? trigger_right_ : none;
+	DualSenseEffects effects;
+	memset(&effects, 0, sizeof(effects));
+	effects.unknown1[4] = dualsense_intensity_;
+	effects.enable_bits2 |= 0x40;
+	effects.enable_bits1 |= 0x04 | 0x08; // left and right trigger
+	effects.left_trigger_effect[0] = left.type;
+	memcpy(effects.left_trigger_effect + 1, left.data.data(), left.data.size());
+	effects.right_trigger_effect[0] = right.type;
+	memcpy(effects.right_trigger_effect + 1, right.data.data(), right.data.size());
+	SDL_SendGamepadEffect(pad.gamepad, &effects, sizeof(effects));
 }
 
 void Gamepads::set_mic_led(bool muted)
 {
+	mic_muted_ = muted ? 1 : 0;
 	for(auto &pad : pads_)
-	{
-		if(!pad->dualsense && !pad->dualsense_edge)
-			continue;
-		DualSenseEffects effects;
-		memset(&effects, 0, sizeof(effects));
-		effects.enable_bits2 |= 0x01 | 0x02; // mic light and mic mute
-		effects.mic_light_mode = muted ? 0x01 : 0x00;
-		effects.audio_mute_bits = muted ? 0x08 : 0x00;
-		SDL_SendGamepadEffect(pad->gamepad, &effects, sizeof(effects));
-	}
+		apply_mic_led(*pad);
+}
+
+void Gamepads::apply_mic_led(Pad &pad)
+{
+	if(!pad.dualsense && !pad.dualsense_edge)
+		return;
+	const bool muted = mic_muted_ == 1;
+	DualSenseEffects effects;
+	memset(&effects, 0, sizeof(effects));
+	effects.enable_bits2 |= 0x01 | 0x02; // mic light and mic mute
+	effects.mic_light_mode = muted ? 0x01 : 0x00;
+	effects.audio_mute_bits = muted ? 0x08 : 0x00;
+	SDL_SendGamepadEffect(pad.gamepad, &effects, sizeof(effects));
 }
 
 void Gamepads::recenter_motion()
@@ -489,6 +535,11 @@ void Gamepads::recenter_motion()
 
 void Gamepads::clear_effects()
 {
+	trigger_left_ = trigger_right_ = TriggerEffect();
+	console_triggers_ = true;
+	led_known_ = false;
+	player_index_ = -1;
+	mic_muted_ = -1;
 	const uint8_t none[10] = {0};
 	for(auto &pad : pads_)
 	{

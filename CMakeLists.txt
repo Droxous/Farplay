@@ -194,6 +194,16 @@ farplay_embed(EMBEDDED_SOURCES font_inter_regular "${CMAKE_CURRENT_SOURCE_DIR}/a
 farplay_embed(EMBEDDED_SOURCES font_inter_semibold "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.otf")
 farplay_embed(EMBEDDED_SOURCES icon_png "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon/farplay-256.png")
 
+# Every package carries the licences of what it is made of, inside the app
+set(licences_text "")
+foreach(file THIRD_PARTY_NOTICES.md LICENSE licenses/LGPL-2.1.txt licenses/Apache-2.0.txt assets/fonts/LICENSE.txt)
+	file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${file}" text)
+	string(APPEND licences_text "==== ${file} ====\n\n${text}\n\n")
+	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${file}")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/licences.txt" CONTENT "@licences_text@" @ONLY)
+farplay_embed(EMBEDDED_SOURCES licences_txt "${CMAKE_CURRENT_BINARY_DIR}/licences.txt")
+
 # Phones have no certificate file OpenSSL could read, so the app carries Mozilla's list
 if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
 	set(FARPLAY_EMBED_CA_BUNDLE_DEFAULT ON)

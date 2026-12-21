@@ -3,6 +3,7 @@
 #include "log.h"
 #include "main_queue.h"
 #include "mkv_writer.h"
+#include "video_decoder.h"
 
 #include <SDL3/SDL.h>
 
@@ -15,8 +16,9 @@ namespace fp {
 namespace {
 
 // While nothing else makes the console send one: how often a full picture is asked for,
-// so that what is kept in memory always has a place a file can start at
-constexpr int64_t kReplayKeyframeIntervalMs = 10000;
+// so that what is kept in memory always has a place a file can start at, and a recording
+// has places to jump to
+constexpr int64_t kKeyframeIntervalMs = 10000;
 // While a recording waits for its first full picture
 constexpr uint64_t kKeyframeRetryMs = 1000;
 constexpr uint64_t kKeyframeRequestGapMs = 2500;
@@ -160,16 +162,23 @@ void StreamRecorder::on_video(const uint8_t *data, size_t size, int frames_lost)
 	bool hevc = config_.hevc;
 	bool key = false;
 	bool picture = false;
+	bool has_sets = false;
 	for(const auto &[nal, len] : split_annexb(data, size))
 	{
 		int type = hevc ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
 		if(hevc ? (type >= 32 && type <= 34) : (type == 7 || type == 8))
+		{
 			sets_[type].assign(nal, nal + len);
+			has_sets = true;
+		}
 		else if(hevc ? type < 32 : (type >= 1 && type <= 5))
 			picture = true;
 		if(hevc ? (type >= 16 && type <= 23) : type == 5)
 			key = true;
 	}
+	// Some full pictures don't carry the label
+	if(picture && !key)
+		key = VideoDecoder::is_keyframe(data, size, hevc);
 	if(!picture)
 		return; // the parameter sets by themselves
 	double step = 1000.0 / config_.fps * (1 + std::max(0, frames_lost));
@@ -185,11 +194,16 @@ void StreamRecorder::on_video(const uint8_t *data, size_t size, int frames_lost)
 	packet->video = true;
 	packet->key = key;
 	packet->time_ms = (int64_t)video_time_;
-	packet->data.assign(data, data + size);
+	// The console may change the size of its picture during a stream. It sends the new
+	// parameter sets ahead, by themselves. Every full picture carries the ones it was made
+	// with, so that a file with such a change in it can be decoded from any of them.
+	if(key && !has_sets)
+		packet->data = parameter_sets_locked();
+	packet->data.insert(packet->data.end(), data, data + size);
 	if(keep)
 	{
 		replay_.push_back(packet);
-		replay_bytes_ += size;
+		replay_bytes_ += packet->data.size();
 		trim_replay_locked();
 	}
 	if(record)
@@ -227,7 +241,7 @@ void StreamRecorder::on_audio(const uint8_t *data, size_t size)
 	if(keep)
 	{
 		replay_.push_back(packet);
-		replay_bytes_ += size;
+		replay_bytes_ += packet->data.size();
 	}
 	if(record && packet->time_ms >= record_origin_ms_)
 	{
@@ -243,21 +257,22 @@ bool StreamRecorder::wants_keyframe(uint64_t now_ms)
 	bool due = false;
 	if(waiting)
 		due = now_ms - last_request_ms_ >= kKeyframeRetryMs;
-	else if(replay_seconds_ > 0)
+	else if(replay_seconds_ > 0 || recording_)
 	{
-		int64_t since_key = last_key_ms_ < 0 ? kReplayKeyframeIntervalMs : clock_ms() - last_key_ms_;
-		due = since_key >= kReplayKeyframeIntervalMs && now_ms - last_request_ms_ >= kKeyframeRequestGapMs;
+		int64_t since_key = last_key_ms_ < 0 ? kKeyframeIntervalMs : clock_ms() - last_key_ms_;
+		due = since_key >= kKeyframeIntervalMs && now_ms - last_request_ms_ >= kKeyframeRequestGapMs;
 	}
 	if(due)
 		last_request_ms_ = now_ms;
 	return due;
 }
 
-void StreamRecorder::finish(const std::string &path, bool ok, bool replay, double seconds)
+void StreamRecorder::finish(const std::string &path, bool ok, bool partial, bool replay, double seconds)
 {
 	Finished f;
 	f.path = path;
 	f.ok = ok;
+	f.partial = !ok && partial;
 	f.replay = replay;
 	f.seconds = seconds;
 	{
@@ -377,7 +392,8 @@ void StreamRecorder::record_thread_main()
 		SDL_RemovePath(path.c_str());
 		ok = false;
 	}
-	finish(path, ok, false, (double)recorded_ms_.load() / 1000.0);
+	double seconds = (double)recorded_ms_.load() / 1000.0;
+	finish(path, ok, wrote_anything && seconds >= 1, false, seconds);
 }
 
 void StreamRecorder::finish_all()
@@ -463,7 +479,7 @@ bool StreamRecorder::save_replay(const std::string &path, std::string &error)
 		ok = writer->close() && ok;
 		double seconds = (double)(packets.back()->time_ms - origin) / 1000.0;
 		replay_busy_ = false;
-		finish(path, ok, true, seconds);
+		finish(path, ok, false, true, seconds);
 	});
 	return true;
 }

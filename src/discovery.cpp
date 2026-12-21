@@ -13,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <system_error>
 #include <thread>
 
 #ifdef _WIN32
@@ -133,7 +134,10 @@ DiscoveredHost convert_host(const ChiakiDiscoveryHost *h, bool manual, const std
 	DiscoveredHost o;
 	o.state = h->state;
 	o.ps5 = chiaki_discovery_host_is_ps5((ChiakiDiscoveryHost *)h);
-	o.target = chiaki_discovery_host_system_version_target((ChiakiDiscoveryHost *)h);
+	// The core reads the version without looking whether there is one. Anything on the
+	// network can answer, and not all that does is a console.
+	o.target = h->system_version ? chiaki_discovery_host_system_version_target((ChiakiDiscoveryHost *)h)
+		: o.ps5 ? CHIAKI_TARGET_PS5_UNKNOWN : CHIAKI_TARGET_PS4_UNKNOWN;
 	o.request_port = h->host_request_port;
 	auto str = [](const char *s) { return s ? std::string(s) : std::string(); };
 	o.addr = str(h->host_addr);
@@ -152,19 +156,62 @@ DiscoveredHost convert_host(const ChiakiDiscoveryHost *h, bool manual, const std
 	}
 	o.manual = manual;
 	o.manual_host = manual_host;
+	// The core has no room for the sender's address when that is an IPv6 one
+	if(manual && manual_host.find(':') != std::string::npos)
+		o.addr = manual_host;
 	return o;
+}
+
+// Looking up a name can take many seconds when nobody answers, and can't be interrupted
+bool needs_lookup(const std::string &host)
+{
+	uint8_t address[sizeof(struct in6_addr)];
+	return inet_pton(AF_INET, host.c_str(), address) != 1 && host.find(':') == std::string::npos;
 }
 
 } // namespace
 
+// What a service's thread needs from the Discovery it belongs to. It outlives it when the
+// thread is still looking up a name.
+struct Discovery::Shared
+{
+	std::mutex mutex; // guards the hosts stored in the services
+	ChangedCallback changed;
+	std::mutex changed_mutex;
+
+	void notify()
+	{
+		std::lock_guard<std::mutex> lock(changed_mutex);
+		if(changed)
+			changed();
+	}
+};
+
 struct Discovery::Service
 {
-	Discovery *owner = nullptr;
+	std::shared_ptr<Shared> shared;
 	bool manual = false;
 	bool running = false;
 	std::string manual_host;
 	ChiakiDiscoveryService service{};
-	std::vector<DiscoveredHost> hosts; // guarded by owner->mutex_
+	std::vector<DiscoveredHost> hosts; // guarded by shared->mutex
+
+	// Ending a service waits for its thread. While that is looking up a name, this happens
+	// in the background instead of holding up the whole app.
+	static void end(std::unique_ptr<Service> service)
+	{
+		if(!service || !service->manual || !needs_lookup(service->manual_host))
+			return;
+		Service *raw = service.release();
+		try
+		{
+			std::thread([raw] { delete raw; }).detach();
+		}
+		catch(const std::system_error &)
+		{
+			delete raw;
+		}
+	}
 
 	~Service()
 	{
@@ -198,7 +245,7 @@ struct Discovery::Scan
 	bool stop = false;                // guarded by wait_mutex
 	std::atomic<int> sweeps_left{0};
 	std::atomic<int> tick{0};
-	std::vector<Entry> entries;       // guarded by owner->mutex_
+	std::vector<Entry> entries;       // guarded by owner->shared_->mutex
 
 	~Scan()
 	{
@@ -224,7 +271,7 @@ struct Discovery::Scan
 			return;
 		bool changed = false;
 		{
-			std::lock_guard<std::mutex> lock(scan->owner->mutex_);
+			std::lock_guard<std::mutex> lock(scan->owner->shared_->mutex);
 			auto it = std::find_if(scan->entries.begin(), scan->entries.end(), [&](const Entry &e) { return e.address == address; });
 			if(it == scan->entries.end())
 			{
@@ -238,8 +285,8 @@ struct Discovery::Scan
 				it->last_tick = scan->tick.load();
 			}
 		}
-		if(changed && scan->owner->changed_)
-			scan->owner->changed_();
+		if(changed)
+			scan->owner->shared_->notify();
 	}
 
 	void send_to(uint32_t address)
@@ -274,7 +321,7 @@ struct Discovery::Scan
 			std::vector<uint32_t> targets;
 			bool dropped = false;
 			{
-				std::lock_guard<std::mutex> lock(owner->mutex_);
+				std::lock_guard<std::mutex> lock(owner->shared_->mutex);
 				size_t before = entries.size();
 				entries.erase(std::remove_if(entries.begin(), entries.end(),
 					[now](const Entry &e) { return now - e.last_tick > kDropTicks; }), entries.end());
@@ -282,8 +329,8 @@ struct Discovery::Scan
 				for(const auto &e : entries)
 					targets.push_back(e.address);
 			}
-			if(dropped && owner->changed_)
-				owner->changed_();
+			if(dropped)
+				owner->shared_->notify();
 
 			bool sweep = sweeps_left > 0 && (now - 1) % kTicksPerSweep == 0;
 			if(sweep)
@@ -349,7 +396,10 @@ std::vector<uint32_t> subnet_host_addresses(uint32_t own_address, uint32_t netma
 	return out;
 }
 
-Discovery::Discovery(ChangedCallback changed) : changed_(std::move(changed)) {}
+Discovery::Discovery(ChangedCallback changed) : shared_(std::make_shared<Shared>())
+{
+	shared_->changed = std::move(changed);
+}
 
 void Discovery::scan_network(int sweeps)
 {
@@ -383,6 +433,9 @@ bool Discovery::scanning() const
 Discovery::~Discovery()
 {
 	set_active(false);
+	// A service that is still ending has nobody to tell any more
+	std::lock_guard<std::mutex> lock(shared_->changed_mutex);
+	shared_->changed = nullptr;
 }
 
 void Discovery::hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user)
@@ -393,17 +446,16 @@ void Discovery::hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *u
 	for(size_t i = 0; i < hosts_count; i++)
 		list.push_back(convert_host(hosts + i, service->manual, service->manual_host));
 	{
-		std::lock_guard<std::mutex> lock(service->owner->mutex_);
+		std::lock_guard<std::mutex> lock(service->shared->mutex);
 		service->hosts = std::move(list);
 	}
-	if(service->owner->changed_)
-		service->owner->changed_();
+	service->shared->notify();
 }
 
 std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service(bool ipv6)
 {
 	auto service = std::make_unique<Service>();
-	service->owner = this;
+	service->shared = shared_;
 
 	ChiakiDiscoveryServiceOptions options = {};
 	options.ping_ms = kPingMs;
@@ -464,7 +516,7 @@ std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service(bool ipv6)
 std::unique_ptr<Discovery::Service> Discovery::make_manual_service(const std::string &host)
 {
 	auto service = std::make_unique<Service>();
-	service->owner = this;
+	service->shared = shared_;
 	service->manual = true;
 	service->manual_host = host;
 
@@ -514,9 +566,11 @@ void Discovery::set_active(bool active)
 	}
 	else
 	{
-		// Stopping a service joins its thread, whose callback takes mutex_, so never hold it here
+		// Stopping a service joins its thread, whose callback takes the mutex, so never hold it here
 		service_v4_.reset();
 		service_v6_.reset();
+		for(auto &s : manual_services_)
+			Service::end(std::move(s));
 		manual_services_.clear();
 		scan_.reset();
 	}
@@ -546,8 +600,10 @@ void Discovery::rebuild_manual_services()
 	{
 		if(std::find(manual_hosts_.begin(), manual_hosts_.end(), s->manual_host) != manual_hosts_.end())
 			keep.push_back(std::move(s));
+		else
+			Service::end(std::move(s));
 	}
-	manual_services_.clear(); // joins the dropped ones
+	manual_services_.clear();
 	manual_services_ = std::move(keep);
 	for(const auto &host : manual_hosts_)
 	{
@@ -563,7 +619,7 @@ void Discovery::rebuild_manual_services()
 std::vector<DiscoveredHost> Discovery::hosts()
 {
 	std::vector<DiscoveredHost> out;
-	std::lock_guard<std::mutex> lock(mutex_);
+	std::lock_guard<std::mutex> lock(shared_->mutex);
 	auto add = [&out](const DiscoveredHost &h) {
 		for(auto &existing : out)
 		{
@@ -657,6 +713,7 @@ struct HostProbe::Impl
 	int count = 0;
 	int interval_ms = 100;
 	Callback callback;
+	std::mutex callback_mutex; // held while it runs, so that it can be taken away
 
 	ChiakiDiscovery discovery{};
 	ChiakiDiscoveryThread thread{};
@@ -726,8 +783,14 @@ struct HostProbe::Impl
 			result.finished = true;
 			copy = result;
 		}
+		report(copy);
+	}
+
+	void report(const ProbeResult &r)
+	{
+		std::lock_guard<std::mutex> lock(callback_mutex);
 		if(callback)
-			callback(copy);
+			callback(r);
 	}
 
 	void run()
@@ -781,8 +844,7 @@ struct HostProbe::Impl
 				awaiting = false;
 				copy = result;
 				lock.unlock();
-				if(callback)
-					callback(copy);
+				report(copy);
 				lock.lock();
 				// The rest of the interval, counted from the question
 				cv.wait_until(lock, asked + std::chrono::milliseconds(interval_ms), [this] { return stop; });
@@ -818,7 +880,26 @@ HostProbe::HostProbe(const std::string &address, int count, int interval_ms, Cal
 	impl_->sender = std::thread([raw] { raw->run(); });
 }
 
-HostProbe::~HostProbe() = default;
+HostProbe::~HostProbe()
+{
+	if(!needs_lookup(impl_->address))
+		return;
+	// The thread may be stuck looking up the name: it ends in the background, and has
+	// nobody to report to from here on
+	{
+		std::lock_guard<std::mutex> lock(impl_->callback_mutex);
+		impl_->callback = nullptr;
+	}
+	Impl *raw = impl_.release();
+	try
+	{
+		std::thread([raw] { delete raw; }).detach();
+	}
+	catch(const std::system_error &)
+	{
+		delete raw;
+	}
+}
 
 ProbeResult HostProbe::result()
 {

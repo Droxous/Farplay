@@ -659,3 +659,40 @@ TEST(report_is_shortened_for_passing_on)
 	CHECK_EQ(shorten_report(text, 500), text);
 	CHECK_EQ(shorten_report("hello\nthere\n", 1), std::string("hello\nthere\n"));
 }
+
+TEST(report_counts_pictures_by_the_consoles_numbering)
+{
+	// Every second a picture is lost and three more are useless until a fresh one comes.
+	// The core only counts the first as lost; the console did send all sixty.
+	StreamReport report;
+	StreamReport::Setup setup;
+	setup.fps = 60;
+	report.begin(setup, 1000000000ull);
+	int missing = 0;
+	uint64_t gone = 0;
+	for(int i = 0; i < 60 * 60; i++)
+	{
+		uint64_t now = 1000000000ull + (uint64_t)((i + 0.5) * 1e9 / 60.0);
+		if(i % 60 >= 30 && i % 60 < 34)
+		{
+			missing++;
+			gone++;
+			continue;
+		}
+		report.arrived(now, 40000, missing);
+		missing = 0;
+		if(i % 60 == 59)
+		{
+			StreamReport::Reading r;
+			r.lost_total = (uint64_t)(i / 60 + 1);
+			report.reading(r, now);
+		}
+	}
+	report.end(61000000000ull);
+	StreamReport::Summary s = report.summary();
+	CHECK_EQ(s.lost, (uint64_t)60);
+	CHECK_EQ(s.missing, (int64_t)gone);
+	CHECK_NEAR(s.sent_per_second, 60.0, 0.05);
+	CHECK(!mentions(s, "sent fewer pictures"));
+	CHECK(report.text().find("by the console's own numbering: 240 (") != std::string::npos);
+}

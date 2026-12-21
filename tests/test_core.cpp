@@ -325,6 +325,96 @@ TEST(settings_file_round_trip)
 	CHECK(!missing.load(path));
 }
 
+namespace {
+
+bool write_text(const std::string &path, const std::string &text)
+{
+	return SDL_SaveFile(path.c_str(), text.data(), text.size());
+}
+
+} // namespace
+
+TEST(settings_recover_from_a_damaged_file)
+{
+	const std::string path = pref_path() + "farplay-test-recover.json";
+	const std::string others[] = {".tmp", ".bak", ".damaged", ".old"};
+	auto clean = [&] {
+		SDL_RemovePath(path.c_str());
+		for(const std::string &other : others)
+			SDL_RemovePath((path + other).c_str());
+	};
+	clean();
+	using Result = Settings::LoadResult;
+	{
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Missing);
+		s.volume = 41;
+		s.registered_hosts.push_back(sample_host());
+		CHECK(s.save(path));
+		CHECK(!SDL_GetPathInfo((path + ".tmp").c_str(), nullptr));
+	}
+	{
+		// A start with a good file keeps a copy of it
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Loaded);
+		CHECK_EQ(s.volume, 41);
+	}
+	// Half a file, as a power cut can leave it: the copy is used, the damaged one kept
+	CHECK(write_text(path, "{ \"volume\": 7, \"regis"));
+	{
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Recovered);
+		CHECK_EQ(s.volume, 41);
+		CHECK_EQ(s.registered_hosts.size(), (size_t)1);
+		CHECK(SDL_GetPathInfo((path + ".damaged").c_str(), nullptr));
+		// A second start before anything was saved is not a "first start"
+		CHECK(s.save(path));
+	}
+	// A save that was written but never got to its place is newer than the copy
+	{
+		Settings newer;
+		newer.volume = 55;
+		CHECK(newer.save(path + ".tmp"));
+		CHECK(write_text(path, std::string(100, '\0')));
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Recovered);
+		CHECK_EQ(s.volume, 55);
+	}
+	clean();
+	CHECK(write_text(path, "not json"));
+	{
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Damaged);
+		CHECK(s.registered_hosts.empty());
+	}
+	clean();
+	// A folder in its place can't be read: nothing may be written over it
+	CHECK(SDL_CreateDirectory(path.c_str()));
+	{
+		Settings s;
+		CHECK(s.load_or_recover(path) == Result::Locked);
+	}
+	SDL_RemovePath(path.c_str());
+	// Nowhere to write to: an error, and nothing left behind
+	Settings s;
+	CHECK(!s.save(pref_path() + "no-such-folder/x/settings.json"));
+}
+
+TEST(settings_survive_text_that_is_not_text)
+{
+	// A console's name comes from the network
+	Settings s;
+	s.volume = 12;
+	RegisteredHost host = sample_host();
+	host.nickname = "PS5 \xff\xfe\xc3";
+	s.registered_hosts.push_back(host);
+	std::string text = s.to_json();
+	Settings r;
+	CHECK(r.from_json(text));
+	CHECK_EQ(r.volume, 12);
+	CHECK_EQ(r.registered_hosts.size(), (size_t)1);
+}
+
 TEST(video_profiles)
 {
 	VideoSettings v;
@@ -714,6 +804,70 @@ TEST(keyboard_events)
 	CHECK_EQ(kb.state().buttons, (uint32_t)0);
 }
 
+TEST(keyboard_keys_that_overlap)
+{
+	KeyboardInput kb;
+	std::map<int, PadInput> map;
+	map[SDL_SCANCODE_A] = PadInput::LeftStickLeft;
+	map[SDL_SCANCODE_D] = PadInput::LeftStickRight;
+	map[SDL_SCANCODE_SPACE] = PadInput::Cross;
+	map[SDL_SCANCODE_RETURN] = PadInput::Cross;
+	kb.set_key_map(map);
+	SDL_FRect video{0, 0, 1280, 720};
+	auto key = [&](SDL_Scancode code, bool down) {
+		SDL_Event e{};
+		e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+		e.key.scancode = code;
+		e.key.down = down;
+		return kb.handle_event(e, video);
+	};
+	// Running left, tapping right, still running left
+	key(SDL_SCANCODE_A, true);
+	CHECK(kb.state().left_x < -30000);
+	key(SDL_SCANCODE_D, true);
+	CHECK(kb.state().left_x > 30000);
+	key(SDL_SCANCODE_D, false);
+	CHECK(kb.state().left_x < -30000);
+	key(SDL_SCANCODE_A, false);
+	CHECK_EQ(kb.state().left_x, (int16_t)0);
+
+	// Two keys for one button: it is held until both are let go
+	key(SDL_SCANCODE_SPACE, true);
+	key(SDL_SCANCODE_RETURN, true);
+	key(SDL_SCANCODE_SPACE, false);
+	CHECK_EQ(kb.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_CROSS);
+	key(SDL_SCANCODE_RETURN, false);
+	CHECK_EQ(kb.state().buttons, (uint32_t)0);
+
+	// The assignment changes while a key is held, as a profile does it
+	key(SDL_SCANCODE_SPACE, true);
+	std::map<int, PadInput> other = map;
+	other[SDL_SCANCODE_SPACE] = PadInput::Circle;
+	kb.set_key_map(other);
+	CHECK_EQ(kb.state().buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_MOON);
+	other.erase(SDL_SCANCODE_SPACE);
+	kb.set_key_map(other);
+	CHECK_EQ(kb.state().buttons, (uint32_t)0);
+	CHECK(!key(SDL_SCANCODE_SPACE, false));
+
+	// A key and a mouse button for the same trigger
+	other[SDL_SCANCODE_E] = PadInput::R2;
+	kb.set_key_map(other);
+	kb.set_mouse_mode(MouseMode::Camera);
+	SDL_Event click{};
+	click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+	click.button.button = SDL_BUTTON_LEFT;
+	click.button.down = true;
+	key(SDL_SCANCODE_E, true);
+	kb.handle_event(click, video);
+	click.type = SDL_EVENT_MOUSE_BUTTON_UP;
+	click.button.down = false;
+	kb.handle_event(click, video);
+	CHECK_EQ((int)kb.state().r2_state, 0xff);
+	key(SDL_SCANCODE_E, false);
+	CHECK_EQ((int)kb.state().r2_state, 0);
+}
+
 TEST(mouse_to_stick)
 {
 	float x = 1, y = 1;
@@ -951,6 +1105,21 @@ TEST(device_motion_remap)
 	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE, upright_landscape, out);
 	CHECK_NEAR(out[1], 0, 1e-6);
 	CHECK_NEAR(std::fabs(out[2]), 1, 1e-6);
+
+	// Some tablets are naturally held sideways, and their sensors count from there: held
+	// that way, up is their y axis. The game has to see the same as from a phone.
+	const float upright_tablet[3] = {0, 1, 0};
+	float phone[3], tablet[3];
+	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE, upright_landscape, phone);
+	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE, upright_tablet, tablet, SDL_ORIENTATION_LANDSCAPE);
+	for(int i = 0; i < 3; i++)
+		CHECK_NEAR(tablet[i], phone[i], 1e-6);
+	// The same the other way round (half a turn)
+	const float phone_flipped[3] = {-1, 0, 0}, tablet_flipped[3] = {0, -1, 0};
+	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE_FLIPPED, phone_flipped, phone);
+	DeviceMotion::remap(SDL_ORIENTATION_LANDSCAPE_FLIPPED, tablet_flipped, tablet, SDL_ORIENTATION_LANDSCAPE);
+	for(int i = 0; i < 3; i++)
+		CHECK_NEAR(tablet[i], phone[i], 1e-6);
 }
 
 TEST(pad_map_resolution)
@@ -1024,7 +1193,21 @@ struct VirtualPad
 	SDL_Joystick *joystick = nullptr;
 	bool ok = false;
 
-	VirtualPad()
+	// The reports a DualSense was sent, oldest first
+	std::vector<DualSenseEffects> effects;
+
+	static bool SDLCALL on_effect(void *user, const void *data, int size)
+	{
+		if(size == (int)sizeof(DualSenseEffects))
+		{
+			DualSenseEffects e;
+			std::memcpy(&e, data, sizeof(e));
+			((VirtualPad *)user)->effects.push_back(e);
+		}
+		return true;
+	}
+
+	explicit VirtualPad(bool dualsense = false)
 	{
 		if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
 			return;
@@ -1034,6 +1217,13 @@ struct VirtualPad
 		desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
 		desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
 		desc.name = "Farplay test controller";
+		if(dualsense)
+		{
+			desc.vendor_id = 0x054c;
+			desc.product_id = 0x0ce6;
+			desc.userdata = this;
+			desc.SendEffect = on_effect;
+		}
 		id = SDL_AttachVirtualJoystick(&desc);
 		if(!id)
 			return;
@@ -1047,6 +1237,15 @@ struct VirtualPad
 		if(id)
 			SDL_DetachVirtualJoystick(id);
 		SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+	}
+	// Pulls the plug, and lets the controllers hear about it
+	void unplug(Gamepads &pads)
+	{
+		SDL_CloseJoystick(joystick);
+		joystick = nullptr;
+		SDL_DetachVirtualJoystick(id);
+		id = 0;
+		pump(pads);
 	}
 	// Hands everything that happened to the controllers on
 	void pump(Gamepads &pads)
@@ -1073,6 +1272,89 @@ struct VirtualPad
 		axis(pads, a, (Sint16)(-32768.0f + pull * 65535.0f));
 	}
 };
+
+TEST(trigger_resistance_follows_the_settings)
+{
+	// Background events: the tests have no window the controller could belong to
+	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+	Gamepads pads;
+	auto pad = std::make_unique<VirtualPad>(true);
+	CHECK(pad->ok);
+	if(!pad->ok)
+		return;
+	pad->pump(pads);
+	CHECK(pads.has_dualsense());
+	pads.set_streaming(true);
+	const uint8_t left[10] = {1, 2, 3}, right[10] = {9, 8, 7};
+	auto last_triggers = [&](int &l, int &r) {
+		l = r = -1;
+		for(const DualSenseEffects &e : pad->effects)
+			if(e.enable_bits1 & 0x0c)
+			{
+				l = e.left_trigger_effect[0];
+				r = e.right_trigger_effect[0];
+			}
+	};
+	int l, r;
+	pads.set_trigger_effects(0x21, left, 0x25, right);
+	last_triggers(l, r);
+	CHECK_EQ(l, 0x21);
+	CHECK_EQ(r, 0x25);
+
+	// Turned off in the settings: the triggers go slack at once, and stay that way
+	Gamepads::Options options;
+	options.adaptive_triggers = false;
+	pads.set_options(options);
+	last_triggers(l, r);
+	CHECK_EQ(l, 0x05);
+	CHECK_EQ(r, 0x05);
+	size_t sent = pad->effects.size();
+	pads.set_trigger_effects(0x26, left, 0x26, right);
+	CHECK_EQ(pad->effects.size(), sent);
+	// Back on: what the game wants by now
+	options.adaptive_triggers = true;
+	pads.set_options(options);
+	last_triggers(l, r);
+	CHECK_EQ(l, 0x26);
+	// Something else changed: nothing is sent
+	sent = pad->effects.size();
+	options.stick_deadzone = 10;
+	pads.set_options(options);
+	CHECK_EQ(pad->effects.size(), sent);
+
+	// The same for the console's own setting
+	pads.set_console_triggers(false);
+	last_triggers(l, r);
+	CHECK_EQ(l, 0x05);
+	pads.set_console_triggers(true);
+	last_triggers(l, r);
+	CHECK_EQ(l, 0x26);
+
+	// A controller that was gone for a moment gets it all back
+	pads.set_mic_led(true);
+	pad->unplug(pads);
+	CHECK_EQ(pads.count(), 0);
+	{
+		VirtualPad again(true);
+		CHECK(again.ok);
+		again.pump(pads);
+		CHECK_EQ(pads.count(), 1);
+		bool triggers = false, light = false;
+		for(const DualSenseEffects &e : again.effects)
+		{
+			triggers = triggers || ((e.enable_bits1 & 0x0c) && e.left_trigger_effect[0] == 0x26 && e.right_trigger_effect[1] == 9);
+			light = light || ((e.enable_bits2 & 0x01) && e.mic_light_mode == 1);
+		}
+		CHECK(triggers);
+		CHECK(light);
+		// After the stream nothing of it is left
+		pads.set_streaming(false);
+		again.effects.clear();
+		pads.set_streaming(true);
+		CHECK(again.effects.empty());
+		pads.set_streaming(false);
+	}
+}
 
 TEST(gamepad_remapping)
 {

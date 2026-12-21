@@ -75,6 +75,9 @@ class StreamReport
 		{
 			double seconds = 0;
 			uint64_t arrived = 0, shown = 0, lost = 0, replaced = 0, skipped = 0, decode_errors = 0;
+			// Pictures the console sent that never reached the decoder, by its own numbering:
+			// lost, or useless until a fresh one came after a loss. -1 = not known.
+			int64_t missing = -1;
 			// Milliseconds: typical (half are below), 95 % and 99 % are below, the worst
 			struct Spread
 			{
@@ -94,7 +97,7 @@ class StreamReport
 			// "Unstable connection"), and when the first of them were
 			uint64_t dropouts = 0;
 			std::string dropout_times;
-			// Pictures the console sent each second (arrived or lost), over the seconds
+			// Pictures the console sent each second (arrived or missing), over the seconds
 			// in which it was sending at all. 0 when there were too few of those.
 			double sent_per_second = 0;
 			// Times no picture came for more than a second, how many of those while the sound
@@ -112,7 +115,9 @@ class StreamReport
 
 		void begin(const Setup &setup, uint64_t now_ns);
 		void set_device(const Device &device);
-		void arrived(uint64_t now_ns, size_t bytes);
+		// missing: how many pictures the console numbered between the last one that got here
+		// and this one, -1 = not known
+		void arrived(uint64_t now_ns, size_t bytes, int missing = -1);
 		void shown(const Picture &picture);
 		void reading(const Reading &reading, uint64_t now_ns);
 		// Something worth knowing when it happened ("asked for a keyframe")
@@ -142,7 +147,7 @@ class StreamReport
 		struct Row
 		{
 			uint32_t arrived = 0, shown = 0, bytes = 0;
-			uint32_t lost = 0, replaced = 0, skipped = 0, errors = 0;
+			uint32_t lost = 0, missing = 0, replaced = 0, skipped = 0, errors = 0;
 			float gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
 			float ping = 0, loss = 0;
 			int audio_ms = -1;
@@ -164,7 +169,8 @@ class StreamReport
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
 		Histogram gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;
-		uint64_t arrived_ = 0, shown_ = 0, bytes_ = 0;
+		uint64_t arrived_ = 0, shown_ = 0, bytes_ = 0, missing_ = 0;
+		bool numbered_ = false; // missing_ is known
 		Reading last_reading_;
 		bool has_reading_ = false;
 		double ping_sum_ = 0, ping_worst_ = 0, loss_sum_ = 0, loss_worst_ = 0;

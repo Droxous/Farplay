@@ -21,7 +21,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - On-screen controls for touch screens that you can arrange yourself: move, resize or hide every button; the phone's own motion sensors can stand in for the controller's
 - Microphone for voice chat
 - Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
-- Reconnects by itself when the connection drops for a moment, and shows a small sign when the network can't keep up
+- Reconnects by itself when the connection drops for a moment (a recording goes on in a new file), and shows a small sign when the network can't keep up
 - Screenshots of the game as PNG files, and a warning when the controller's battery runs low
 - Can connect to your console as soon as the app starts
 - Recording and instant replay on computers: record the stream, or save the last 15, 30 or 60 seconds after something worth keeping has happened. The video is stored exactly as the console sent it, so it costs no quality
@@ -47,7 +47,7 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 | `Farplay-android-arm64` | Android 9 or newer (phones, tablets, Android TV) |
 | `Farplay-ios` | iPhone and iPad, iOS/iPadOS 15 or newer (unsigned, see below) |
 | `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon (only built on request, see below) |
-| `Farplay-linux-x64` | Linux, 64 bit: a plain build for Ubuntu 24.04 and an AppImage for other distributions and the Steam Deck |
+| `Farplay-linux-x64` | Linux, 64 bit: a plain build for Ubuntu 24.04 and an AppImage for other recent distributions and the Steam Deck |
 
 GitHub hands out every artifact as a zip file (you have to be signed in to GitHub to download it): unpack it first to get at the app inside.
 
@@ -86,7 +86,7 @@ Unzip and move `Farplay.app` to Applications. The app isn't notarised: the first
 
 The artifact holds two things:
 
-- `Farplay-linux-x86_64.AppImage`: one file that brings its libraries along. Make it executable (`chmod +x`) and run it. This is the one for the **Steam Deck** and for distributions other than Ubuntu 24.04.
+- `Farplay-linux-x86_64.AppImage`: one file that brings its libraries along. Make it executable (`chmod +x`) and run it. This is the one for the **Steam Deck** and for distributions other than Ubuntu 24.04. It needs a system about as new as that (glibc 2.38 or later): Debian 12 and Ubuntu 22.04 are too old for it.
 - `Farplay-linux-x64.tar.gz`: the plain build. Unpack and run `./Farplay`. It needs FFmpeg 6 (libavcodec 60), Opus, OpenSSL 3, json-c, miniupnpc and libevent from your distribution, as on Ubuntu 24.04.
 
 **Steam Deck.** In desktop mode, copy the AppImage to the Deck, make it executable (right-click > Properties > Permissions), start it once and pair with your console. Then, in Steam, Games > "Add a Non-Steam Game to My Library" and pick the AppImage, so it can be started from gaming mode with the Deck's controls. To go straight into the stream, set the shortcut's launch options to `--connect "Name of your console"`. The AppImage is built and started by the automated build but has not been tried on a Deck yet; if it doesn't start there, please report what it prints when run from a terminal.
@@ -135,9 +135,11 @@ The mouse moves a finger on the touchpad while its left button is held; the othe
 | Ctrl+Up / Ctrl+Down | Volume |
 | Ctrl+Q | Disconnect |
 
+Closing the window during a stream does what Settings says about disconnecting. If that is to ask, the stream menu opens; closing the window again then ends Farplay.
+
 To connect as soon as Farplay starts, open a paired console's menu (the three dots on its card) and turn on "Connect when Farplay starts".
 
-**Recording and instant replay** (Windows, Linux, macOS). F10, or "Record" in the stream menu, records until you stop it. For instant replay, choose a length in Settings > Video > Recording; F9 or "Save the last ... seconds" then writes what just happened to a file. A controller button can be given either job in Settings > Controller. The files are Matroska videos (.mkv) holding the console's own video and sound, not re-encoded; VLC and mpv play them everywhere, Windows' own player needs its HEVC extension for H.265 streams. Two things to know: a recording starts at the next complete picture, which Farplay asks the console for, so the first moment after pressing the key may be missing; and with instant replay on, Farplay asks for such a picture every ten seconds, which can cost a little quality on a slow connection.
+**Recording and instant replay** (Windows, Linux, macOS). F10, or "Record" in the stream menu, records until you stop it. For instant replay, choose a length in Settings > Video > Recording; F9 or "Save the last ... seconds" then writes what just happened to a file. A controller button can be given either job in Settings > Controller. The files are Matroska videos (.mkv) holding the console's own video and sound, not re-encoded; VLC and mpv play them everywhere, Windows' own player needs its HEVC extension for H.265 streams. Two things to know: a recording starts at the next complete picture, which Farplay asks the console for, so the first moment after pressing the key may be missing; and while recording or with instant replay on, Farplay asks for such a picture every ten seconds (players can only jump to those), which can cost a little quality on a slow connection.
 
 **Profiles.** Settings > Profiles holds extra sets of controls. Make one while the console is running a game and it is tied to that game: at home, where the console says what it is running, Farplay switches to it when the game starts and back to the standard controls afterwards. Over the internet, or for profiles not tied to a game, pick the profile in the stream menu. Picture and sound settings are shared by all profiles.
 
@@ -216,6 +218,6 @@ Useful when working on the interface: `Farplay --demo home` (also `settings`, `p
 
 ## Licence
 
-Farplay is free software under the GNU Affero General Public License, version 3, with the same OpenSSL linking exception as chiaki-ng; see [LICENSE](LICENSE). The libraries and assets it uses and their licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Farplay is free software under the GNU Affero General Public License, version 3, with the same OpenSSL linking exception as chiaki-ng; see [LICENSE](LICENSE). The libraries and assets it uses and their licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the app shows the full texts under Settings > General > About Farplay > Licences.
 
 "PlayStation", "PS5", "PS4", "DualSense" and "DUALSHOCK" are trademarks of Sony Interactive Entertainment Inc.

@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 
 #include <map>
+#include <vector>
 
 namespace fp {
 
@@ -19,7 +20,8 @@ class KeyboardInput
 	public:
 		KeyboardInput() { reset(); }
 
-		void set_key_map(const std::map<int, PadInput> &map) { key_map_ = map; }
+		// Keys that are held right now follow the new assignment
+		void set_key_map(const std::map<int, PadInput> &map);
 		void set_mouse_mode(MouseMode mode);
 		void set_mouse_sensitivity(int percent) { mouse_sensitivity_ = percent; }
 		void set_ps5_touchpad(bool ps5) { ps5_touchpad_ = ps5; }
@@ -38,7 +40,12 @@ class KeyboardInput
 		static void mouse_to_stick(float dx, float dy, float dt_ms, int sensitivity_percent, float &x, float &y);
 
 	private:
+		// Works out buttons, triggers and sticks from the keys and mouse buttons that are held
+		void rebuild();
+
 		std::map<int, PadInput> key_map_;
+		std::vector<int> held_keys_;     // scancodes, in the order they were pressed
+		uint32_t held_mouse_ = 0;        // one bit per SDL mouse button
 		ChiakiControllerState state_;
 		MouseMode mouse_mode_ = MouseMode::Touchpad;
 		int mouse_sensitivity_ = 100;
@@ -63,8 +70,11 @@ class DeviceMotion
 		bool active() const { return motion_.active(); }
 		void recenter() { motion_.recenter(state_); }
 
-		// Sensor axes of a hand-held device -> controller axes, for the given screen orientation
-		static void remap(SDL_DisplayOrientation orientation, const float in[3], float out[3]);
+		// Sensor axes of a hand-held device -> controller axes, for the given screen orientation.
+		// The sensors' axes belong to the way the device is naturally held, which is upright
+		// for phones and sideways for some tablets.
+		static void remap(SDL_DisplayOrientation orientation, const float in[3], float out[3],
+			SDL_DisplayOrientation natural = SDL_ORIENTATION_PORTRAIT);
 
 	private:
 		void close();

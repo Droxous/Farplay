@@ -44,7 +44,9 @@ std::string describe_failure(const HttpResponse &response)
 	json j = json::parse(response.body, nullptr, false);
 	if(j.is_object())
 	{
-		std::string description = j.value("error_description", std::string());
+		std::string description;
+		if(j.contains("error_description") && j["error_description"].is_string())
+			description = j["error_description"].get<std::string>();
 		if(description.empty() && j.contains("error") && j["error"].is_string())
 			description = j["error"].get<std::string>();
 		if(!description.empty())
