@@ -464,10 +464,14 @@ StreamReport::Summary StreamReport::summary_locked() const
 	uint64_t not_shown = s.replaced + s.skipped;
 	if((double)not_shown > 0.01 * (double)s.arrived)
 	{
-		s.trouble = true;
-		s.findings.push_back(fmt("%llu pictures (%.1f %%) were ready but never shown, because a newer one was there first. "
-			"This device or its display is not keeping up with %d pictures a second.",
-			(unsigned long long)not_shown, 100.0 * (double)not_shown / (double)s.arrived, setup_.fps));
+		// Pictures that come late come several at once, and the display takes them one by one
+		const bool bunched = s.gap.p95 > 1.6 * frame_ms;
+		s.trouble = s.trouble || !bunched;
+		std::string text = fmt("%llu pictures (%.1f %%) were ready but never shown, because a newer one was there first. ",
+			(unsigned long long)not_shown, 100.0 * (double)not_shown / (double)s.arrived);
+		text += bunched ? std::string("They arrived several at once after a hold-up on the way; showing only the newest keeps the delay short.")
+			: fmt("This device or its display is not keeping up with %d pictures a second.", setup_.fps);
+		s.findings.push_back(text);
 	}
 	else if(s.skipped)
 		s.findings.push_back(fmt("%s a picture was left out on purpose, to keep the delay short.", Times(s.skipped).c_str()));

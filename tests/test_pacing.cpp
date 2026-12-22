@@ -347,6 +347,98 @@ TEST(audio_pacer_handles_blocks_arriving_in_bundles)
 	CHECK(sim.max_queue_ms < 140);
 }
 
+// The same loop, with the app waiting for its turn before it takes a picture. The app's clock
+// is a little rough, handing over takes a moment by itself, and the display's real rate isn't
+// quite the one it states.
+struct TurnRun
+{
+	double delay = 0;    // from arrival to being visible, on average
+	double blocked = 0;  // of the time, in the driver
+	int shown = 0, replaced = 0;
+};
+
+TurnRun run_turns(const std::vector<double> &arrivals, DisplaySim display, bool wait_for_turn)
+{
+	TurnRun run;
+	DisplayTurn turn;
+	turn.set_refresh_rate(60);
+	double now = 0;
+	for(size_t i = 0; i < arrivals.size(); i++)
+	{
+		now = std::max(now, arrivals[i]);
+		if(wait_for_turn)
+			now += turn.wait_ms(now) + (double)(i % 3) * 0.05;
+		while(i + 1 < arrivals.size() && arrivals[i + 1] <= now)
+		{
+			i++;
+			run.replaced++;
+		}
+		double on_screen = 0;
+		const double begin = now;
+		now = display.present(begin, on_screen) + 0.1 + (double)(i % 5) * 0.04;
+		turn.handed_over(begin, now);
+		run.blocked += now - begin;
+		run.shown++;
+		run.delay += on_screen - arrivals[i];
+	}
+	run.delay /= run.shown;
+	run.blocked /= now;
+	return run;
+}
+
+TEST(display_turn_waits_outside_of_the_driver)
+{
+	// A network that lets nothing through now and then, and then everything at once
+	std::vector<double> arrivals;
+	double last = 0;
+	for(int i = 0; i < 6000; i++)
+	{
+		double at = i * 16.68 + (double)(i * 7 % 5);
+		if(i % 40 < 3)
+			at = (double)(i - i % 40) * 16.68 + 50.0;
+		last = std::max(at, last + 0.3);
+		arrivals.push_back(last);
+	}
+	for(double hz : {59.94, 60.0, 60.05})
+	{
+		DisplaySim display;
+		display.period_ms = 1000.0 / hz;
+		const TurnRun before = run_turns(arrivals, display, false), after = run_turns(arrivals, display, true);
+		std::printf("    %.2f Hz: delay %.1f -> %.1f ms, in the driver %.0f %% -> %.0f %%, shown %d -> %d\n", hz, before.delay, after.delay, before.blocked * 100, after.blocked * 100, before.shown, after.shown);
+		CHECK(before.blocked > 0.3);
+		CHECK(after.blocked < 0.12);
+		CHECK(after.delay <= before.delay);
+		CHECK(after.shown > 0.9 * arrivals.size());
+	}
+	// Few pictures: there is always room, so nothing is held back
+	const auto slow = steady_arrivals(600, 1000.0 / 30.0, 3.0);
+	CHECK_NEAR(run_turns(slow, DisplaySim(), true).delay, run_turns(slow, DisplaySim(), false).delay, 0.3);
+	// Nor does an even stream get any worse
+	const auto even = steady_arrivals(3000, 16.68, 3.0);
+	CHECK(run_turns(even, DisplaySim(), true).delay <= run_turns(even, DisplaySim(), false).delay + 1.2);
+	CHECK(run_turns(even, DisplaySim(), true).replaced <= 6);
+}
+
+TEST(display_turn_leaves_other_displays_alone)
+{
+	// A display that always keeps the app until the refresh: waiting before would only
+	// risk missing it
+	DisplaySim display;
+	display.keeps_until_refresh = true;
+	std::vector<double> arrivals;
+	for(int i = 0; i < 2000; i++)
+		arrivals.push_back(i * 16.68 + (i % 10 == 0 ? 22.0 : (double)(i % 4)));
+	std::sort(arrivals.begin(), arrivals.end());
+	const TurnRun before = run_turns(arrivals, display, false), after = run_turns(arrivals, display, true);
+	CHECK_NEAR(after.delay, before.delay, 1.0);
+	// Handing over that takes far longer, as with a hidden window, says nothing
+	DisplayTurn turn;
+	turn.handed_over(100, 400);
+	CHECK_NEAR(turn.wait_ms(401), 0.0, 1e-9);
+	turn.reset();
+	CHECK_NEAR(turn.wait_ms(0), 0.0, 1e-9);
+}
+
 TEST(frame_pacer_display_model_stays_late_after_a_hiccup)
 {
 	// What the pacer is for: without it, one late picture leaves every later one a refresh late

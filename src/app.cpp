@@ -1250,6 +1250,7 @@ void App::start_session(const StreamSession::Params &params)
 		stream_tuning_begin();
 		report_display();
 		frame_pacer_.reset();
+		display_turn_.reset();
 		last_picture_ms_ = 0;
 		if(discovery_)
 			discovery_->set_active(false);
@@ -2307,7 +2308,7 @@ bool App::iterate()
 	if(session_ && !pending_session_delete_)
 	{
 		session_->set_input_blocked(!streaming_input());
-		new_picture = session_->update();
+		new_picture = session_->update(picture_wait_ms() <= 0);
 		// A picture that is left out is still a sign that pictures are flowing
 		if(session_->picture_arrived())
 		{
@@ -2458,7 +2459,11 @@ bool App::iterate()
 	{
 #if !defined(SDL_PLATFORM_IOS)
 		int timeout = background_ ? 250 : session_ ? 4 : animating ? 8 : 100;
-		SDL_WaitEventTimeout(nullptr, timeout);
+		const double turn = picture_wait_ms();
+		if(turn > 0 && turn < 2.0)
+			SDL_DelayPrecise((Uint64)(turn * 1e6)); // the system's own waiting isn't exact enough
+		else
+			SDL_WaitEventTimeout(nullptr, turn > 0 ? std::min(timeout, (int)(turn - 1.0)) : timeout);
 #endif
 	}
 	return !quit_;
@@ -2583,9 +2588,26 @@ void App::render()
 		take_screenshot();
 		quit_ = true;
 	}
-	Uint64 before = SDL_GetPerformanceCounter();
+	const double before = (double)SDL_GetTicksNS() / 1e6;
 	SDL_RenderPresent(renderer_);
-	last_present_wait_ms_ = (double)(SDL_GetPerformanceCounter() - before) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+	const double after = (double)SDL_GetTicksNS() / 1e6;
+	last_present_wait_ms_ = after - before;
+	display_turn_.handed_over(before, after);
+}
+
+double App::picture_wait_ms() const
+{
+#if defined(_WIN32)
+	// SDL sets Direct3D 11 up so that one picture waits for its turn
+	if(!settings.vsync || !session_ || screen_ != Screen::Stream || background_)
+		return 0;
+	const char *name = SDL_GetRendererName(renderer_);
+	if(!name || SDL_strcmp(name, "direct3d11") != 0)
+		return 0;
+	return display_turn_.wait_ms((double)SDL_GetTicksNS() / 1e6);
+#else
+	return 0;
+#endif
 }
 
 void App::pace_picture(Uint64 now)
@@ -2600,7 +2622,9 @@ void App::pace_picture(Uint64 now)
 	{
 		refresh_checked_ms_ = now;
 		const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
-		frame_pacer_.set_refresh_rate(mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0);
+		const double hz = mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0;
+		frame_pacer_.set_refresh_rate(hz);
+		display_turn_.set_refresh_rate(hz);
 		report_display();
 	}
 	frame_pacer_.shown(session_->picture_held_ms(), session_->picture_work_ms(), last_present_wait_ms_, now);

@@ -124,4 +124,36 @@ class FramePacer
 		uint64_t skips_ = 0;
 };
 
+// Knows when the display has room for another picture, for displays that let one picture
+// wait for its turn and make the app wait with the next.
+//
+// That wait happens inside the graphics driver. It keeps the graphics card from the decoder,
+// and the picture handed over is an old one by the time the wait is over. So the app waits
+// before it takes a picture instead, until the turn of the one it handed over last. When that
+// is follows from the times handing over took: where the display made the app wait, it ended
+// with a refresh. It aims a little early, so that there always is a short wait to learn from.
+class DisplayTurn
+{
+	public:
+		void set_refresh_rate(double hz);
+		// After a picture was handed over, with when that began and ended, on any steady clock
+		void handed_over(double begin_ms, double end_ms);
+		// How long to wait before taking the next picture. 0 = no need to, or not known.
+		double wait_ms(double now_ms) const;
+		void reset();
+
+		static constexpr double kLeadMs = 1.0;     // how much too early it aims
+		static constexpr double kBlockedMs = 0.45; // handing over takes less than this by itself
+
+	private:
+		double period_ms_ = 1000.0 / 60.0;
+		double refresh_ms_ = 0; // when some refresh was
+		double learned_ms_ = 0; // when that was found out
+		bool known_ = false;
+		double room_ms_ = 0;
+		bool waited_ = false;   // there is a time to wait for
+		// This display makes the app wait even when nothing else is waiting for its turn
+		int always_waits_ = 0;
+};
+
 } // namespace fp

@@ -131,7 +131,9 @@ class StreamSession
 		void set_input_blocked(bool blocked);
 		// Per loop iteration: uploads a new picture if there is one, sends input.
 		// Returns true if a new picture was uploaded.
-		bool update();
+		// take_picture: whether there is room on the display for another picture. Without it
+		// the newest one stays with the decoder.
+		bool update(bool take_picture = true);
 		// Leaves the next picture out, once. See FramePacer.
 		void skip_next_picture() { skip_next_picture_ = true; }
 		// Whether the last update() found a picture, shown or left out

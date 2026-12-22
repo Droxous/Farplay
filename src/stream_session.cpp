@@ -751,7 +751,7 @@ void StreamSession::send_input(bool force)
 	chiaki_session_set_controller_state(&session_, &state);
 }
 
-bool StreamSession::update()
+bool StreamSession::update(bool take_picture)
 {
 	Uint64 now = SDL_GetTicks();
 
@@ -793,7 +793,7 @@ bool StreamSession::update()
 	bool new_picture = false;
 	// Nothing to show in controller-only mode
 	VideoDecoder::Timing timing;
-	AVFrame *frame = params_.controller_only ? nullptr : decoder_.take_frame(&timing);
+	AVFrame *frame = params_.controller_only || !take_picture ? nullptr : decoder_.take_frame(&timing);
 	picture_arrived_ = frame != nullptr;
 	if(frame && skip_next_picture_)
 	{

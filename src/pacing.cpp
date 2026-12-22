@@ -2,6 +2,7 @@
 #include "pacing.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace fp {
 
@@ -225,6 +226,60 @@ bool FramePacer::take_skip()
 	bool skip = skip_pending_;
 	skip_pending_ = false;
 	return skip;
+}
+
+void DisplayTurn::set_refresh_rate(double hz)
+{
+	if(hz < 20.0 || hz > 1000.0)
+		hz = 60.0;
+	period_ms_ = 1000.0 / hz;
+}
+
+void DisplayTurn::reset()
+{
+	double period = period_ms_;
+	*this = DisplayTurn();
+	period_ms_ = period;
+}
+
+void DisplayTurn::handed_over(double begin_ms, double end_ms)
+{
+	const double took = end_ms - begin_ms;
+	const bool was_free = waited_ && begin_ms > room_ms_ + kLeadMs + 2.0;
+	const bool was_aimed = waited_ && !was_free && begin_ms >= room_ms_ - 0.5;
+	waited_ = false;
+	if(took > kBlockedMs)
+	{
+		if(was_free && took > 2.0)
+			always_waits_ = std::min(always_waits_ + 4, 40);
+		// Longer than a refresh is something else, such as a window nobody can see
+		known_ = took < period_ms_ * 1.25;
+		refresh_ms_ = learned_ms_ = end_ms;
+	}
+	else
+	{
+		if(was_free)
+			always_waits_ = std::max(always_waits_ - 1, 0);
+		// There was room already: the refresh is earlier than thought
+		if(was_aimed)
+			refresh_ms_ -= 0.25;
+		// Without anything to learn from, the time of the refresh drifts away
+		if(end_ms - learned_ms_ > 3000.0)
+			known_ = false;
+	}
+	if(!known_)
+		return;
+	// The picture handed over just now has its turn at the next refresh
+	const double refreshes = std::floor((end_ms - refresh_ms_) / period_ms_ + 0.02) + 1.0;
+	room_ms_ = refresh_ms_ + refreshes * period_ms_ - kLeadMs;
+	waited_ = true;
+}
+
+double DisplayTurn::wait_ms(double now_ms) const
+{
+	if(!waited_ || always_waits_ >= 12)
+		return 0;
+	return std::clamp(room_ms_ - now_ms, 0.0, period_ms_);
 }
 
 } // namespace fp

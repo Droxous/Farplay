@@ -303,6 +303,9 @@ class App
 		Uint64 last_picture_ms_ = 0;
 		double last_present_wait_ms_ = 0;
 		FramePacer frame_pacer_;
+		DisplayTurn display_turn_;
+		// How long to leave the next picture with the decoder, in ms
+		double picture_wait_ms() const;
 		Uint64 refresh_checked_ms_ = 0;
 		std::string settings_path_;
 		std::string screenshot_path_;
