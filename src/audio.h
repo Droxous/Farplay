@@ -72,6 +72,8 @@ class MicInput
 		bool is_open() const { return stream_ != nullptr; }
 		// Whether it is open on this device (or on the default because this one is missing)
 		bool usable(const std::string &device_name) const;
+		// Whether this device has any microphone
+		static bool any();
 		void set_paused(bool paused);
 
 	private:

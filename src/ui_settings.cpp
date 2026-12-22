@@ -190,7 +190,10 @@ void App::draw_settings()
 			ImGui::PushStyleColor(ImGuiCol_Button, selected ? col::surface_hi : ImVec4(0, 0, 0, 0));
 			ImGui::PushStyleColor(ImGuiCol_Text, selected ? col::text : col::text_dim);
 			if(ImGui::Button(tabs[i], ImVec2(-FLT_MIN, dp(42))))
+			{
 				settings_tab_ = i;
+				rebinding_input_ = -1; // no longer waiting for a key
+			}
 			ImGui::PopStyleColor(2);
 			ImGui::PopStyleVar();
 		}
@@ -217,7 +220,10 @@ void App::draw_settings()
 			bool selected = settings_tab_ == i;
 			ImGui::PushStyleColor(ImGuiCol_Button, selected ? col::accent : col::surface_hi);
 			if(ImGui::Button(tabs[i]))
+			{
 				settings_tab_ = i;
+				rebinding_input_ = -1; // no longer waiting for a key
+			}
 			ImGui::PopStyleColor();
 		}
 		ImGui::Dummy(ImVec2(0, dp(4)));
@@ -299,11 +305,12 @@ void App::draw_settings()
 						"For this the console is asked for a complete picture every ten seconds, which can cost a little quality on a slow connection.");
 					changed |= choice<int>("##replay", settings.replay_seconds, {{0, "Off"}, {15, "The last 15 seconds"}, {30, "The last 30 seconds"}, {60, "The last minute"}});
 					changed |= toggle_row("Record the sound", "Applies from the next connection.", &settings.record_audio);
-					std::string folder = video_folder();
-					row("Saved to", folder.empty() ? "No folder could be made for videos." : folder.c_str());
-					ImGui::BeginDisabled(folder.empty());
+					// Only made when there is something to put in it, or to be looked at
+					static const std::string shown_folder = video_folder(false);
+					row("Saved to", shown_folder.c_str());
 					if(ui::button("Open the folder", ImVec2(-FLT_MIN, 0)))
 					{
+						const std::string folder = video_folder(true);
 						std::string url = "file:///" + folder;
 						// file:///C:/... on Windows, file:///home/... elsewhere
 						if(!folder.empty() && folder[0] == '/')
@@ -311,10 +318,11 @@ void App::draw_settings()
 						for(char &c : url)
 							if(c == '\\')
 								c = '/';
-						if(!SDL_OpenURL(url.c_str()))
+						if(folder.empty())
+							toast("No folder could be made for videos");
+						else if(!SDL_OpenURL(url.c_str()))
 							toast("The folder couldn't be opened");
 					}
-					ImGui::EndDisabled();
 					end_rows();
 				}
 				text_dim_wrapped("The files are Matroska videos (.mkv). VLC and mpv play them everywhere; Windows' own player needs its HEVC extension for H.265 streams.");

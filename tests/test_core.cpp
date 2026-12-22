@@ -1661,6 +1661,34 @@ static SDL_Event finger(Uint32 type, SDL_FingerID id, float x, float y)
 	return e;
 }
 
+TEST(fingers_that_play_dont_open_the_menu)
+{
+	TouchControls touch;
+	touch.layout(1000, 500);
+	const TouchControls::Control *stick = nullptr;
+	for(const auto &c : touch.controls())
+		if(c.kind == TouchControls::Kind::Stick && !c.right_stick)
+			stick = &c;
+	CHECK(stick != nullptr);
+	if(!stick)
+		return;
+	const float x = stick->x / 1000, y = stick->y / 500;
+	// Nothing to hold while the controls aren't there
+	CHECK(!touch.occupied_by(1, x, y));
+	touch.set_visible(true);
+	CHECK(touch.occupied_by(1, x, y));
+	CHECK(!touch.occupied_by(1, 0.5f, 0.45f));
+	SDL_Event e{};
+	e.type = SDL_EVENT_FINGER_DOWN;
+	e.tfinger.fingerID = 1;
+	e.tfinger.x = x;
+	e.tfinger.y = y;
+	touch.handle_event(e, SDL_FRect{0, 0, 1000, 500});
+	// A thumb that wanders off the stick still holds it; another finger there doesn't
+	CHECK(touch.occupied_by(1, 0.5f, 0.45f));
+	CHECK(!touch.occupied_by(2, 0.5f, 0.45f));
+}
+
 TEST(touch_controls_input)
 {
 	const float w = 1280, h = 720;

@@ -15,6 +15,6 @@ bool save_frame_png(const AVFrame *frame, const std::string &path, std::string &
 std::string next_screenshot_path();
 // The same for recordings and saved replays: the user's videos folder
 std::string next_video_path();
-std::string video_folder();
+std::string video_folder(bool create);
 
 } // namespace fp

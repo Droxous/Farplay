@@ -161,7 +161,7 @@ bool VideoRenderer::upload_direct(const AVFrame *frame)
 	// passes through memory, so there is nothing to sharpen there either.
 	DirectTarget target;
 	const bool there = direct_video_target(frame, target);
-	late_ = !there && target.late;
+	late_ = target.late;
 	if(!there || (target.format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
 		|| (target.format == SDL_PIXELFORMAT_P010 && !supports_p010_))
 		return false;

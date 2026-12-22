@@ -449,7 +449,7 @@ void Discovery::hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *u
 	service->shared->notify();
 }
 
-std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service(bool ipv6)
+std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service()
 {
 	auto service = std::make_unique<Service>();
 	service->shared = shared_;
@@ -463,46 +463,33 @@ std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service(bool ipv6)
 
 	struct sockaddr_storage addr = {};
 	std::vector<struct sockaddr_storage> broadcasts;
-	if(ipv6)
+	struct sockaddr_in in = {};
+	in.sin_family = AF_INET;
+	in.sin_addr.s_addr = 0xffffffff; // 255.255.255.255
+	memcpy(&addr, &in, sizeof(in));
+	options.send_addr_size = sizeof(in);
+	// The limited broadcast only leaves through one interface on some systems, so also
+	// send to the directed broadcast address of each one
+	for(uint32_t b : broadcast_addresses())
 	{
-		struct sockaddr_in6 in6 = {};
-		in6.sin6_family = AF_INET6;
-		inet_pton(AF_INET6, "FF02::1", &in6.sin6_addr);
-		memcpy(&addr, &in6, sizeof(in6));
-		options.send_addr_size = sizeof(in6);
+		struct sockaddr_in bin = {};
+		bin.sin_family = AF_INET;
+		bin.sin_addr.s_addr = b;
+		struct sockaddr_storage storage = {};
+		memcpy(&storage, &bin, sizeof(bin));
+		broadcasts.push_back(storage);
 	}
-	else
+	if(!broadcasts.empty())
 	{
-		struct sockaddr_in in = {};
-		in.sin_family = AF_INET;
-		in.sin_addr.s_addr = 0xffffffff; // 255.255.255.255
-		memcpy(&addr, &in, sizeof(in));
-		options.send_addr_size = sizeof(in);
-		// The limited broadcast only leaves through one interface on some systems, so also
-		// send to the directed broadcast address of each one
-		for(uint32_t b : broadcast_addresses())
-		{
-			struct sockaddr_in bin = {};
-			bin.sin_family = AF_INET;
-			bin.sin_addr.s_addr = b;
-			struct sockaddr_storage storage = {};
-			memcpy(&storage, &bin, sizeof(bin));
-			broadcasts.push_back(storage);
-		}
-		if(!broadcasts.empty())
-		{
-			options.broadcast_addrs = broadcasts.data();
-			options.broadcast_num = broadcasts.size();
-		}
+		options.broadcast_addrs = broadcasts.data();
+		options.broadcast_num = broadcasts.size();
 	}
 	options.send_addr = &addr;
 
 	ChiakiErrorCode err = chiaki_discovery_service_init(&service->service, &options, app_log());
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		// IPv6 is routinely unavailable, so that isn't worth a warning
-		if(!ipv6)
-			LOGE("Could not start console discovery: %s", chiaki_error_string(err));
+		LOGE("Could not start console discovery: %s", chiaki_error_string(err));
 		return nullptr;
 	}
 	ignore_unreachable_answers(service->service.discovery.socket);
@@ -557,15 +544,15 @@ void Discovery::set_active(bool active)
 	active_ = active;
 	if(active)
 	{
-		service_v4_ = make_broadcast_service(false);
-		service_v6_ = make_broadcast_service(true);
+		// Not over IPv6: the streaming core has no room for the address of whoever answers
+		// there, so nothing could be connected to
+		service_v4_ = make_broadcast_service();
 		rebuild_manual_services();
 	}
 	else
 	{
 		// Stopping a service joins its thread, whose callback takes the mutex, so never hold it here
 		service_v4_.reset();
-		service_v6_.reset();
 		for(auto &s : manual_services_)
 			Service::end(std::move(s));
 		manual_services_.clear();
@@ -630,9 +617,6 @@ std::vector<DiscoveredHost> Discovery::hosts()
 	};
 	if(service_v4_)
 		for(const auto &h : service_v4_->hosts)
-			add(h);
-	if(service_v6_)
-		for(const auto &h : service_v6_->hosts)
 			add(h);
 	for(const auto &s : manual_services_)
 		for(const auto &h : s->hosts)
@@ -861,20 +845,22 @@ HostProbe::HostProbe(const std::string &address, int count, int interval_ms, Cal
 	impl_->count = count;
 	impl_->interval_ms = std::max(10, interval_ms);
 	impl_->callback = std::move(callback);
+	// Whoever asked has to hear about it, but only after having got this object
+	Impl *raw = impl_.get();
+	auto give_up = [raw] { raw->sender = std::thread([raw] { raw->finish(); }); };
 	if(chiaki_discovery_init(&impl_->discovery, app_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
 	{
-		impl_->result.finished = true;
+		give_up();
 		return;
 	}
 	impl_->discovery_ok = true;
 	ignore_unreachable_answers(impl_->discovery.socket);
 	if(chiaki_discovery_thread_start(&impl_->thread, &impl_->discovery, Impl::host_cb, impl_.get()) != CHIAKI_ERR_SUCCESS)
 	{
-		impl_->result.finished = true;
+		give_up();
 		return;
 	}
 	impl_->thread_ok = true;
-	Impl *raw = impl_.get();
 	impl_->sender = std::thread([raw] { raw->run(); });
 }
 

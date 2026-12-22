@@ -34,8 +34,9 @@ class VideoRenderer
 
 		// Copies the picture into the texture. The frame stays owned by the caller.
 		bool upload(const AVFrame *frame);
-		// Why upload() just said no: the picture isn't there yet, though it should be on its
-		// way. The one before it can stay on screen.
+		// The picture given to upload() isn't there yet, though it should be on its way. Either
+		// the one before it was taken once more, or upload() said no and what is on screen can
+		// stay there.
 		bool picture_late() const { return late_; }
 		// Compares the picture that was uploaded last with a copy of it that came through
 		// memory, and shows that copy from then on. Same: whether they look alike; Unclear if

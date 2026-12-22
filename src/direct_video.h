@@ -52,7 +52,8 @@ struct DirectTarget
 	// If set, the texture has to be made for this one picture, with this as
 	// SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER
 	void *pixelbuffer = nullptr;
-	// Set when there is no target only because the decoder hasn't delivered the picture yet
+	// Set when the decoder hasn't delivered the picture yet. The target is then the one
+	// before it, or there is none.
 	bool late = false;
 };
 bool direct_video_target(const AVFrame *frame, DirectTarget &target);

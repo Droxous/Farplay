@@ -121,6 +121,7 @@ class Gamepads
 			bool dualsense = false;
 			bool dualsense_edge = false;
 			uint16_t firmware = 0;
+			uint8_t rumble[2]{}; // what a DualSense was told last
 			MotionTracker motion;
 			std::map<std::pair<int, int>, uint8_t> touches;
 		};
@@ -133,6 +134,9 @@ class Gamepads
 		// Works out the buttons and triggers of pad.state from what is held
 		void rebuild_buttons(Pad &pad) const;
 		void dualsense_rumble(Pad &pad, uint8_t left, uint8_t right);
+		void resume_rumble(Pad &pad);
+		// Starts a report for a DualSense. One that doesn't mention the rumble would end it.
+		DualSenseEffects dualsense_effects(const Pad &pad) const;
 		bool triggers_on() const { return options_.adaptive_triggers && console_triggers_; }
 		// Sends the trigger resistance the game asked for last, or none
 		void apply_triggers(Pad &pad);

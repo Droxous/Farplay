@@ -64,14 +64,13 @@ class Discovery
 		struct Service;
 		struct Scan;
 		static void hosts_cb(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
-		std::unique_ptr<Service> make_broadcast_service(bool ipv6);
+		std::unique_ptr<Service> make_broadcast_service();
 		std::unique_ptr<Service> make_manual_service(const std::string &host);
 		void rebuild_manual_services();
 
 		std::shared_ptr<Shared> shared_;
 		bool active_ = false;
 		std::unique_ptr<Service> service_v4_;
-		std::unique_ptr<Service> service_v6_;
 		std::vector<std::string> manual_hosts_;
 		std::vector<std::unique_ptr<Service>> manual_services_;
 		std::unique_ptr<Scan> scan_;

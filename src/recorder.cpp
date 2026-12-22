@@ -190,7 +190,24 @@ void StreamRecorder::on_video(const uint8_t *data, size_t size, int frames_lost)
 	const double asked = 1000.0 / config_.fps;
 	if(video_step_ <= 0)
 		video_step_ = asked;
-	video_time_ = smooth_time(video_time_, video_step_ * (1 + std::max(0, frames_lost)), (double)arrival, &video_step_);
+	const int pictures = 1 + std::max(0, frames_lost);
+	const double previous = video_time_;
+	video_time_ = smooth_time(video_time_, video_step_ * pictures, (double)arrival, &video_step_);
+	video_arrivals_.emplace_back((int64_t)arrival, pictures);
+	if(video_arrivals_.size() > 6)
+		video_arrivals_.pop_front();
+	const double off = (double)arrival - video_time_;
+	video_off_ = off > 30 ? std::max(video_off_, 0) + 1 : off < -30 ? std::min(video_off_, 0) - 1 : 0;
+	if(std::abs(video_off_) >= 4 && video_arrivals_.size() == 6)
+	{
+		int count = 0;
+		for(size_t i = 1; i < video_arrivals_.size(); i++)
+			count += video_arrivals_[i].second;
+		video_step_ = (double)(video_arrivals_.back().first - video_arrivals_.front().first) / count;
+		// A small jump now rather than being off for longer, but never back
+		video_time_ = std::max(previous + 1, video_time_ + off / 2);
+		video_off_ = 0;
+	}
 	video_step_ = std::clamp(video_step_, asked * 0.9, asked * 5.0);
 	if(key)
 		last_key_ms_ = arrival;

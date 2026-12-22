@@ -110,7 +110,7 @@ Away from home, sign-in is all it takes: consoles of your account appear in the 
 
 ## Controls
 
-On a touch screen the on-screen controller appears by itself when no gamepad is connected. Touching the picture acts on the console's touchpad. Three fingers on the screen, or the Menu button at the top, open the stream menu.
+On a touch screen the on-screen controller appears by itself when no gamepad is connected. Touching the picture acts on the console's touchpad. Three fingers on the picture, or the Menu button at the top, open the stream menu.
 
 With a controller, L1 + R1 + L3 + R3 together open the stream menu.
 

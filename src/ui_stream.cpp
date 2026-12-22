@@ -166,10 +166,16 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 	}
 	if(event.type == SDL_EVENT_FINGER_DOWN)
 	{
-		// Three fingers at once open the menu, for when the touch controls are turned off
-		int count = 0;
-		if(SDL_Finger **fingers = SDL_GetTouchFingers(event.tfinger.touchID, &count))
+		// Three fingers at once open the menu, for when the touch controls are turned off.
+		// Those on a button or stick play the game and don't count.
+		const TouchControls *controls = session_ ? &session_->touch() : nullptr;
+		int down = 0, count = 0;
+		if(SDL_Finger **fingers = SDL_GetTouchFingers(event.tfinger.touchID, &down))
+		{
+			for(int i = 0; i < down; i++)
+				count += !(controls && controls->occupied_by(fingers[i]->id, fingers[i]->x, fingers[i]->y));
 			SDL_free(fingers);
+		}
 		if(count >= 3)
 		{
 			if(!stream_menu_open_)
@@ -370,7 +376,7 @@ void App::draw_stream()
 	if(stream_hint_until_ms_ > now && !stream_menu_open_ && quality_offer_until_ms_ <= now)
 	{
 		const char *text = controller_only && !is_mobile_platform() ? "This device is the controller. F1 opens the menu"
-			: is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
+			: is_mobile_platform() ? "Menu: the button at the top, or touch the picture with three fingers"
 			: settings.mouse_mode == MouseMode::Camera ? "The mouse moves the camera. F1 opens the menu and frees the pointer"
 			: "Menu: F1, or L1 + R1 + L3 + R3 on the controller";
 		float alpha = std::min(1.0f, (float)(stream_hint_until_ms_ - now) / 600.0f);

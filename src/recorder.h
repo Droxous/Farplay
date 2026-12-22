@@ -112,6 +112,10 @@ class StreamRecorder
 		// How far apart the pictures really come, in ms. A console doesn't always send as many
 		// as it was asked for.
 		double video_step_ = 0;
+		// The latest arrivals, each with how many pictures it stands for, for when the console
+		// suddenly sends far more or fewer
+		std::deque<std::pair<int64_t, int>> video_arrivals_;
+		int video_off_ = 0; // for how many pictures in a row the times are far off, negative if ahead
 		int64_t last_key_ms_ = -1;
 		uint64_t last_request_ms_ = 0;
 

@@ -956,6 +956,58 @@ TEST(recorded_times_follow_a_console_that_sends_fewer_pictures)
 	}
 }
 
+TEST(recorded_times_follow_a_sudden_change_of_the_rate)
+{
+	const int plans[][3] = {{20, 40, 20}, {20, 60, 20}, {40, 20, 33}, {20, 24, 20}};
+	for(const auto &plan : plans)
+		for(int jitter : {0, 12})
+		{
+			std::string path = temp_file("farplay-test-rates.mkv");
+			Feed feed;
+			std::string error;
+			CHECK(feed.recorder.start_recording(path, error));
+			std::vector<int64_t> arrivals;
+			int64_t next_picture = 0;
+			for(feed.now = 0; feed.now < 12000; feed.now++)
+			{
+				if(feed.now >= next_picture + (int64_t)(arrivals.size() * 7 % (size_t)(jitter + 1)))
+				{
+					const bool key = arrivals.empty();
+					Bytes picture = h264_picture(key, picture_mark(++feed.pictures), key ? 1000 : 120);
+					feed.recorder.on_video(picture.data(), picture.size(), 0);
+					arrivals.push_back(feed.now);
+					next_picture += plan[feed.now / 4000];
+				}
+			}
+			feed.recorder.stop_recording();
+			StreamRecorder::Finished finished;
+			CHECK(feed.wait_finished(finished));
+			ParsedFile parsed = parse(read_file(path));
+			CHECK(parsed.ok);
+			size_t n = 0;
+			int far_off = 0;
+			int64_t last = -1;
+			double worst = 0;
+			for(const Block &b : parsed.blocks)
+			{
+				if(b.track == 2 || n >= arrivals.size())
+					continue;
+				const double off = std::fabs((double)(b.time_ms - arrivals[n]));
+				worst = std::max(worst, off);
+				far_off += off > 45;
+				CHECK(b.time_ms > last);
+				last = b.time_ms;
+				n++;
+			}
+			// Behind or ahead by an amount one could notice for a few pictures at most
+			CHECK(worst <= 130);
+			CHECK(far_off <= 20);
+			if(worst > 130 || far_off > 20)
+				std::printf("    %d %d %d jitter %d: worst %.0f ms, %d far off\n", plan[0], plan[1], plan[2], jitter, worst, far_off);
+			SDL_RemovePath(path.c_str());
+		}
+}
+
 TEST(instant_replay_keeps_the_last_seconds)
 {
 	std::string path = temp_file("farplay-test-replay.mkv");

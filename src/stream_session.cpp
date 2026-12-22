@@ -101,6 +101,9 @@ StreamSession::~StreamSession()
 			chiaki_holepunch_main_thread_cancel(session_.holepunch_session, true);
 		psn_thread_.join();
 	}
+	// While it looks for a way to the console, nothing else makes it stop
+	if(session_started_ && !connected_ && session_.holepunch_session)
+		chiaki_holepunch_main_thread_cancel(session_.holepunch_session, false);
 	if(stop_thread_.joinable())
 		stop_thread_.join();
 	if(session_started_)
@@ -165,6 +168,8 @@ void StreamSession::apply_settings()
 	else if(is_mobile_platform() && gamepads_.count() == 0)
 		touch_.set_visible(true);
 	device_motion_.set_enabled(settings_.device_motion && is_mobile_platform());
+	if(haptics_mode_ != (int)settings_.haptics)
+		haptics_probes_ = kHapticsProbes;
 	haptics_mode_ = (int)settings_.haptics;
 	rumble_strength_ = settings_.rumble_strength;
 	if(settings_.haptics != HapticsMode::Auto)
@@ -612,10 +617,13 @@ bool StreamSession::handle_event(const SDL_Event &event)
 			if(event.adevice.recording)
 			{
 				// The microphone in use is gone: go on with what there is now, or say it is off
-				if(!mic_muted_ && !mic_.usable(settings_.audio_in_device) && !open_mic())
+				// The system may go on with a dead one as if nothing had happened, so it is asked
+				// whether there is any at all
+				if(!mic_muted_ && (!MicInput::any() || (!mic_.usable(settings_.audio_in_device) && !open_mic())))
 				{
 					LOGW("The microphone is gone, so it is muted now");
 					toggle_mic();
+					mic_.close(); // to be opened anew when it is turned on again
 				}
 				return false;
 			}
@@ -807,9 +815,11 @@ bool StreamSession::update()
 		if(new_picture && direct_checks_left_ > 0 && direct_video_frame(frame))
 			check_direct_picture(frame);
 		// Not delivered in time by the decoder: that happens. If it goes on, it is no use.
-		direct_late_ = !new_picture && renderer_.picture_late() ? direct_late_ + 1 : 0;
-		const bool left_out = direct_late_ > 0 && direct_late_ <= 60;
-		if(!new_picture && direct_video_frame(frame) && !left_out)
+		// (The one before may have been shown again instead.)
+		direct_late_ = renderer_.picture_late() ? direct_late_ + 1 : 0;
+		const bool too_often = direct_late_ > 60;
+		const bool left_out = direct_late_ > 0 && !too_often && !new_picture;
+		if(direct_video_frame(frame) && (too_often || (!new_picture && !left_out)))
 		{
 			stop_direct_video("a picture couldn't be shown straight from the graphics card");
 			if(AVFrame *copy = VideoDecoder::download(frame))

@@ -130,14 +130,14 @@ bool save_frame_png(const AVFrame *frame, const std::string &path, std::string &
 
 namespace {
 
-std::string capture_folder(SDL_Folder folder, const char *fallback)
+std::string capture_folder(SDL_Folder folder, const char *fallback, bool create = true)
 {
 	std::string dir;
 	if(const char *base = SDL_GetUserFolder(folder))
 		dir = std::string(base) + "Farplay/";
 	else
 		dir = pref_path() + fallback + "/";
-	if(!SDL_CreateDirectory(dir.c_str()))
+	if(create && !SDL_CreateDirectory(dir.c_str()))
 	{
 		dir = pref_path() + fallback + "/";
 		if(!SDL_CreateDirectory(dir.c_str()))
@@ -176,9 +176,9 @@ std::string next_video_path()
 	return next_capture_path(SDL_FOLDER_VIDEOS, "videos", ".mkv");
 }
 
-std::string video_folder()
+std::string video_folder(bool create)
 {
-	return capture_folder(SDL_FOLDER_VIDEOS, "videos");
+	return capture_folder(SDL_FOLDER_VIDEOS, "videos", create);
 }
 
 } // namespace fp

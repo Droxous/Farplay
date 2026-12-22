@@ -11,8 +11,13 @@ namespace fp {
 
 namespace {
 
-std::mutex g_mutex;
-std::vector<std::function<void()>> g_queue;
+// Never destroyed: something asked of the network may still answer while the app is ending
+struct Queue
+{
+	std::mutex mutex;
+	std::vector<std::function<void()>> tasks;
+};
+Queue &g_queue = *new Queue();
 std::atomic<bool> g_wake_pending{false};
 
 } // namespace
@@ -38,8 +43,8 @@ void wake_main()
 void post_to_main(std::function<void()> fn)
 {
 	{
-		std::lock_guard<std::mutex> lock(g_mutex);
-		g_queue.push_back(std::move(fn));
+		std::lock_guard<std::mutex> lock(g_queue.mutex);
+		g_queue.tasks.push_back(std::move(fn));
 	}
 	wake_main();
 }
@@ -49,8 +54,8 @@ void run_main_queue()
 	g_wake_pending = false;
 	std::vector<std::function<void()>> tasks;
 	{
-		std::lock_guard<std::mutex> lock(g_mutex);
-		tasks.swap(g_queue);
+		std::lock_guard<std::mutex> lock(g_queue.mutex);
+		tasks.swap(g_queue.tasks);
 	}
 	for(auto &task : tasks)
 		task();

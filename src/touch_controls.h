@@ -64,6 +64,9 @@ class TouchControls
 		// Returns true if the controller state changed.
 		bool handle_event(const SDL_Event &event, const SDL_FRect &video_rect);
 		const ChiakiControllerState &state() const { return state_; }
+		// Whether a finger holds a control, or would if it has just come down there. The place
+		// is a share of the window, as in SDL's events.
+		bool occupied_by(SDL_FingerID id, float x, float y) const;
 		// True once after the menu button was tapped
 		bool take_menu_request();
 		void reset();

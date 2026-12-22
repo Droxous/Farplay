@@ -460,18 +460,18 @@ int Gamepads::battery_percent() const
 	return lowest;
 }
 
-void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
+DualSenseEffects Gamepads::dualsense_effects(const Pad &pad) const
 {
-	// Sent as a raw report so the console's haptic/trigger intensity setting rides along
 	DualSenseEffects effects;
 	memset(&effects, 0, sizeof(effects));
-	const bool rumbling = left || right;
-	if(!rumbling)
+	const uint8_t left = pad.rumble[0], right = pad.rumble[1];
+	if(!left && !right)
 	{
 		// Leaving the bits for rumble out ends it, and lets the haptics through again, which
 		// they would keep away
+		return effects;
 	}
-	else if(!pad.dualsense_edge && pad.firmware != 0 && pad.firmware < 0x0224)
+	if(!pad.dualsense_edge && pad.firmware != 0 && pad.firmware < 0x0224)
 	{
 		effects.enable_bits1 |= 0x01; // legacy rumble emulation
 		effects.rumble_left = left >> 1;
@@ -483,11 +483,26 @@ void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
 		effects.rumble_left = left;
 		effects.rumble_right = right;
 	}
+	effects.enable_bits1 |= 0x02; // rumble instead of audio haptics
+	return effects;
+}
+
+void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
+{
+	// Sent as a raw report so the console's haptic/trigger intensity setting rides along
+	pad.rumble[0] = left;
+	pad.rumble[1] = right;
+	DualSenseEffects effects = dualsense_effects(pad);
 	effects.unknown1[4] = dualsense_intensity_;
 	effects.enable_bits2 |= 0x40; // apply the intensity setting
-	if(rumbling)
-		effects.enable_bits1 |= 0x02; // rumble instead of audio haptics
 	SDL_SendGamepadEffect(pad.gamepad, &effects, sizeof(effects));
+}
+
+void Gamepads::resume_rumble(Pad &pad)
+{
+	// SDL's own report for the lights knows nothing of it
+	if(pad.rumble[0] || pad.rumble[1])
+		dualsense_rumble(pad, pad.rumble[0], pad.rumble[1]);
 }
 
 void Gamepads::rumble(uint8_t left, uint8_t right)
@@ -517,7 +532,10 @@ void Gamepads::set_led(uint8_t r, uint8_t g, uint8_t b)
 	led_known_ = true;
 	led_ = {r, g, b};
 	for(auto &pad : pads_)
+	{
 		SDL_SetGamepadLED(pad->gamepad, r, g, b);
+		resume_rumble(*pad);
+	}
 }
 
 void Gamepads::set_player_index(int index)
@@ -525,7 +543,10 @@ void Gamepads::set_player_index(int index)
 	InputLock lock;
 	player_index_ = index;
 	for(auto &pad : pads_)
+	{
 		SDL_SetGamepadPlayerIndex(pad->gamepad, index);
+		resume_rumble(*pad);
+	}
 }
 
 void Gamepads::set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8_t type_right, const uint8_t *right)
@@ -559,8 +580,7 @@ void Gamepads::apply_triggers(Pad &pad)
 	const TriggerEffect none;
 	const TriggerEffect &left = triggers_on() ? trigger_left_ : none;
 	const TriggerEffect &right = triggers_on() ? trigger_right_ : none;
-	DualSenseEffects effects;
-	memset(&effects, 0, sizeof(effects));
+	DualSenseEffects effects = dualsense_effects(pad);
 	effects.unknown1[4] = dualsense_intensity_;
 	effects.enable_bits2 |= 0x40;
 	effects.enable_bits1 |= 0x04 | 0x08; // left and right trigger
@@ -584,8 +604,7 @@ void Gamepads::apply_mic_led(Pad &pad)
 	if(!pad.dualsense && !pad.dualsense_edge)
 		return;
 	const bool muted = mic_muted_ == 1;
-	DualSenseEffects effects;
-	memset(&effects, 0, sizeof(effects));
+	DualSenseEffects effects = dualsense_effects(pad);
 	effects.enable_bits2 |= 0x01 | 0x02; // mic light and mic mute
 	effects.mic_light_mode = muted ? 0x01 : 0x00;
 	effects.audio_mute_bits = muted ? 0x08 : 0x00;

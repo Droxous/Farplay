@@ -393,6 +393,8 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 	SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+	// A mouse on a phone or tablet is a mouse, and not also a finger
+	SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
 	// Sound goes to the device in small portions (about 10 ms), so less of it is on its way at any time
 	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
 	// On Windows the graphics device is otherwise made for one thread only, and the
@@ -784,6 +786,11 @@ void App::refresh_consoles()
 		}
 		if(c.discovered && !c.host.name.empty() && reg->nickname != c.host.name)
 		{
+			// The console was given another name: what goes by the old one goes along
+			if(!settings.connect_on_start.empty() && to_lower(settings.connect_on_start) == to_lower(reg->nickname))
+				settings.connect_on_start = c.host.name;
+			if(!auto_connect_.empty() && to_lower(auto_connect_) == to_lower(reg->nickname))
+				auto_connect_ = c.host.name;
 			reg->nickname = c.host.name;
 			changed = true;
 		}
@@ -1102,6 +1109,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		}
 	}
 
+	auto_connect_.clear(); // the player was faster
 	flow_ = ConnectFlow();
 	flow_.console = console;
 	flow_.psn = !can_local;
@@ -2045,6 +2053,12 @@ void App::handle_event(const SDL_Event &event)
 			consoles_dirty_ = true;
 			auto_scanned_ = false;
 			discovery_started_ms_ = SDL_GetTicks();
+			if(discovery_ && discovery_->active())
+			{
+				// The system may have closed the sockets meanwhile
+				discovery_->set_active(false);
+				start_discovery();
+			}
 			break;
 		case SDL_EVENT_WINDOW_RESIZED:
 		case SDL_EVENT_WINDOW_MOVED:
@@ -2197,9 +2211,15 @@ void App::handle_event(const SDL_Event &event)
 				set_fullscreen(!(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
 			else if(sc == SDL_SCANCODE_AC_BACK || (sc == SDL_SCANCODE_ESCAPE && dialog_ == Dialog::None && rebinding_input_ < 0))
 			{
-				if(dialog_ != Dialog::None)
+				if(dialog_ != Dialog::None || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
 				{
-					// handled by the dialog
+					// The dialog sees to it, or it only closes an open list. That one doesn't
+					// know the back button of a phone.
+					if(dialog_ == Dialog::None && sc == SDL_SCANCODE_AC_BACK)
+					{
+						ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+						ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+					}
 				}
 				else if(screen_ == Screen::Stream && stream_menu_open_)
 					stream_menu_open_ = false;

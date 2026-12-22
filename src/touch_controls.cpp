@@ -465,6 +465,15 @@ void TouchControls::rebuild_state()
 	}
 }
 
+bool TouchControls::occupied_by(SDL_FingerID id, float x, float y) const
+{
+	if(!visible_)
+		return false;
+	// A thumb on a stick wanders off it and still holds it
+	auto known = fingers_.find(id);
+	return known != fingers_.end() ? known->second.control >= 0 : hit_test(x * width_, y * height_) >= 0;
+}
+
 bool TouchControls::handle_event(const SDL_Event &event, const SDL_FRect &video_rect)
 {
 	if(!visible_)

@@ -372,13 +372,13 @@ bool pin_entry(const char *id, char *buf, size_t buf_size, int digits, bool focu
 			}
 		}
 		// A hardware keyboard still works
-		ImGuiIO &io = ImGui::GetIO();
-		for(int n = 0; n < io.InputQueueCharacters.Size; n++)
+		// (by its keys: without a text field there is no text)
+		for(int n = 0; n < 10; n++)
 		{
-			ImWchar ch = io.InputQueueCharacters[n];
-			if(ch >= '0' && ch <= '9' && (int)len < digits && len + 1 < buf_size)
+			if((ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_0 + n), false) || ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_Keypad0 + n), false))
+				&& (int)len < digits && len + 1 < buf_size)
 			{
-				buf[len++] = (char)ch;
+				buf[len++] = (char)('0' + n);
 				buf[len] = 0;
 			}
 		}

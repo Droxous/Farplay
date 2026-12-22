@@ -238,7 +238,6 @@ bool direct_video_target(const AVFrame *frame, DirectTarget &target)
 	// The picture has to be in the upper left corner, and all of it
 	if(crop.left != 0 || crop.top != 0 || (int)desc.width < frame->width || (int)desc.height < frame->height)
 		return false;
-	target.late = false;
 	target.format = SDL_PIXELFORMAT_EXTERNAL_OES;
 	target.width = (int)desc.width;
 	target.height = (int)desc.height;

@@ -255,6 +255,13 @@ bool MicInput::usable(const std::string &device_name) const
 	return device_name.empty() || on_chosen_ == !is_default_device(find_device(device_name, true));
 }
 
+bool MicInput::any()
+{
+	int count = 0;
+	SDL_free(SDL_GetAudioRecordingDevices(&count));
+	return count > 0;
+}
+
 void MicInput::close()
 {
 	if(stream_)
