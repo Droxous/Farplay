@@ -7,6 +7,8 @@
 
 #include <SDL3/SDL.h>
 
+#include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,7 +53,7 @@ struct Scenario
 	std::string direct_video;
 };
 
-void run(StreamReport &report, const Scenario &sc)
+void run(StreamReport &report, const Scenario &sc, const std::function<void(StreamReport &, uint64_t, int)> &each_second = nullptr)
 {
 	StreamReport::Setup setup;
 	setup.app_version = "0.0.0";
@@ -121,6 +123,8 @@ void run(StreamReport &report, const Scenario &sc)
 				reading.audio_dry_total++;
 			dry_pending = false;
 			report.reading(reading, t0 + shift + (uint64_t)next_reading * kSecond + kMs);
+			if(each_second)
+				each_second(report, t0 + shift + (uint64_t)next_reading * kSecond + kMs, next_reading);
 			next_reading++;
 		}
 	}
@@ -496,6 +500,36 @@ TEST(report_tells_pictures_kept_back_from_a_busy_device)
 	device.smoothness = "quickest";
 	report.set_device(device);
 	CHECK(mentions(report.summary(), "keeping this device busy"));
+}
+
+TEST(report_says_which_side_of_the_router_the_hold_ups_are_on)
+{
+	auto report_with = [](int late_every, bool wifi, int asked) {
+		auto report = std::make_unique<StreamReport>();
+		Scenario sc;
+		sc.late_every = 20;
+		sc.late_ms = 45;
+		run(*report, sc, [&](StreamReport &r, uint64_t now_ns, int second) {
+			std::vector<float> ms;
+			for(int i = 0; i < 4 && second * 4 + i < asked; i++)
+				ms.push_back(late_every && (second * 4 + i) % late_every == 0 ? (i % 2 ? 40.0f : -1.0f) : 2.0f);
+			r.router_answered(ms, wifi, now_ns);
+		});
+		return report;
+	};
+	auto here = report_with(9, true, 1000);
+	CHECK(mentions(here->summary(), "between this device and its router, on its Wi-Fi"));
+	CHECK_NEAR(here->summary().router_late, 0.11, 0.02);
+	CHECK(here->text().find("The router here: answered in 2.") != std::string::npos);
+	CHECK(mentions(report_with(9, false, 1000)->summary(), "worth a look first"));
+	CHECK(mentions(report_with(0, true, 1000)->summary(), "not on this device's own connection"));
+	// Too little to go by, and somewhere in between: nothing is said
+	CHECK(!mentions(report_with(9, true, 40)->summary(), "The router here"));
+	CHECK(!mentions(report_with(33, true, 1000)->summary(), "The router here"));
+	// Nor when there was nothing to explain
+	StreamReport even;
+	run(even, Scenario());
+	CHECK(!mentions(even.summary(), "router here"));
 }
 
 TEST(report_names_this_device)

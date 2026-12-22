@@ -152,6 +152,7 @@ class StreamSession
 		// How the stream went, see StreamReport. Empty when reports are turned off.
 		const StreamReport &report() const { return report_; }
 		void set_weak_link(const std::string &text) { report_.set_weak_link(text); }
+		void router_answered(const std::vector<float> &ms, bool wifi);
 		// Closes the report: nothing is added to it from here on
 		void finish_report();
 		// Re-reads volume, key map and similar from the settings

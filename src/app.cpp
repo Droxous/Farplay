@@ -2673,7 +2673,9 @@ void App::watch_stream_health(Uint64 now)
 	const bool trouble = !first && (newly_lost >= 3 || s.packet_loss > 0.05);
 	if(link_probe_ && !first)
 	{
-		link_watch_.second(trouble, link_probe_->take());
+		const LinkSecond answers = link_probe_->take();
+		link_watch_.second(trouble, answers);
+		session_->router_answered(answers.router_ms, link_probe_->medium() == LinkMedium::Wifi);
 		const WeakLink found = link_watch_.verdict();
 		const LinkMedium medium = link_probe_->medium();
 		if(found != weak_link_ || medium != link_medium_)

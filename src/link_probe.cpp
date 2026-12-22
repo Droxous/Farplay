@@ -544,6 +544,8 @@ LinkProbe::LinkProbe(const std::string &console_address, HostCallback on_host)
 		counted_.router_asked++;
 		if(ms < 0 || ms > kRouterLateMs)
 			counted_.router_bad++;
+		if(counted_.router_ms.size() < 100)
+			counted_.router_ms.push_back((float)ms);
 	});
 }
 

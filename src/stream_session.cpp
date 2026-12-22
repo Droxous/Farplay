@@ -905,6 +905,11 @@ void StreamSession::picture_presented(double display_wait_ms)
 	report_.shown(picture_);
 }
 
+void StreamSession::router_answered(const std::vector<float> &ms, bool wifi)
+{
+	report_.router_answered(ms, wifi, SDL_GetTicksNS());
+}
+
 void StreamSession::set_smoothness(Smoothness smoothness, bool on)
 {
 	const char *name = "";

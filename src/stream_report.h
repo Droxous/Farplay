@@ -92,6 +92,9 @@ class StreamReport
 			Spread draw;         // putting it into the frame, with whatever else is drawn
 			Spread display_wait; // waiting for the display
 			Spread in_app;       // from arrival to handed to the display
+			Spread router;       // answers of the router here
+			uint64_t router_asked = 0;
+			double router_late = 0; // the share that took far longer than usual, or never came
 			double ping_avg = 0, ping_worst = 0;
 			double loss_avg = 0, loss_worst = 0; // 0..1
 			// Video data as it arrived: over the whole stream, and in its busiest second
@@ -127,6 +130,9 @@ class StreamReport
 		void reading(const Reading &reading, uint64_t now_ns);
 		// A sentence about which part of the network was the weak one, empty = not known
 		void set_weak_link(const std::string &text);
+		// How long the router of the network this device is in took to answer, a few times a
+		// second; -1 = it didn't. Tells which side of it the hold-ups are on.
+		void router_answered(const std::vector<float> &ms, bool wifi, uint64_t now_ns);
 		// Something worth knowing when it happened ("asked for a keyframe")
 		void note(const std::string &text, uint64_t now_ns);
 		void end(uint64_t now_ns);
@@ -148,6 +154,7 @@ class StreamReport
 			double worst = 0;
 			void add(double ms);
 			double percentile(double share) const;
+			double share_over(double ms) const;
 			Summary::Spread spread() const;
 		};
 
@@ -157,6 +164,7 @@ class StreamReport
 			uint32_t lost = 0, missing = 0, replaced = 0, skipped = 0, errors = 0;
 			float gap_max = 0, sound_gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
 			float ping = 0, loss = 0;
+			float router_max = -1; // -1 = not asked
 			int audio_ms = -1;
 			float audio_speed = 1.0f;
 			uint32_t audio_dry = 0, audio_dropped = 0;
@@ -178,6 +186,9 @@ class StreamReport
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
 		uint64_t last_shown_ns_ = 0;
+		Histogram router_;
+		uint64_t router_asked_ = 0;
+		bool wifi_ = false;
 		Histogram gap_, shown_gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;
 		uint64_t arrived_ = 0, shown_ = 0, bytes_ = 0, missing_ = 0;
 		bool numbered_ = false; // missing_ is known

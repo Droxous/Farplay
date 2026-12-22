@@ -89,6 +89,15 @@ double StreamReport::Histogram::percentile(double share) const
 	return worst;
 }
 
+double StreamReport::Histogram::share_over(double ms) const
+{
+	uint64_t over = 0;
+	for(int i = 0; count && i < kBins; i++)
+		if((i + 0.5) * kBinMs > ms)
+			over += bins[(size_t)i];
+	return count ? (double)over / (double)count : 0;
+}
+
 StreamReport::Summary::Spread StreamReport::Histogram::spread() const
 {
 	Summary::Spread s;
@@ -110,6 +119,8 @@ void StreamReport::begin(const Setup &setup, uint64_t now_ns)
 	rows_.clear();
 	notes_.clear();
 	last_shown_ns_ = 0;
+	router_ = Histogram();
+	router_asked_ = 0;
 	gap_ = shown_gap_ = decode_ = app_wait_ = draw_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
 	arrived_ = shown_ = bytes_ = missing_ = 0;
 	numbered_ = false;
@@ -247,6 +258,23 @@ void StreamReport::reading(const Reading &r, uint64_t now_ns)
 	audio_speed_high_ = std::max(audio_speed_high_, r.audio_speed);
 }
 
+void StreamReport::router_answered(const std::vector<float> &ms, bool wifi, uint64_t now_ns)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(!started_ || end_ns_ || ms.empty())
+		return;
+	wifi_ = wifi;
+	Row &row = row_at(now_ns);
+	for(float took : ms)
+	{
+		// The probe gives up after 300 ms
+		const float counted = took < 0 ? 300.0f : took;
+		router_asked_++;
+		router_.add(counted);
+		row.router_max = std::max(row.router_max, counted);
+	}
+}
+
 void StreamReport::set_weak_link(const std::string &text)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -295,6 +323,9 @@ StreamReport::Summary StreamReport::summary_locked() const
 	s.gap = gap_.spread();
 	s.decode = decode_.spread();
 	s.shown_gap = shown_gap_.spread();
+	s.router = router_.spread();
+	s.router_asked = router_asked_;
+	s.router_late = router_.share_over(s.router.typical + 12.0);
 	s.app_wait = app_wait_.spread();
 	s.display_wait = display_wait_.spread();
 	s.in_app = in_app_.spread();
@@ -501,6 +532,18 @@ StreamReport::Summary StreamReport::summary_locked() const
 	}
 	if(!weak_link_.empty() && (network_named || s.dropouts))
 		s.findings.push_back(weak_link_);
+	// Hold-ups are far too short for the weak link finder, but they show in how evenly the
+	// router answers. A hundred answers are the least to go by.
+	else if(s.gap.p99 > 2.5 * frame_ms && s.router_asked >= 100)
+	{
+		if(s.router_late >= 0.05)
+			s.findings.push_back(fmt("The router here answered unevenly too: usually within %.0f ms, but %.0f %% of its answers took far longer. So hold-ups "
+				"happen between this device and its router%s", s.router.typical, s.router_late * 100.0,
+				wifi_ ? ", on its Wi-Fi. A cable, the 5 GHz band or being closer to the router should help." : ". That connection is worth a look first."));
+		else if(s.router_late <= 0.015)
+			s.findings.push_back(fmt("The router here answered evenly all along (99 %% of its answers within %.0f ms). So the hold-ups are not on this "
+				"device's own connection, but further away: the internet connection here or at home, or how the console is connected.", s.router.p99));
+	}
 	// More than now and then: more than once a minute
 	if((double)s.audio_dry > std::max(3.0, minutes))
 	{
@@ -566,6 +609,9 @@ std::string StreamReport::text(size_t max_rows) const
 	// The ping is measured once, while connecting
 	out += fmt("Network: ping %.0f ms when connecting, loss %.2f %% on average (worst %.1f %%)\n",
 		s.ping_avg, s.loss_avg * 100.0, s.loss_worst * 100.0);
+	if(s.router_asked)
+		out += fmt("The router here: answered in %.1f ms typically, 95 %% within %.1f, 99 %% within %.1f, at worst %.1f (%s)\n",
+			s.router.typical, s.router.p95, s.router.p99, s.router.worst, wifi_ ? "Wi-Fi" : "not known to be Wi-Fi");
 	out += fmt("Video data: %.1f Mbit/s on average, %.1f in the busiest second\n", s.mbit_avg, s.mbit_peak);
 	out += fmt("Sound: %d ms queued typically (between %d and %d), ran dry %s, old sound dropped %s, speed %.3f to %.3f\n",
 		s.audio_typical_ms, s.audio_low_ms, s.audio_high_ms, times(s.audio_dry).c_str(), times(s.audio_dropped).c_str(),
@@ -577,7 +623,7 @@ std::string StreamReport::text(size_t max_rows) const
 	out += "\nSecond by second";
 	if(first)
 		out += fmt(" (the last %d of %d)", (int)(rows_.size() - first), (int)rows_.size());
-	out += "\n   time arrived shown lost unshown  mbit gap_max dec_avg dec_max appwait_max draw_max dispwait_max inapp_avg inapp_max  ping loss% sound_ms speed\n";
+	out += "\n   time arrived shown lost unshown  mbit gap_max dec_avg dec_max appwait_max draw_max dispwait_max inapp_avg inapp_max  ping loss% sound_ms speed router_max\n";
 	size_t note = 0;
 	for(size_t i = 0; i < rows_.size(); i++)
 	{
@@ -595,6 +641,8 @@ std::string StreamReport::text(size_t max_rows) const
 		if(r.has_reading)
 		{
 			out += fmt(" %5.0f %5.1f %8d %5.3f", r.ping, r.loss * 100.0f, r.audio_ms, r.audio_speed);
+			if(r.router_max >= 0)
+				out += fmt(" %10.1f", r.router_max);
 			if(r.audio_dry)
 				notes += fmt("%ssound ran dry", notes.empty() ? "  # " : "; ");
 			if(r.audio_dropped)

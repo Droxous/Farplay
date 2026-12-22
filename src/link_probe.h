@@ -83,6 +83,7 @@ struct LinkSecond
 	int router_bad = 0; // no answer, or a very late one
 	int console_asked = 0;
 	int console_bad = 0;
+	std::vector<float> router_ms; // how long each of the router's answers took, -1 = none came
 };
 
 enum class WeakLink
