@@ -643,7 +643,7 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_n
 	{
 		LOGI("Direct video is off: opening the decoder anew, for pictures in memory");
 		reopen_locked(true);
-		if(!ctx_ || !is_keyframe(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
+		if(!ctx_)
 			return false;
 	}
 	// The console sends the parameter sets on their own, once per stream profile
@@ -659,6 +659,15 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_n
 			decode_locked(header_.data(), header_size_, true);
 			return true;
 		}
+	}
+	if(skip_until_keyframe_ > 0)
+	{
+		// A decoder that has just been opened can't do anything with pictures that build on
+		// earlier ones. The refusal makes the console send a full one. Not forever, in case
+		// it isn't recognised as one.
+		if(!is_keyframe(buf, buf_size, config_.codec != CHIAKI_CODEC_H264) && --skip_until_keyframe_ > 0)
+			return false;
+		skip_until_keyframe_ = 0;
 	}
 	bool ok = decode_locked(buf, buf_size, false, arrival_ns);
 	if(ok)
@@ -698,6 +707,7 @@ void VideoDecoder::reopen_locked(bool hardware)
 	else if(header_size_ > 0)
 		decode_locked(header_.data(), header_size_, true);
 	consecutive_errors_ = 0;
+	skip_until_keyframe_ = 120;
 }
 
 bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only, uint64_t arrival_ns)

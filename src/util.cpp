@@ -67,6 +67,15 @@ std::string base64_encode(const uint8_t *data, size_t size)
 
 bool base64_decode(const std::string &b64, std::vector<uint8_t> &out)
 {
+	// The library's decoder looks up plain characters only and reads past its table for others
+	for(char c : b64)
+	{
+		if((unsigned char)c > 127)
+		{
+			out.clear();
+			return false;
+		}
+	}
 	out.assign(b64.size() + 4, 0);
 	size_t size = out.size();
 	if(chiaki_base64_decode(b64.data(), b64.size(), out.data(), &size) != CHIAKI_ERR_SUCCESS)

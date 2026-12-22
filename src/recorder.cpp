@@ -27,14 +27,20 @@ constexpr size_t kReplayMaxBytes = 400u * 1024 * 1024;
 
 // Arrival times jitter with the network. Pictures and sound are evenly spaced at the
 // console, so follow the even spacing and only lean towards the arrival time.
-double smooth_time(double previous, double step, double arrival)
+// learn: a step that is only roughly known is corrected along the way, so that nothing of a
+// constant difference remains.
+double smooth_time(double previous, double step, double arrival, double *learn = nullptr)
 {
 	if(previous < 0)
 		return arrival;
 	double expected = previous + step;
-	if(std::fabs(arrival - expected) > 150.0)
+	const double off = arrival - expected;
+	if(std::fabs(off) > 150.0)
 		return std::max(arrival, previous + 1.0); // a gap in the stream: start again from the clock
-	return std::max(previous + 1.0, expected + (arrival - expected) * 0.05);
+	if(!learn)
+		return std::max(previous + 1.0, expected + off * 0.05);
+	*learn += off * 0.0025;
+	return std::max(previous + 1.0, expected + off * 0.1);
 }
 
 } // namespace
@@ -181,8 +187,11 @@ void StreamRecorder::on_video(const uint8_t *data, size_t size, int frames_lost)
 		key = VideoDecoder::is_keyframe(data, size, hevc);
 	if(!picture)
 		return; // the parameter sets by themselves
-	double step = 1000.0 / config_.fps * (1 + std::max(0, frames_lost));
-	video_time_ = smooth_time(video_time_, step, (double)arrival);
+	const double asked = 1000.0 / config_.fps;
+	if(video_step_ <= 0)
+		video_step_ = asked;
+	video_time_ = smooth_time(video_time_, video_step_ * (1 + std::max(0, frames_lost)), (double)arrival, &video_step_);
+	video_step_ = std::clamp(video_step_, asked * 0.9, asked * 5.0);
 	if(key)
 		last_key_ms_ = arrival;
 
@@ -479,7 +488,7 @@ bool StreamRecorder::save_replay(const std::string &path, std::string &error)
 		ok = writer->close() && ok;
 		double seconds = (double)(packets.back()->time_ms - origin) / 1000.0;
 		replay_busy_ = false;
-		finish(path, ok, false, true, seconds);
+		finish(path, ok, seconds >= 1, true, seconds);
 	});
 	return true;
 }

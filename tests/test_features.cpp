@@ -560,12 +560,21 @@ TEST(automatic_bitrate_follows_the_connection)
 	CHECK_EQ(v.bitrate, 5000);
 
 	Settings s;
-	s.learned_bitrate_local = 21000;
-	s.learned_bitrate_remote = 6000;
+	s.learned_bitrate_local.of(1080) = 21000;
+	s.learned_bitrate_remote.of(720) = 6000;
 	Settings loaded;
 	CHECK(loaded.from_json(s.to_json()));
-	CHECK_EQ(loaded.learned_bitrate_local, 21000);
-	CHECK_EQ(loaded.learned_bitrate_remote, 6000);
+	CHECK_EQ(loaded.learned_bitrate_local.of(1080), 21000);
+	CHECK_EQ(loaded.learned_bitrate_remote.of(720), 6000);
+	// What 720p can do says nothing about 1080p
+	VideoSettings high, low;
+	low.resolution = 720;
+	CHECK_EQ(high.automatic_bitrate(false, loaded.learned_bitrate_remote), 12000);
+	CHECK_EQ(low.automatic_bitrate(false, loaded.learned_bitrate_remote), 6000);
+	CHECK(loaded.from_json(R"({"version":2,"video":{"learned_bitrate_local":[1,-5,"x",99999999],"learned_bitrate_remote":7}})"));
+	CHECK_EQ(loaded.learned_bitrate_local.of(360), 1);
+	CHECK_EQ(loaded.learned_bitrate_local.of(540), 0);
+	CHECK_EQ(loaded.learned_bitrate_local.of(1080), 99999);
 }
 
 TEST(direct_video_starts_from_its_default_once)

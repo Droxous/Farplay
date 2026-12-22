@@ -160,7 +160,9 @@ bool VideoRenderer::upload_direct(const AVFrame *frame)
 	// The picture is on the graphics card already and gets into the texture there. Nothing
 	// passes through memory, so there is nothing to sharpen there either.
 	DirectTarget target;
-	if(!direct_video_target(frame, target) || (target.format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
+	const bool there = direct_video_target(frame, target);
+	late_ = !there && target.late;
+	if(!there || (target.format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
 		|| (target.format == SDL_PIXELFORMAT_P010 && !supports_p010_))
 		return false;
 #if !defined(_WIN32)
@@ -187,10 +189,14 @@ bool VideoRenderer::upload_direct(const AVFrame *frame)
 
 bool VideoRenderer::upload(const AVFrame *frame)
 {
-	if(!frame || frame->width <= 0 || frame->height <= 0 || !frame->data[0])
+	late_ = false;
+	if(!frame || frame->width <= 0 || frame->height <= 0)
 		return false;
+	// Asked first: most kinds of picture on the graphics chip have nothing in data[0]
 	if(direct_video_frame(frame))
 		return upload_direct(frame);
+	if(!frame->data[0])
+		return false;
 	int w = frame->width, h = frame->height;
 	SDL_Colorspace cs = frame_colorspace(frame);
 	bool ok = false;
@@ -294,6 +300,9 @@ bool VideoRenderer::upload(const AVFrame *frame)
 		}
 		return false;
 	}
+	// Nothing on screen belongs to the decoder any more
+	for(AVFrame *&kept : kept_)
+		av_frame_free(&kept);
 	has_picture_ = fresh_ = true;
 	return true;
 }

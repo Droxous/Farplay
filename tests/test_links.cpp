@@ -82,6 +82,11 @@ TEST(weak_link_says_nothing_without_reason)
 	for(int i = 0; i < 100; i++)
 		watch.second(true, answers(2, 2));
 	CHECK(watch.verdict() == WeakLink::Unknown);
+	// Unless they answered all through it
+	LinkWatch fine;
+	for(int i = 0; i < 100; i++)
+		fine.second(true, answers(0, 0));
+	CHECK(fine.verdict() == WeakLink::Neither);
 	CHECK(weak_link_text(WeakLink::Unknown, LinkMedium::Wifi).empty());
 	CHECK(weak_link_label(WeakLink::Neither, LinkMedium::Wifi).empty());
 	for(WeakLink link : {WeakLink::ThisSide, WeakLink::ConsoleSide, WeakLink::BeyondRouter, WeakLink::Neither})

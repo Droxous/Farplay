@@ -786,8 +786,8 @@ std::string Settings::to_json() const
 		{"bad_connection", (int)bad_connection},
 		{"auto_step_local", auto_step_local},
 		{"auto_step_remote", auto_step_remote},
-		{"learned_bitrate_local", learned_bitrate_local},
-		{"learned_bitrate_remote", learned_bitrate_remote},
+		{"learned_bitrate_local", learned_bitrate_local.kbps},
+		{"learned_bitrate_remote", learned_bitrate_remote.kbps},
 	};
 	j["audio"] = {
 		{"volume", volume},
@@ -908,10 +908,16 @@ bool Settings::from_json(const std::string &text)
 			if(video_remote == untouched)
 				video_remote.bitrate = 0;
 		}
-		get(*it, "learned_bitrate_local", learned_bitrate_local);
-		get(*it, "learned_bitrate_remote", learned_bitrate_remote);
-		learned_bitrate_local = std::clamp(learned_bitrate_local, 0, 99999);
-		learned_bitrate_remote = std::clamp(learned_bitrate_remote, 0, 99999);
+		for(auto &[name, learned] : {std::pair<const char *, LearnedBitrates *>{"learned_bitrate_local", &learned_bitrate_local},
+			{"learned_bitrate_remote", &learned_bitrate_remote}})
+		{
+			auto list = it->find(name);
+			if(list == it->end() || !list->is_array())
+				continue;
+			for(size_t i = 0; i < learned->kbps.size() && i < list->size(); i++)
+				if((*list)[i].is_number_integer())
+					learned->kbps[i] = (int)std::clamp<int64_t>((*list)[i].get<int64_t>(), 0, 99999);
+		}
 		get(*it, "hardware_decoding", hardware_decoding);
 		// It used to be off unless switched on, and the file doesn't tell whether that was a
 		// choice. So everybody starts from the default once more.

@@ -163,8 +163,24 @@ void StreamReport::arrived(uint64_t now_ns, size_t bytes, int missing)
 		double gap = (double)(now_ns - last_arrival_ns_) / 1e6;
 		gap_.add(gap);
 		row.gap_max = std::max(row.gap_max, (float)gap);
+		// Sound that hasn't come back yet has a gap as well
+		if(gap >= kPauseMs && last_sound_ns_ && now_ns > last_sound_ns_)
+			row.sound_gap_max = std::max(row.sound_gap_max, (float)((double)(now_ns - last_sound_ns_) / 1e6));
 	}
 	last_arrival_ns_ = now_ns;
+}
+
+void StreamReport::sound_arrived(uint64_t now_ns)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if(!started_ || end_ns_)
+		return;
+	if(last_sound_ns_ && now_ns > last_sound_ns_)
+	{
+		Row &row = row_at(now_ns);
+		row.sound_gap_max = std::max(row.sound_gap_max, (float)((double)(now_ns - last_sound_ns_) / 1e6));
+	}
+	last_sound_ns_ = now_ns;
 }
 
 void StreamReport::shown(const Picture &p)
@@ -304,7 +320,7 @@ StreamReport::Summary StreamReport::summary_locked() const
 		size_t to = std::min(i + 1, rows_.size() - 1);
 		bool dry = false;
 		for(size_t k = from; k <= to; k++)
-			dry = dry || rows_[k].audio_dry > 0;
+			dry = dry || rows_[k].audio_dry > 0 || rows_[k].sound_gap_max > kPauseMs / 2;
 		if(!dry)
 		{
 			s.pauses_with_sound++;
@@ -367,7 +383,7 @@ StreamReport::Summary StreamReport::summary_locked() const
 	// Whether the network has been named as a cause already, for the wording further down
 	bool network_named = false;
 	double lost_share = (double)s.lost / (double)(s.arrived + s.lost);
-	if(lost_share > 0.003 || s.loss_avg > 0.005)
+	if(lost_share > 0.003)
 	{
 		s.trouble = true;
 		network_named = true;
@@ -375,6 +391,9 @@ StreamReport::Summary StreamReport::summary_locked() const
 			"to the router, helps most; a lower bitrate or resolution in Settings > Video does too.",
 			(unsigned long long)s.lost, lost_share * 100.0));
 	}
+	else if(s.loss_avg > 0.005)
+		s.findings.push_back(fmt("%.1f %% of the data was lost on the way, but nearly all of it could be repaired: hardly any picture suffered.",
+			s.loss_avg * 100.0));
 	if(s.pauses > s.pauses_with_sound)
 	{
 		s.trouble = true;

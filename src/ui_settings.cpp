@@ -129,7 +129,8 @@ void App::draw_video_settings(const char *id, VideoSettings &video, bool &change
 		row("Video format", "H.265 looks better at the same bitrate (PS5 only). HDR needs an HDR game and is shown tone-mapped.");
 		changed |= choice<ChiakiCodec>("##codec", video.codec, {{CHIAKI_CODEC_H264, "H.264"}, {CHIAKI_CODEC_H265, "H.265 (HEVC)"}, {CHIAKI_CODEC_H265_HDR, "H.265 with HDR"}});
 		const bool home = &video == &settings.video_local;
-		int &learned = home ? settings.learned_bitrate_local : settings.learned_bitrate_remote;
+		LearnedBitrates &all_learned = home ? settings.learned_bitrate_local : settings.learned_bitrate_remote;
+		const int learned = all_learned.of(video.resolution);
 		const int automatic = video.automatic_bitrate(home, learned);
 		char desc[256];
 		SDL_snprintf(desc, sizeof(desc), learned > 0
@@ -148,7 +149,7 @@ void App::draw_video_settings(const char *id, VideoSettings &video, bool &change
 			row("Learned bitrate", "Worth doing after a change to the network, such as a new cable or router.");
 			if(ui::button("Start over", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
 			{
-				learned = 0;
+				all_learned = LearnedBitrates();
 				changed = true;
 			}
 		}

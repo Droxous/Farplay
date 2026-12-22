@@ -903,6 +903,59 @@ TEST(recording_starts_at_a_full_picture)
 	SDL_RemovePath(path.c_str());
 }
 
+TEST(recorded_times_follow_a_console_that_sends_fewer_pictures)
+{
+	// 50 a second were asked for. Whatever really comes, pictures and sound keep together.
+	for(int every_ms : {20, 22, 25, 33, 40})
+	{
+		std::string path = temp_file("farplay-test-rate.mkv");
+		Feed feed;
+		std::string error;
+		CHECK(feed.recorder.start_recording(path, error));
+		std::vector<int64_t> arrivals;
+		int64_t next_picture = 0;
+		for(feed.now = 0; feed.now < 12000; feed.now++)
+		{
+			if(feed.now >= next_picture)
+			{
+				const bool key = arrivals.empty();
+				Bytes picture = h264_picture(key, picture_mark(++feed.pictures), key ? 1000 : 120);
+				feed.recorder.on_video(picture.data(), picture.size(), 0);
+				arrivals.push_back(feed.now);
+				next_picture += every_ms;
+			}
+			if(feed.now % 10 == 0)
+				feed.recorder.on_audio(kOpusPacket.data(), kOpusPacket.size());
+		}
+		feed.recorder.stop_recording();
+		StreamRecorder::Finished finished;
+		CHECK(feed.wait_finished(finished));
+		CHECK(finished.ok);
+		ParsedFile parsed = parse(read_file(path));
+		CHECK(parsed.ok);
+		size_t n = 0;
+		int64_t previous = -1;
+		double worst_step = 0, worst_late = 0;
+		for(const Block &b : parsed.blocks)
+		{
+			if(b.track == 2 || n >= arrivals.size())
+				continue;
+			// After the first seconds it has found its pace
+			if(n * (size_t)every_ms > 5000)
+			{
+				worst_step = std::max(worst_step, std::fabs((double)(b.time_ms - previous - every_ms)));
+				worst_late = std::max(worst_late, std::fabs((double)(b.time_ms - arrivals[n])));
+			}
+			previous = b.time_ms;
+			n++;
+		}
+		CHECK_EQ(n, arrivals.size());
+		CHECK(worst_step <= 2);
+		CHECK(worst_late <= 6);
+		SDL_RemovePath(path.c_str());
+	}
+}
+
 TEST(instant_replay_keeps_the_last_seconds)
 {
 	std::string path = temp_file("farplay-test-replay.mkv");

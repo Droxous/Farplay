@@ -319,6 +319,12 @@ std::string describe_quit_reason(ChiakiQuitReason reason, const std::string &det
 			text = psn ? "The connection through PlayStation Network couldn't be set up."
 				: "The console didn't accept the session. If you recently reset the console or changed accounts, pair with it again.";
 			break;
+		case CHIAKI_QUIT_REASON_NONE:
+			// What the streaming core leaves when no path for the picture could be opened
+			text = psn ? "The console couldn't be reached over the internet. Some routers and mobile networks block the "
+					"direct path Remote Play needs; try another network."
+				: "The session ended unexpectedly.";
+			break;
 		default:
 			text = "The session ended unexpectedly.";
 			break;
@@ -439,6 +445,8 @@ bool App::init(int argc, char **argv)
 		{
 			case Settings::LoadResult::Recovered:
 				toast("The settings file was damaged. The settings from an earlier start are used.");
+				// Into a file of their own right away: another start without one would be the first
+				save_settings();
 				break;
 			case Settings::LoadResult::Damaged:
 				toast("The settings file was damaged and couldn't be repaired. Consoles have to be paired again.");
@@ -1409,6 +1417,8 @@ void App::keep_stream_report()
 	if(!session_ || !session_->report().started())
 		return;
 	session_->finish_report();
+	if(!settings.stream_reports)
+		return;
 	const StreamReport &report = session_->report();
 	StreamReport::Summary summary = report.summary();
 	report_text_ = report.text();
@@ -1562,7 +1572,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	if(was_connected)
 		show_confirm("Connection lost", text, "Reconnect", [this, console, psn, controller_only] {
 			ConsoleEntry *current = find_console(console.key());
-			connect_to(current ? *current : console, psn, controller_only);
+			connect_to(current && (psn || !current->address.empty()) ? *current : console, psn, controller_only);
 		});
 	else
 		show_message("Couldn't connect", text);
@@ -2077,17 +2087,19 @@ void App::handle_event(const SDL_Event &event)
 			if(!is_mobile_platform() && !(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.which == SDL_TOUCH_MOUSEID))
 				ui::g_prefer_onscreen_keys = false;
 			pad_navigation_ = false;
+			key_navigation_ = event.type == SDL_EVENT_KEY_DOWN;
 			break;
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 			ui::g_prefer_onscreen_keys = true;
 			pad_navigation_ = true;
+			key_navigation_ = false;
 			break;
 		case SDL_EVENT_FINGER_DOWN:
 			ui::g_prefer_onscreen_keys = true;
-			pad_navigation_ = false;
+			pad_navigation_ = key_navigation_ = false;
 			break;
 		case SDL_EVENT_MOUSE_MOTION:
-			pad_navigation_ = false;
+			pad_navigation_ = key_navigation_ = false;
 			if(!mouse_captured_)
 				last_mouse_activity_ms_ = SDL_GetTicks();
 			break;
@@ -2117,6 +2129,8 @@ void App::handle_event(const SDL_Event &event)
 		}
 	}
 
+	if(event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+		gamepads_.rest_motion();
 	if(streaming_input())
 	{
 		if(stream_handle_hotkey(event))
@@ -2127,9 +2141,16 @@ void App::handle_event(const SDL_Event &event)
 		// The game has the keyboard and controllers; the interface only follows the pointer and the window
 		bool for_imgui = !(event.type >= SDL_EVENT_KEY_DOWN && event.type < SDL_EVENT_MOUSE_MOTION)
 			&& !(event.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+		// It has to hear which controllers there are, or the menu doesn't listen to one that came later
+		if(event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+			for_imgui = true;
 		// While the stream holds the pointer, the mouse is a controller as well
 		if(mouse_captured_ && event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_REMOVED)
 			for_imgui = false;
+		// Something pressed in the menu may be let go in the game. The interface would take it
+		// for still held, and ignore the next press.
+		if(event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
+			for_imgui = true;
 		if(for_imgui)
 			ImGui_ImplSDL3_ProcessEvent(&event);
 		session_->handle_event(event);
@@ -2293,7 +2314,9 @@ bool App::iterate()
 		}
 	}
 
-	if(settings_dirty_ && now - settings_dirty_ms_ > kSettingsSaveDelayMs)
+	// Writing a file can hold the picture up for a moment. During a game that can wait a
+	// little, as small things such as the place of the window are all that changes then.
+	if(settings_dirty_ && now - settings_dirty_ms_ > (streaming_input() ? 60 * 1000 : kSettingsSaveDelayMs))
 		save_settings();
 
 	// Where broadcasts find nothing (some networks drop them, iPhones may not send them),
@@ -2389,7 +2412,10 @@ bool App::iterate()
 		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
 		|| (screen_ == Screen::Home && consoles_.empty());
 	// Animations don't need more than the display can show, with or without vsync
-	bool animation_due = animating && now - last_render_ms_ >= (screen_ == Screen::Stream && !direction_held ? 250u : 16u);
+	// The sign that consoles are still being looked for can be there for hours: half the
+	// pictures do for it
+	const bool only_searching = screen_ == Screen::Home && toasts_.empty() && dialog_ == Dialog::None && !direction_held;
+	bool animation_due = animating && now - last_render_ms_ >= (direction_held ? 16u : screen_ == Screen::Stream ? 250u : only_searching ? 33u : 16u);
 
 	// While pictures keep coming, the interface is drawn together with the next one. A frame
 	// of its own in between would take that picture's turn on the display and make it late.
@@ -2427,8 +2453,8 @@ void App::render()
 		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
 
 	// With a controller in hand the selection has to be visible: without it the first
-	// presses would do nothing
-	if(pad_navigation_ && !streaming_input())
+	// presses would do nothing. The same goes for the stream menu opened with a key.
+	if((pad_navigation_ || (key_navigation_ && stream_menu_open_)) && !streaming_input())
 		ImGui::SetNavCursorVisible(true);
 
 	ImGui_ImplSDLRenderer3_NewFrame();
@@ -2718,7 +2744,7 @@ void App::settle_auto_quality()
 			next = step;
 			if(learned != used.bitrate)
 			{
-				(stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote) = learned;
+				(stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote).of(used.resolution) = learned;
 				mark_settings_dirty();
 				LOGI("Automatic bitrate: %d of %d seconds were unstable at %d kbit/s, the next stream uses %d", unstable, seconds, used.bitrate, learned);
 				char text[128];
@@ -3046,7 +3072,8 @@ void App::dispose_session()
 {
 	if(!session_)
 		return;
-	if(!session_->is_psn())
+	// One that is over goes at once. One that is still connecting may take its time.
+	if(!session_->is_psn() && session_->quit_received())
 	{
 		session_.reset();
 		return;

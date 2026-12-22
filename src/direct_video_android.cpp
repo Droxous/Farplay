@@ -81,7 +81,7 @@ struct PictureQueue
 	}
 
 	// The decoder hands a picture over in the background, usually well within a millisecond
-	// or two. False if there is nothing at all to show.
+	// or two. False if it takes longer.
 	bool wait_for(int64_t wanted_ns)
 	{
 		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
@@ -96,7 +96,7 @@ struct PictureQueue
 				return true;
 			std::unique_lock<std::mutex> lock(mutex);
 			if(!arrived.wait_until(lock, until, [&] { return arrivals != seen; }))
-				return shown != nullptr; // late: the one from before stays for another moment
+				return false;
 		}
 	}
 };
@@ -220,7 +220,14 @@ bool direct_video_target(const AVFrame *frame, DirectTarget &target)
 {
 	PictureQueue *queue = queue_of(frame);
 	// Its time is the one that was given to the decoder, in millionths of a second
-	if(!queue || !queue->wait_for(frame->pts == AV_NOPTS_VALUE ? 0 : frame->pts * 1000))
+	target = DirectTarget();
+	if(!queue)
+		return false;
+	const bool in_time = queue->wait_for(frame->pts == AV_NOPTS_VALUE ? 0 : frame->pts * 1000);
+	// Late: the one that did arrive last is shown for another moment. If there is none, or
+	// it is still one of another size, this picture is left out.
+	target.late = !in_time;
+	if(!queue->shown)
 		return false;
 	AHardwareBuffer *buffer = nullptr;
 	AImageCropRect crop = {};
@@ -231,7 +238,7 @@ bool direct_video_target(const AVFrame *frame, DirectTarget &target)
 	// The picture has to be in the upper left corner, and all of it
 	if(crop.left != 0 || crop.top != 0 || (int)desc.width < frame->width || (int)desc.height < frame->height)
 		return false;
-	target = DirectTarget();
+	target.late = false;
 	target.format = SDL_PIXELFORMAT_EXTERNAL_OES;
 	target.width = (int)desc.width;
 	target.height = (int)desc.height;

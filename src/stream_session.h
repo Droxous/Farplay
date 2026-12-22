@@ -210,6 +210,7 @@ class StreamSession
 		ChiakiOpusEncoder opus_encoder_{};
 		bool opus_initialized_ = false;
 		std::thread psn_thread_;
+		std::thread stop_thread_;
 		std::atomic<bool> psn_cancelled_{false};
 
 		VideoDecoder decoder_;
@@ -240,6 +241,7 @@ class StreamSession
 		bool mic_muted_ = true;
 		// Cleared before the session's connection goes away, so the audio thread stops feeding it
 		std::atomic<bool> mic_live_{false};
+		bool open_mic();
 
 		SDL_FRect video_rect_{};
 		std::atomic<int> haptics_mode_{0};
@@ -265,6 +267,8 @@ class StreamSession
 		std::atomic<int> rumble_intensity_{0x00}; // negative = turned off on the console
 		int trigger_intensity_ = 0x00;
 		Uint64 last_haptics_probe_ms_ = 0;
+		static constexpr int kHapticsProbes = 4;
+		int haptics_probes_ = kHapticsProbes;
 
 		// Haptics -> rumble for controllers without audio haptics (streaming thread)
 		float rumble_accum_left_ = 0, rumble_accum_right_ = 0;
@@ -302,6 +306,7 @@ class StreamSession
 		static constexpr int kDirectChecks = 30;
 		int direct_checks_left_ = 0;
 		int direct_shown_ = 0;
+		int direct_late_ = 0; // pictures in a row
 		void check_direct_picture(const AVFrame *frame);
 		void stop_direct_video(const char *why);
 		// Sharpening that needs the picture in memory, where a direct picture never is

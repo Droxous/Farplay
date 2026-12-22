@@ -11,6 +11,7 @@
 #include <chiaki/videoreceiver.h>
 
 #include <cstring>
+#include <system_error>
 
 namespace fp {
 
@@ -100,6 +101,8 @@ StreamSession::~StreamSession()
 			chiaki_holepunch_main_thread_cancel(session_.holepunch_session, true);
 		psn_thread_.join();
 	}
+	if(stop_thread_.joinable())
+		stop_thread_.join();
 	if(session_started_)
 	{
 		chiaki_session_stop(&session_);
@@ -247,6 +250,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			direct_why_ = "the decoder couldn't work with the graphics device the app draws with";
 		direct_checks_left_ = direct_video_ ? kDirectChecks : 0;
 		direct_shown_ = 0;
+		direct_late_ = 0;
 		if(direct_asked_)
 			LOGI("Direct video: %s", direct_text().c_str());
 		decoder_.set_direct_output(direct_video_ && !sharpens_in_memory());
@@ -471,7 +475,25 @@ void StreamSession::stop()
 	mic_live_ = false;
 	mic_.set_paused(true);
 	if(session_started_)
-		chiaki_session_stop(&session_);
+	{
+		if(!connected_ && session_.holepunch_session)
+			chiaki_holepunch_main_thread_cancel(session_.holepunch_session, false);
+		// While it is still connecting, the streaming core only listens between one step and
+		// the next, which can take many seconds. The window must not stand still for that.
+		if(connected_)
+			chiaki_session_stop(&session_);
+		else if(!stop_thread_.joinable())
+		{
+			try
+			{
+				stop_thread_ = std::thread([this] { chiaki_session_stop(&session_); });
+			}
+			catch(const std::system_error &)
+			{
+				chiaki_session_stop(&session_);
+			}
+		}
+	}
 	else if(psn_thread_.joinable() && session_.holepunch_session)
 		chiaki_holepunch_main_thread_cancel(session_.holepunch_session, false);
 }
@@ -510,6 +532,21 @@ void StreamSession::keyboard_finish(bool accept)
 		chiaki_session_keyboard_reject(&session_);
 }
 
+bool StreamSession::open_mic()
+{
+	const bool opened = mic_.open(settings_.audio_in_device, kMicChannels, kMicRate, kMicFrameSamples,
+		[this](int16_t *samples, size_t count) {
+			if(!mic_live_)
+				return;
+			if(reduce_noise_)
+				noise_reducer_.process(samples, count / kMicChannels, kMicChannels);
+			chiaki_opus_encoder_frame(samples, &opus_encoder_);
+		});
+	if(opened)
+		mic_.set_paused(mic_muted_);
+	return opened;
+}
+
 bool StreamSession::toggle_mic()
 {
 	if(!audio_ready_ || !session_started_ || quit_received_)
@@ -518,15 +555,7 @@ bool StreamSession::toggle_mic()
 	// or the one in use is gone
 	if(mic_muted_ && !mic_.usable(settings_.audio_in_device))
 	{
-		bool opened = mic_.open(settings_.audio_in_device, kMicChannels, kMicRate, kMicFrameSamples,
-			[this](int16_t *samples, size_t count) {
-				if(!mic_live_)
-					return;
-				if(reduce_noise_)
-					noise_reducer_.process(samples, count / kMicChannels, kMicChannels);
-				chiaki_opus_encoder_frame(samples, &opus_encoder_);
-			});
-		if(!opened)
+		if(!open_mic())
 		{
 			LOGE("No microphone could be opened, leaving it muted");
 			return false;
@@ -574,20 +603,36 @@ bool StreamSession::handle_event(const SDL_Event &event)
 	{
 		case SDL_EVENT_AUDIO_DEVICE_ADDED:
 			if(!event.adevice.recording)
+			{
 				audio_.devices_changed();
+				haptics_probes_ = kHapticsProbes;
+			}
 			return false;
 		case SDL_EVENT_AUDIO_DEVICE_REMOVED:
 			if(event.adevice.recording)
+			{
+				// The microphone in use is gone: go on with what there is now, or say it is off
+				if(!mic_muted_ && !mic_.usable(settings_.audio_in_device) && !open_mic())
+				{
+					LOGW("The microphone is gone, so it is muted now");
+					toggle_mic();
+				}
 				return false;
+			}
 			audio_.devices_changed();
 			// It may have been the controller; a later probe reopens it if it is still there
 			haptics_.close();
+			haptics_probes_ = kHapticsProbes;
 			return false;
 		case SDL_EVENT_GAMEPAD_ADDED:
 		case SDL_EVENT_GAMEPAD_REMOVED:
 			last_haptics_probe_ms_ = 0;
-			if(settings_.touch_controls == TouchControlsMode::Auto && event.type == SDL_EVENT_GAMEPAD_ADDED)
+			haptics_probes_ = kHapticsProbes;
+			if(settings_.touch_controls == TouchControlsMode::Auto && event.type == SDL_EVENT_GAMEPAD_ADDED && touch_.visible())
+			{
 				touch_.set_visible(false);
+				input_dirty_ = true; // a finger that was on a button isn't any more
+			}
 			return false;
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 			if(settings_.touch_controls == TouchControlsMode::Auto && touch_.visible())
@@ -702,10 +747,30 @@ bool StreamSession::update()
 {
 	Uint64 now = SDL_GetTicks();
 
+	// Before anything that takes time, such as the picture
+	if(!input_blocked_ && keyboard_.tick(now))
+		input_dirty_ = true;
+	if(session_started_ && !quit_received_)
+	{
+		if(input_dirty_)
+		{
+			input_dirty_ = false;
+			collect_local_input();
+			send_input(false);
+		}
+		else
+			input_tick();
+		if(connected_ && now >= last_send_ms_ + kInputKeepaliveMs)
+			send_input(true);
+	}
+
 	if(settings_.haptics == HapticsMode::Auto && !haptics_.is_open() && gamepads_.has_dualsense()
-		&& now - last_haptics_probe_ms_ > kHapticsProbeIntervalMs)
+		&& haptics_probes_ > 0 && now - last_haptics_probe_ms_ > kHapticsProbeIntervalMs)
 	{
 		last_haptics_probe_ms_ = now;
+		// Opening a sound device takes a moment. One that isn't there after a few tries, or
+		// is set up in a way that doesn't work, is looked for again when something changes.
+		haptics_probes_--;
 		if(haptics_.open())
 			gamepads_.rumble(0, 0); // the rumble stand-in is no longer needed
 	}
@@ -741,7 +806,10 @@ bool StreamSession::update()
 		new_picture = renderer_.upload(frame);
 		if(new_picture && direct_checks_left_ > 0 && direct_video_frame(frame))
 			check_direct_picture(frame);
-		if(!new_picture && direct_video_frame(frame))
+		// Not delivered in time by the decoder: that happens. If it goes on, it is no use.
+		direct_late_ = !new_picture && renderer_.picture_late() ? direct_late_ + 1 : 0;
+		const bool left_out = direct_late_ > 0 && direct_late_ <= 60;
+		if(!new_picture && direct_video_frame(frame) && !left_out)
 		{
 			stop_direct_video("a picture couldn't be shown straight from the graphics card");
 			if(AVFrame *copy = VideoDecoder::download(frame))
@@ -752,8 +820,13 @@ bool StreamSession::update()
 			}
 		}
 		picture_pending_ = new_picture;
-		av_frame_free(&shown_frame_);
-		shown_frame_ = frame;
+		if(left_out)
+			av_frame_free(&frame);
+		else
+		{
+			av_frame_free(&shown_frame_);
+			shown_frame_ = frame;
+		}
 		fps_window_frames_++;
 	}
 	if(connected_ && !quit_received_ && now - last_reading_ms_ >= 1000)
@@ -767,21 +840,6 @@ bool StreamSession::update()
 		fps_window_start_ = now;
 	}
 
-	if(!input_blocked_ && keyboard_.tick(now))
-		input_dirty_ = true;
-	if(session_started_ && !quit_received_)
-	{
-		if(input_dirty_)
-		{
-			input_dirty_ = false;
-			collect_local_input();
-			send_input(false);
-		}
-		else
-			input_tick();
-		if(connected_ && now >= last_send_ms_ + kInputKeepaliveMs)
-			send_input(true);
-	}
 	return new_picture;
 }
 
@@ -1037,7 +1095,8 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 				if(room > 0)
 					LOGI("Room for arriving stream data: %d KB", room / 1024);
 			}
-			if(settings_.stream_reports && !params_.controller_only)
+			// Kept in any case: automatic bitrate looks at it as well
+			if(!params_.controller_only)
 			{
 				StreamReport::Setup setup;
 				setup.app_version = app_version_text();
@@ -1231,6 +1290,7 @@ void StreamSession::opus_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 
 void StreamSession::audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
 {
+	((StreamSession *)user)->report_.sound_arrived(SDL_GetTicksNS());
 	((StreamSession *)user)->audio_.push(buf, samples_count);
 }
 

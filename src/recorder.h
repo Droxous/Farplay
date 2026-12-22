@@ -109,6 +109,9 @@ class StreamRecorder
 		std::deque<PacketPtr> replay_;
 		size_t replay_bytes_ = 0;
 		double video_time_ = -1, audio_time_ = -1;
+		// How far apart the pictures really come, in ms. A console doesn't always send as many
+		// as it was asked for.
+		double video_step_ = 0;
 		int64_t last_key_ms_ = -1;
 		uint64_t last_request_ms_ = 0;
 

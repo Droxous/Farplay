@@ -118,6 +118,8 @@ class StreamReport
 		// missing: how many pictures the console numbered between the last one that got here
 		// and this one, -1 = not known
 		void arrived(uint64_t now_ns, size_t bytes, int missing = -1);
+		// Sound data came in, whether or not there is a device to play it
+		void sound_arrived(uint64_t now_ns);
 		void shown(const Picture &picture);
 		void reading(const Reading &reading, uint64_t now_ns);
 		// A sentence about which part of the network was the weak one, empty = not known
@@ -150,7 +152,7 @@ class StreamReport
 		{
 			uint32_t arrived = 0, shown = 0, bytes = 0;
 			uint32_t lost = 0, missing = 0, replaced = 0, skipped = 0, errors = 0;
-			float gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
+			float gap_max = 0, sound_gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
 			float ping = 0, loss = 0;
 			int audio_ms = -1;
 			float audio_speed = 1.0f;
@@ -169,6 +171,7 @@ class StreamReport
 		uint64_t begin_ns_ = 0;
 		uint64_t end_ns_ = 0;
 		uint64_t last_arrival_ns_ = 0;
+		uint64_t last_sound_ns_ = 0;
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
 		Histogram gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;

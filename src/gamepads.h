@@ -78,6 +78,9 @@ class Gamepads
 		bool handle_event(const SDL_Event &event);
 		// Goes up with every change of the state
 		uint32_t changes() const { return changes_; }
+		// Without the keyboard focus no more motion is reported. What was reported last must
+		// not go on for as long as that lasts: a turn would never end.
+		void rest_motion();
 
 		// Combined state of all controllers
 		ChiakiControllerState state() const;

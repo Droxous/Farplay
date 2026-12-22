@@ -58,6 +58,21 @@ struct StreamSessionTestAccess
 		event.quit.reason = reason;
 		session.handle_event_main(event, std::string());
 	}
+	// As the streaming core is while it tries out the connection: it listens to nobody
+	static std::thread busy_until(StreamSession &session, const std::atomic<bool> &over)
+	{
+		std::atomic<bool> begun{false};
+		std::thread out([&session, &begun, &over] {
+			chiaki_mutex_lock(&session.session_.state_mutex);
+			begun = true;
+			while(!over)
+				SDL_Delay(1);
+			chiaki_mutex_unlock(&session.session_.state_mutex);
+		});
+		while(!begun)
+			SDL_Delay(1);
+		return out;
+	}
 	// As if it went through PlayStation Network, which is taken down in the background
 	static void through_psn(StreamSession &session, bool on = true) { session.params_.psn = on; }
 	static ChiakiControllerState sent(StreamSession &session)
@@ -77,6 +92,8 @@ struct AppTestAccess
 {
 	static int frames_drawn(App &app) { return app.frame_count_; }
 	static void redraw(App &app) { app.request_redraw(); }
+	static void end(App &app) { app.end_session(); }
+	static bool taking_down(App &app) { return app.session_ending(); }
 	static void apply_settings(App &app) { app.apply_settings(); }
 	static StreamSession *session(App &app) { return app.session_.get(); }
 	static bool session_going(App &app) { return app.pending_session_delete_; }
@@ -915,6 +932,108 @@ TEST(app_sends_a_press_while_the_picture_waits_for_the_display)
 	CHECK(!StreamSessionTestAccess::reads_controllers_aside(*session));
 }
 
+TEST(app_goes_on_when_connecting_is_cancelled)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	const ConsoleEntry *console = AppTestAccess::console(app, "Test PS5");
+	CHECK(console != nullptr);
+	if(!console)
+		return;
+	AppTestAccess::connect(app, *console);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	StreamSession *session = AppTestAccess::session(app);
+	if(!session)
+		return;
+	StreamSessionTestAccess::on_its_own(*session);
+	std::atomic<bool> over{false};
+	std::thread busy = StreamSessionTestAccess::busy_until(*session, over);
+	// Would the app wait for it, it would do so for good
+	std::thread rescue([&over] {
+		for(int i = 0; i < 2000 && !over; i++)
+			SDL_Delay(10);
+		CHECK(over);
+		over = true;
+	});
+	AppTestAccess::cancel(app);
+	run.step(100);
+	// Even when the session is given up while the streaming core is still at it
+	AppTestAccess::end(app);
+	run.step(100);
+	over = true;
+	busy.join();
+	rescue.join();
+	CHECK(run_until(app, 10000, [&] { return !AppTestAccess::taking_down(app); }));
+}
+
+TEST(app_keeps_recovered_settings)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	run.app->shutdown();
+	// The file is damaged. The next start takes the copy from the start before, and writes it
+	// down right away: if that one is ended the hard way, the pairing would be gone otherwise.
+	Settings good;
+	CHECK(good.load(run.path));
+	CHECK(good.save(run.path + ".bak"));
+	CHECK(SDL_SaveFile(run.path.c_str(), "{\"version\":", 11));
+	run.app = std::make_unique<App>();
+	const char *args[] = {"farplay", "--settings", run.path.c_str(), "--size", "800x600"};
+	CHECK(run.app->init(5, (char **)args));
+	Settings after;
+	CHECK(after.load(run.path));
+	CHECK_EQ(after.registered_hosts.size(), (size_t)1);
+	SDL_RemovePath((run.path + ".damaged").c_str());
+}
+
+TEST(app_menu_listens_the_second_time)
+{
+	AppRun run(nullptr, true);
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	App &app = *run.app;
+	// Enter closes the menu when it goes down and comes up in the game. That must not make
+	// the menu deaf to the next one.
+	for(int i = 0; i < 3; i++)
+	{
+		run.tap(SDL_SCANCODE_F1);
+		run.step(200);
+		CHECK(AppTestAccess::menu(app));
+		run.tap(SDL_SCANCODE_RETURN);
+		run.step();
+		CHECK(!AppTestAccess::menu(app));
+	}
+	// A controller that is switched on during the stream works in the menu as well
+	SDL_CloseJoystick(run.pad);
+	SDL_DetachVirtualJoystick(run.pad_id);
+	run.step(200);
+	SDL_VirtualJoystickDesc desc;
+	SDL_INIT_INTERFACE(&desc);
+	desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+	desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+	desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+	desc.name = "Farplay late controller";
+	run.pad_id = SDL_AttachVirtualJoystick(&desc);
+	run.pad = SDL_OpenJoystick(run.pad_id);
+	CHECK(run.pad != nullptr);
+	run.step(200);
+	run.tap(SDL_SCANCODE_F1);
+	run.step(200);
+	CHECK(AppTestAccess::menu(app));
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_SOUTH, true);
+	run_until(app, 1000, [&] { return !AppTestAccess::menu(app); });
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK(run_until(app, 5000, [&] { return !AppTestAccess::menu(app); }));
+}
+
 TEST(app_keys_during_a_stream)
 {
 	AppRun run([](Settings &s) {
@@ -1125,7 +1244,7 @@ TEST(app_offers_a_lower_resolution_when_the_connection_stays_bad)
 		app.settings.video_remote.bitrate = 20000;
 		AppTestAccess::settle(app, 600, 100);
 		CHECK_EQ(app.settings.auto_step_remote, 1);
-		CHECK_EQ(app.settings.learned_bitrate_remote, 9000);
+		CHECK_EQ(app.settings.learned_bitrate_remote.of(1080), 9000);
 		app.settings = before;
 	}
 	// A bad moment is nothing yet

@@ -269,6 +269,7 @@ class App
 		bool resume_psn_ = false, resume_controller_only_ = false;
 		// The last input came from a controller: show where it is on the screen
 		bool pad_navigation_ = false;
+		bool key_navigation_ = false;
 		bool background_ = false;
 		bool initialized_ = false;
 		std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);

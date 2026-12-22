@@ -182,6 +182,7 @@ class VideoDecoder
 		std::string description_;
 		AVPacket *packet_ = nullptr;
 		int consecutive_errors_ = 0;
+		int skip_until_keyframe_ = 0; // how many more pictures to refuse until one comes
 		// The stream's parameter sets (sent once, apart from the pictures), padded for FFmpeg,
 		// kept for a decoder that is started in the middle of the stream
 		std::vector<uint8_t> header_;

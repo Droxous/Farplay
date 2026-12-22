@@ -465,9 +465,11 @@ bool LinkWatch::affected(const Tally &trouble, const Tally &calm)
 
 WeakLink LinkWatch::verdict() const
 {
-	constexpr int kTroubledSeconds = 3, kCalmSeconds = 15;
+	// Trouble that comes every few seconds leaves few calm ones to compare with. Whoever
+	// answered all through it needs no comparison.
+	constexpr int kTroubledSeconds = 3, kCalmSeconds = 6;
 	auto known = [](const Tally &trouble, const Tally &calm) {
-		return trouble.windows >= kTroubledSeconds && calm.windows >= kCalmSeconds;
+		return trouble.windows >= kTroubledSeconds && (calm.windows >= kCalmSeconds || (trouble.windows >= 10 && trouble.share() <= 0.1));
 	};
 	const bool router = known(router_trouble_, router_calm_), console = known(console_trouble_, console_calm_);
 	if(!router)

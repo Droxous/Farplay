@@ -60,6 +60,8 @@ TEST(base64_round_trip)
 	CHECK_EQ(base64_encode(hello, 5), std::string("aGVsbG8="));
 	std::vector<uint8_t> out;
 	CHECK(!base64_decode("a$b=", out));
+	CHECK(!base64_decode("aGVs\xc3\xa9G8=", out)); // an accented letter, as someone may type it
+	CHECK(!base64_decode("\xff\x80", out));
 }
 
 TEST(url_helpers)

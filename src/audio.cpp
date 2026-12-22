@@ -106,6 +106,8 @@ bool AudioOutput::open(const std::string &device_name, int channels, int rate)
 	SDL_ResumeAudioStreamDevice(stream);
 	std::lock_guard<std::mutex> lock(mutex_);
 	stream_ = stream;
+	earlier_underruns_ += pacer_.underruns();
+	earlier_clears_ += pacer_.clears();
 	pacer_.reset();
 	ratio_ = 1.0f;
 	LOGI("Audio output opened: %d channels at %d Hz", channels, rate);
@@ -196,7 +198,7 @@ int AudioOutput::queued_ms()
 uint64_t AudioOutput::clears()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return pacer_.clears();
+	return earlier_clears_ + pacer_.clears();
 }
 
 double AudioOutput::speed()
@@ -208,7 +210,7 @@ double AudioOutput::speed()
 uint64_t AudioOutput::underruns()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return pacer_.underruns();
+	return earlier_underruns_ + pacer_.underruns();
 }
 
 // --- MicInput --------------------------------------------------------------

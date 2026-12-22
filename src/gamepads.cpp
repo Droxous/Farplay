@@ -266,6 +266,18 @@ void Gamepads::set_dualsense_intensity(uint8_t value)
 	dualsense_intensity_ = value;
 }
 
+void Gamepads::rest_motion()
+{
+	InputLock lock;
+	for(auto &pad : pads_)
+	{
+		if(pad->state.gyro_x == 0 && pad->state.gyro_y == 0 && pad->state.gyro_z == 0)
+			continue;
+		pad->state.gyro_x = pad->state.gyro_y = pad->state.gyro_z = 0;
+		changes_++;
+	}
+}
+
 bool Gamepads::handle_event(const SDL_Event &event)
 {
 	if(event.type < SDL_EVENT_GAMEPAD_AXIS_MOTION || event.type > SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)
@@ -453,7 +465,13 @@ void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
 	// Sent as a raw report so the console's haptic/trigger intensity setting rides along
 	DualSenseEffects effects;
 	memset(&effects, 0, sizeof(effects));
-	if(!pad.dualsense_edge && pad.firmware != 0 && pad.firmware < 0x0224)
+	const bool rumbling = left || right;
+	if(!rumbling)
+	{
+		// Leaving the bits for rumble out ends it, and lets the haptics through again, which
+		// they would keep away
+	}
+	else if(!pad.dualsense_edge && pad.firmware != 0 && pad.firmware < 0x0224)
 	{
 		effects.enable_bits1 |= 0x01; // legacy rumble emulation
 		effects.rumble_left = left >> 1;
@@ -467,7 +485,8 @@ void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
 	}
 	effects.unknown1[4] = dualsense_intensity_;
 	effects.enable_bits2 |= 0x40; // apply the intensity setting
-	effects.enable_bits1 |= 0x02; // rumble instead of audio haptics
+	if(rumbling)
+		effects.enable_bits1 |= 0x02; // rumble instead of audio haptics
 	SDL_SendGamepadEffect(pad.gamepad, &effects, sizeof(effects));
 }
 

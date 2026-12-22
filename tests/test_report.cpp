@@ -371,6 +371,43 @@ TEST(report_says_when_the_console_sent_fewer_pictures)
 	CHECK(!mentions(brief.summary(), "sent fewer pictures"));
 }
 
+TEST(report_knows_a_standstill_without_a_sound_device)
+{
+	// Nothing runs dry where nothing is played. What counts is whether sound data came.
+	for(bool sound_goes_on : {true, false})
+	{
+		StreamReport report;
+		StreamReport::Setup setup;
+		setup.fps = 50;
+		report.begin(setup, kSecond);
+		for(int ms = 0; ms < 60000; ms += 10)
+		{
+			const uint64_t now = kSecond + (uint64_t)ms * kMs;
+			const bool standing = ms >= 20300 && ms < 22700;
+			if(!standing || sound_goes_on)
+				report.sound_arrived(now);
+			if(!standing && ms % 20 == 0)
+				report.arrived(now, 20000);
+		}
+		report.end(kSecond + 60 * kSecond);
+		StreamReport::Summary s = report.summary();
+		CHECK_EQ(s.pauses, (uint64_t)1);
+		CHECK_EQ(s.pauses_with_sound, (uint64_t)(sound_goes_on ? 1 : 0));
+	}
+}
+
+TEST(report_doesnt_count_repaired_losses_as_trouble)
+{
+	StreamReport report;
+	Scenario sc;
+	sc.loss = 0.012;
+	run(report, sc);
+	StreamReport::Summary s = report.summary();
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "1.2 % of the data was lost on the way"));
+	CHECK(!mentions(s, "never arrived whole"));
+}
+
 TEST(report_names_the_dropouts_the_app_showed)
 {
 	// Twice in two minutes a handful of pictures were lost at once

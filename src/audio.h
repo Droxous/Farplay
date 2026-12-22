@@ -35,7 +35,7 @@ class AudioOutput
 		void set_volume(float gain);
 		// How much sound is waiting to be played
 		int queued_ms();
-		// Times the sound ran dry since the device was opened
+		// Times the sound ran dry, over all devices that were in use
 		uint64_t underruns();
 		// Times queued sound was thrown away because it had become too old
 		uint64_t clears();
@@ -55,6 +55,7 @@ class AudioOutput
 		int rate_ = 0;
 		// Keeps the queue short without letting it run dry, see pacing.h
 		AudioPacer pacer_;
+		uint64_t earlier_underruns_ = 0, earlier_clears_ = 0; // with the devices before this one
 		float ratio_ = 1.0f;
 		std::vector<int16_t> silence_;
 		std::mutex mutex_;

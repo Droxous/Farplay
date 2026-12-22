@@ -53,6 +53,15 @@ enum class MouseMode { Touchpad = 0, Camera = 1, Off = 2 };
 // Turning the controller (or the phone) moves the camera: never, always, or while L2 is held
 enum class GyroAim { Off = 0, Always = 1, WhileL2 = 2 };
 
+// What automatic bitrate has learned at one place (home or away): for each resolution by
+// itself, as what is carried at 360p says little about 1080p. In kbit/s, 0 = nothing yet.
+struct LearnedBitrates
+{
+	std::array<int, 4> kbps{}; // 360p, 540p, 720p, 1080p
+	int &of(int resolution) { return kbps[resolution <= 360 ? 0 : resolution <= 540 ? 1 : resolution <= 720 ? 2 : 3]; }
+	int of(int resolution) const { return const_cast<LearnedBitrates *>(this)->of(resolution); }
+};
+
 struct VideoSettings
 {
 	// Height of the stream: 360, 540, 720 or 1080
@@ -75,6 +84,7 @@ struct VideoSettings
 	// What "automatic" (bitrate 0) stands for: what earlier streams showed the connection to
 	// carry (0 = nothing yet), within limits that make sense for the resolution
 	int automatic_bitrate(bool home, int learned) const;
+	int automatic_bitrate(bool home, const LearnedBitrates &learned) const { return automatic_bitrate(home, learned.of(resolution)); }
 	// The same settings some steps of resolution lower (1080 > 720 > 540 > 360), with a
 	// bitrate that fits. 0 steps returns them unchanged.
 	VideoSettings stepped_down(int steps) const;
@@ -214,9 +224,8 @@ struct Settings
 	BadConnection bad_connection = BadConnection::Suggest;
 	int auto_step_local = 0;  // steps below video_local.resolution, 0..kQualityStepMax
 	int auto_step_remote = 0;
-	// What automatic bitrate has learned, in kbit/s. 0 = nothing yet.
-	int learned_bitrate_local = 0;
-	int learned_bitrate_remote = 0;
+	LearnedBitrates learned_bitrate_local;
+	LearnedBitrates learned_bitrate_remote;
 
 	// --- Recording ---
 	// Seconds of the stream kept in memory so they can be saved afterwards (0 = off)

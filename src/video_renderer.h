@@ -34,6 +34,9 @@ class VideoRenderer
 
 		// Copies the picture into the texture. The frame stays owned by the caller.
 		bool upload(const AVFrame *frame);
+		// Why upload() just said no: the picture isn't there yet, though it should be on its
+		// way. The one before it can stay on screen.
+		bool picture_late() const { return late_; }
 		// Compares the picture that was uploaded last with a copy of it that came through
 		// memory, and shows that copy from then on. Same: whether they look alike; Unclear if
 		// there is too little in the picture to tell (a dark screen).
@@ -88,6 +91,7 @@ class VideoRenderer
 		// Pictures the texture shows or showed a moment ago, for as long as they are the
 		// decoder's own (direct video outside of Windows)
 		AVFrame *kept_[2] = {nullptr, nullptr};
+		bool late_ = false;
 		bool has_picture_ = false;
 		bool supports_p010_ = false;
 		bool supports_nv12_ = false;
