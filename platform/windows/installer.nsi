@@ -83,7 +83,7 @@ Section "Farplay" SecMain
 
 	SetOutPath "$INSTDIR"
 	ClearErrors
-	File /r "${SOURCE}/*"
+	File /r "${SOURCE}\*"
 	WriteUninstaller "$INSTDIR\Uninstall.exe"
 	CreateShortcut "$SMPROGRAMS\Farplay.lnk" "$INSTDIR\Farplay.exe"
 

@@ -44,6 +44,12 @@ endforeach()
 set(REMOVE "${OUTPUT}.remove.nsh")
 file(WRITE "${REMOVE}" "${remove}")
 
+# On Windows NSIS finds nothing behind a path with forward slashes
+if(CMAKE_HOST_WIN32)
+	foreach(path SOURCE REMOVE OUTPUT)
+		string(REPLACE "/" "\\" ${path} "${${path}}")
+	endforeach()
+endif()
 execute_process(
 	COMMAND "${MAKENSIS}" -V2 "-DVERSION=${VERSION}" "-DSOURCE=${SOURCE}" "-DREMOVE=${REMOVE}" "-DOUTPUT=${OUTPUT}" installer.nsi
 	WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
