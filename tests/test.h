@@ -9,6 +9,9 @@
 
 namespace fptest {
 
+// How this program was started
+extern const char *program;
+
 struct Case
 {
 	const char *name;

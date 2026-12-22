@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "app.h"
+#include "crash.h"
 
 #include "http.h"
 #include "log.h"
@@ -10,6 +11,7 @@
 #include "shortcuts.h"
 #include "stream_tuning.h"
 #include "util.h"
+#include "version.h"
 
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
@@ -31,9 +33,6 @@ extern const unsigned char icon_png[];
 extern const size_t icon_png_size;
 }
 
-#ifndef FARPLAY_VERSION
-#define FARPLAY_VERSION "dev"
-#endif
 
 #ifdef FARPLAY_EMBED_CA_BUNDLE
 extern "C" {
@@ -333,6 +332,16 @@ App::App() = default;
 App::~App()
 {
 	shutdown();
+	SDL_RemoveEventWatch(pad_event_watch, &gamepads_);
+}
+
+// Called by SDL the moment something is reported, on the thread that reads the controllers:
+// while a stream runs that isn't the main thread (see InputThread)
+bool App::pad_event_watch(void *userdata, SDL_Event *event)
+{
+	if(event->type != SDL_EVENT_GAMEPAD_ADDED && event->type != SDL_EVENT_GAMEPAD_REMOVED)
+		((Gamepads *)userdata)->handle_event(*event);
+	return true;
 }
 
 bool App::init(int argc, char **argv)
@@ -371,7 +380,7 @@ bool App::init(int argc, char **argv)
 	if(!screenshot_path_.empty() && screenshot_after_frames_ <= 0)
 		screenshot_after_frames_ = 10;
 
-	SDL_SetAppMetadata("Farplay", FARPLAY_VERSION, "io.github.farplay");
+	SDL_SetAppMetadata("Farplay", app_version(), "io.github.farplay");
 	SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
 	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 	SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
@@ -399,7 +408,7 @@ bool App::init(int argc, char **argv)
 	}
 
 	log_init(demo_mode_.empty() ? pref_path() + "farplay.log" : std::string());
-	LOGI("Farplay %s on %s", FARPLAY_VERSION, SDL_GetPlatform());
+	LOGI("Farplay %s on %s", app_version_text(), SDL_GetPlatform());
 
 	if(!SDL_Init(SDL_INIT_VIDEO))
 	{
@@ -455,6 +464,8 @@ bool App::init(int argc, char **argv)
 	install_ca_bundle();
 	http_global_init();
 
+	SDL_AddEventWatch(pad_event_watch, &gamepads_);
+
 	bool mobile = is_mobile_platform();
 	SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 	if(headless_)
@@ -474,12 +485,7 @@ bool App::init(int argc, char **argv)
 	}
 	if(!mobile)
 	{
-		// In the window's own units, which are pixels where the system scales by itself
-		float scale = 1.0f;
-		if(scale_override_ > 0)
-			scale = scale_override_;
-		else if(SDL_GetWindowPixelDensity(window_) > 0 && SDL_GetWindowDisplayScale(window_) > 0)
-			scale = std::clamp(SDL_GetWindowDisplayScale(window_) / SDL_GetWindowPixelDensity(window_), 1.0f, 2.0f);
+		const float scale = window_scale();
 		// Made big enough first: the limit alone would leave the window and what is drawn
 		// into it with different sizes until the next resize
 		const int min_w = (int)(640 * scale), min_h = (int)(360 * scale);
@@ -543,6 +549,7 @@ bool App::init(int argc, char **argv)
 
 	video_ = std::make_unique<VideoRenderer>(renderer_);
 	video_->set_sharpen(settings.sharpen);
+	video_->set_upscale(settings.upscale);
 
 	std::weak_ptr<bool> alive = alive_;
 	discovery_ = std::make_unique<Discovery>([this, alive] {
@@ -562,6 +569,15 @@ bool App::init(int argc, char **argv)
 		start_discovery();
 		if(settings.psn_signed_in() && !settings.psn_refresh_token.empty())
 			psn_refresh_devices();
+		if(take_new_crash(crash_folder(), crash_text_, crash_path_))
+		{
+			LOGW("The last start ended with a crash");
+			// Not in the way of somebody who wants to be playing already
+			if(auto_connect_.empty())
+				open_crash_report(true);
+			else
+				toast("Farplay crashed last time. Settings > General > Last crash says more.");
+		}
 	}
 	if(!headless_)
 		SDL_ShowWindow(window_);
@@ -660,7 +676,10 @@ void App::apply_settings()
 		SDL_SetRenderVSync(renderer_, settings.vsync ? 1 : 0);
 	log_set_verbose(settings.verbose_log);
 	if(video_)
+	{
 		video_->set_sharpen(settings.sharpen);
+		video_->set_upscale(settings.upscale);
+	}
 	if(session_)
 		session_->apply_settings();
 	else
@@ -773,8 +792,185 @@ void App::set_fullscreen(bool fullscreen)
 {
 	if(!window_ || is_mobile_platform())
 		return;
+	set_mini(false);
 	SDL_SetWindowFullscreen(window_, fullscreen);
 	request_redraw();
+}
+
+void App::maybe_check_for_update(Uint64 now)
+{
+	constexpr int64_t kDay = 24 * 60 * 60;
+	if(!settings.update_check || update_busy_ || !demo_mode_.empty() || headless_ || background_ || now < 8000
+		|| screen_ != Screen::Home || session_ || flow_.phase != ConnectPhase::Idle)
+		return;
+	const int64_t since = unix_time() - settings.update_checked;
+	if(since >= 0 && since < kDay)
+		return;
+	const char *driver = SDL_GetCurrentVideoDriver();
+	if(!driver || !SDL_strcmp(driver, "dummy"))
+		return; // nobody is looking
+	start_update_check(false);
+}
+
+void App::start_update_check(bool asked)
+{
+	if(update_busy_)
+		return;
+	update_busy_ = true;
+	update_answer_ = "Looking...";
+	// Noted whatever comes of it, so a network without a way out isn't bothered all the time
+	settings.update_checked = unix_time();
+	mark_settings_dirty();
+	std::weak_ptr<bool> alive = alive_;
+	std::thread([this, alive, asked] {
+		const UpdateCheck result = check_for_update(app_version());
+		post_to_main([this, alive, result, asked] {
+			if(!alive.expired())
+				on_update_check(result, asked);
+		});
+	}).detach();
+}
+
+void App::on_update_check(const UpdateCheck &result, bool asked)
+{
+	update_busy_ = false;
+	switch(result.state)
+	{
+		case UpdateCheck::State::Newer:
+			update_answer_ = "Farplay " + result.version + " is available.";
+			if(!asked && settings.update_version != result.version)
+				toast(update_answer_);
+			settings.update_version = result.version;
+			break;
+		case UpdateCheck::State::Current:
+			update_answer_ = "This is the latest version.";
+			settings.update_version.clear();
+			break;
+		case UpdateCheck::State::NothingPublished:
+			update_answer_ = "No version has been published on GitHub so far.";
+			settings.update_version.clear();
+			break;
+		case UpdateCheck::State::Failed:
+			update_answer_ = "Asking GitHub didn't work. " + result.error;
+			break;
+	}
+	LOGI("Looking for a new version: %s", update_answer_.c_str());
+	mark_settings_dirty();
+	request_redraw();
+}
+
+std::string App::newer_version() const
+{
+	// Compared again: the update may have been installed since it was found
+	return version_is_newer(settings.update_version, app_version()) ? settings.update_version : std::string();
+}
+
+void App::open_releases_page()
+{
+	if(!SDL_OpenURL(kReleasesPage))
+		toast(std::string("The page couldn't be opened: ") + kReleasesPage);
+}
+
+float App::window_scale() const
+{
+	// In the window's own units, which are pixels where the system scales by itself
+	if(scale_override_ > 0)
+		return scale_override_;
+	if(window_ && SDL_GetWindowPixelDensity(window_) > 0 && SDL_GetWindowDisplayScale(window_) > 0)
+		return std::clamp(SDL_GetWindowDisplayScale(window_) / SDL_GetWindowPixelDensity(window_), 1.0f, 2.0f);
+	return 1.0f;
+}
+
+void App::set_mini(bool mini)
+{
+	if(!window_ || is_mobile_platform() || mini == mini_)
+		return;
+	const float scale = window_scale();
+	request_redraw();
+	if(!mini)
+	{
+		// Noted first: what the window reports from here on is about the normal one again
+		mini_ = false;
+		SDL_SetWindowAlwaysOnTop(window_, false);
+		SDL_SetWindowAspectRatio(window_, 0.0f, 0.0f);
+		SDL_SetWindowSize(window_, before_mini_.w, before_mini_.h);
+		SDL_SetWindowPosition(window_, before_mini_.x, before_mini_.y);
+		SDL_SyncWindow(window_);
+		SDL_SetWindowMinimumSize(window_, (int)(640 * scale), (int)(360 * scale));
+		if(before_mini_maximized_)
+			SDL_MaximizeWindow(window_);
+		if(before_mini_fullscreen_)
+			SDL_SetWindowFullscreen(window_, true);
+		SDL_SyncWindow(window_);
+		if(before_mini_background_.empty())
+			SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+		else
+			SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, before_mini_background_.c_str());
+		return;
+	}
+	if(screen_ != Screen::Stream || !session_ || session_->controller_only())
+		return;
+	stream_menu_open_ = false;
+	before_mini_fullscreen_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
+	if(before_mini_fullscreen_)
+	{
+		SDL_SetWindowFullscreen(window_, false);
+		SDL_SyncWindow(window_);
+	}
+	before_mini_maximized_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) != 0;
+	if(before_mini_maximized_)
+	{
+		SDL_RestoreWindow(window_);
+		SDL_SyncWindow(window_);
+	}
+	SDL_GetWindowPosition(window_, &before_mini_.x, &before_mini_.y);
+	SDL_GetWindowSize(window_, &before_mini_.w, &before_mini_.h);
+
+	// Where it was the last time, or else in the lower right corner of this display. Always
+	// inside a display: the one it was on may be gone.
+	const bool used_before = settings.mini_width > 0;
+	int border_top = 0, border_right = 0, border_bottom = 0;
+	SDL_GetWindowBordersSize(window_, &border_top, nullptr, &border_bottom, &border_right);
+	int width = used_before ? settings.mini_width : (int)(480 * scale);
+	SDL_Rect wanted{settings.mini_x, settings.mini_y, width, width * 9 / 16};
+	SDL_DisplayID display = used_before ? SDL_GetDisplayForRect(&wanted) : 0;
+	if(!display)
+		display = SDL_GetDisplayForWindow(window_);
+	SDL_Rect room{};
+	if(SDL_GetDisplayUsableBounds(display, &room) && room.w > 0 && room.h > 0)
+	{
+		const int smallest = (int)(256 * scale), largest = std::min(room.w, room.h * 16 / 9) * 3 / 4;
+		wanted.w = std::clamp(width, smallest, std::max(smallest, largest));
+		wanted.h = wanted.w * 9 / 16;
+		if(!used_before)
+		{
+			const int gap = (int)(16 * scale);
+			wanted.x = room.x + room.w - wanted.w - border_right - gap;
+			wanted.y = room.y + room.h - wanted.h - border_bottom - gap;
+		}
+		wanted.x = std::clamp(wanted.x, room.x, std::max(room.x, room.x + room.w - wanted.w));
+		wanted.y = std::clamp(wanted.y, room.y + border_top, std::max(room.y + border_top, room.y + room.h - wanted.h));
+	}
+	mini_ = true;
+	SDL_SetWindowMinimumSize(window_, (int)(256 * scale), (int)(144 * scale));
+	SDL_SetWindowSize(window_, wanted.w, wanted.h);
+	SDL_SetWindowAspectRatio(window_, 16.0f / 9.0f, 16.0f / 9.0f);
+	SDL_SetWindowPosition(window_, wanted.x, wanted.y);
+	SDL_SyncWindow(window_);
+	if(!SDL_SetWindowAlwaysOnTop(window_, true))
+	{
+		LOGW("Keeping the window on top failed: %s", SDL_GetError());
+		toast("This system doesn't let Farplay stay on top");
+	}
+	// The controller goes on playing while the user types into something else
+	const char *background = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+	before_mini_background_ = background ? background : "";
+	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+	settings.mini_width = wanted.w;
+	settings.mini_x = wanted.x;
+	settings.mini_y = wanted.y;
+	mark_settings_dirty();
+	toast("F7 goes back to the normal window");
 }
 
 void App::toast(const std::string &text)
@@ -1021,6 +1217,9 @@ void App::start_session(const StreamSession::Params &params)
 		unstable_until_ms_ = 0;
 		health_seconds_ = 0;
 		health_unstable_seconds_ = 0;
+		connection_watch_.reset();
+		quality_offer_ = 0;
+		quality_offer_until_ms_ = 0;
 		SDL_DisableScreenSaver();
 		stream_tuning_begin();
 		report_display();
@@ -1048,9 +1247,13 @@ void App::start_session(const StreamSession::Params &params)
 				});
 			});
 		}
-		was_fullscreen_before_stream_ = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
-		if(settings.fullscreen && !was_fullscreen_before_stream_)
-			set_fullscreen(true);
+		// The mini window stays one when the stream starts again
+		if(!mini_)
+		{
+			was_fullscreen_before_stream_ = window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+			if(settings.fullscreen && !was_fullscreen_before_stream_)
+				set_fullscreen(true);
+		}
 		if(settings.start_mic_unmuted && session_ && session_->mic_muted())
 			toggle_microphone(false);
 		request_redraw();
@@ -1164,6 +1367,8 @@ void App::end_session()
 	stream_tuning_end();
 	if(window_ && !is_mobile_platform())
 	{
+		if(!pending_connect_.active)
+			set_mini(false);
 		bool is_fullscreen = SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN;
 		if(session_connected_once_ && is_fullscreen && !was_fullscreen_before_stream_ && settings.fullscreen)
 			set_fullscreen(false);
@@ -1172,6 +1377,8 @@ void App::end_session()
 		SDL_SetWindowRelativeMouseMode(window_, false);
 	mouse_captured_ = false;
 	unstable_until_ms_ = 0;
+	quality_offer_ = 0;
+	quality_offer_until_ms_ = 0;
 	SDL_ShowCursor();
 	start_discovery();
 	consoles_dirty_ = true;
@@ -1209,17 +1416,25 @@ void App::open_stream_report()
 		toast("There is no stream report yet");
 		return;
 	}
-	report_lines_.clear();
-	size_t at = 0;
-	while(at < report_text_.size())
-	{
-		size_t nl = report_text_.find('\n', at);
-		if(nl == std::string::npos)
-			nl = report_text_.size();
-		report_lines_.push_back(report_text_.substr(at, nl - at));
-		at = nl + 1;
-	}
+	report_lines_ = split_lines(report_text_);
 	open_dialog(Dialog::StreamReport);
+}
+
+void App::open_crash_report(bool fresh)
+{
+	crash_fresh_ = fresh;
+	if(!fresh)
+	{
+		if(demo_mode_.empty())
+			crash_text_.clear();
+		if(crash_text_.empty() && !load_newest_crash(crash_folder(), crash_text_, crash_path_))
+		{
+			toast("Farplay hasn't crashed on this device");
+			return;
+		}
+	}
+	crash_lines_ = split_lines(crash_text_);
+	open_dialog(Dialog::CrashReport);
 }
 
 void App::report_display()
@@ -1228,7 +1443,13 @@ void App::report_display()
 		return;
 	const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
 	const char *name = renderer_ ? SDL_GetRendererName(renderer_) : nullptr;
-	session_->set_display(name ? name : "", mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 0, settings.vsync);
+	std::string renderer = name ? name : "";
+	const bool on_card = video_ && (settings.sharpen > 0 || settings.upscale) && video_->sharpens_on_card();
+	if(settings.sharpen > 0)
+		renderer += on_card ? ", sharpening on the graphics card" : ", sharpening in memory";
+	if(settings.upscale && on_card)
+		renderer += ", careful enlarging";
+	session_->set_display(renderer, mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 0, settings.vsync);
 }
 
 void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, bool error)
@@ -1797,10 +2018,18 @@ void App::handle_event(const SDL_Event &event)
 			discovery_started_ms_ = SDL_GetTicks();
 			break;
 		case SDL_EVENT_WINDOW_RESIZED:
-			if(window_ && !is_mobile_platform() && !(SDL_GetWindowFlags(window_) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)))
+		case SDL_EVENT_WINDOW_MOVED:
+			if(window_ && !is_mobile_platform() && !(SDL_GetWindowFlags(window_) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)))
 			{
-				settings.window_width = event.window.data1;
-				settings.window_height = event.window.data2;
+				// As it is now: the event may be from before the window became the mini
+				// window, or the other way round
+				if(mini_)
+				{
+					SDL_GetWindowSize(window_, &settings.mini_width, nullptr);
+					SDL_GetWindowPosition(window_, &settings.mini_x, &settings.mini_y);
+				}
+				else
+					SDL_GetWindowSize(window_, &settings.window_width, &settings.window_height);
 				mark_settings_dirty();
 			}
 			break;
@@ -1849,9 +2078,10 @@ void App::handle_event(const SDL_Event &event)
 
 	if(event.type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && event.type <= SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)
 	{
-		bool changed = gamepads_.handle_event(event);
-		if(session_ && changed)
-			session_->gamepads_changed();
+		// What controllers do was already noted when it happened (see pad_event_watch).
+		// Opening and closing them is left to this thread.
+		if(event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+			gamepads_.handle_event(event);
 		// A button given the microphone's job (a DualSense's mute button, unless changed)
 		if(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && streaming_input())
 		{
@@ -2001,6 +2231,13 @@ bool App::iterate()
 			continue_recording_ = false;
 		request_redraw();
 	}
+	if(live_step_ && screen_ == Screen::Home && !session_ && !pending_connect_.active && flow_.phase == ConnectPhase::Idle && dialog_ == Dialog::None)
+		live_step_ = 0; // the next stream gets another chance
+	maybe_check_for_update(SDL_GetTicks());
+	// Everything but the game itself needs the room of the normal window
+	if(mini_ && (stream_menu_open_ || dialog_ != Dialog::None
+		|| !(screen_ == Screen::Stream || screen_ == Screen::Connecting || pending_connect_.active)))
+		set_mini(false);
 	update_connect_flow();
 	if(consoles_dirty_)
 		refresh_consoles();
@@ -2128,7 +2365,7 @@ bool App::iterate()
 	bool direction_held = !streaming_input()
 		&& std::any_of(std::begin(repeating), std::end(repeating), [](ImGuiKey key) { return ImGui::IsKeyDown(key); });
 	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy || direction_held
-		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || quality_offer_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
 			|| (session_ && session_->recording())))
 		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
 		|| (screen_ == Screen::Home && consoles_.empty());
@@ -2321,13 +2558,7 @@ void App::watch_stream_health(Uint64 now)
 	int newly_lost = s.frames_lost - health_frames_lost_;
 	health_frames_lost_ = s.frames_lost;
 	health_seconds_++;
-	if(!first && (newly_lost >= 3 || s.packet_loss > 0.05))
-	{
-		health_unstable_seconds_++;
-		if(unstable_until_ms_ <= now)
-			request_redraw();
-		unstable_until_ms_ = now + 4000;
-	}
+	note_stream_second(!first && (newly_lost >= 3 || s.packet_loss > 0.05), now);
 	if(s.controller_battery >= 0 && s.controller_battery <= 15)
 	{
 		if(!low_battery_warned_)
@@ -2340,12 +2571,90 @@ void App::watch_stream_health(Uint64 now)
 		low_battery_warned_ = false;
 }
 
+void App::note_stream_second(bool trouble, Uint64 now)
+{
+	connection_watch_.second(trouble);
+	if(trouble)
+	{
+		health_unstable_seconds_++;
+		if(unstable_until_ms_ <= now)
+			request_redraw();
+		unstable_until_ms_ = now + 4000;
+	}
+	if(!session_ || session_->controller_only() || settings.bad_connection == BadConnection::Nothing)
+	{
+		quality_offer_ = 0;
+		quality_offer_until_ms_ = 0;
+		return;
+	}
+	if(quality_offer_ && connection_watch_.steady())
+	{
+		// It got better by itself
+		quality_offer_ = 0;
+		quality_offer_until_ms_ = 0;
+		request_redraw();
+	}
+	if(!connection_watch_.struggling() || !streaming_input() || pending_connect_.active)
+		return;
+	const int lower = lower_resolution();
+	if(!lower)
+		return;
+	// Over the internet starting again can take half a minute, or not work the first time:
+	// that is left to the user in any case
+	if(settings.bad_connection == BadConnection::Lower && !session_->is_psn())
+	{
+		if(quality_lowered_ms_ && now - quality_lowered_ms_ < 60 * 1000)
+			return;
+		toast("The connection kept struggling, so the stream goes on at " + std::to_string(lower) + "p");
+		lower_stream_resolution();
+		return;
+	}
+	if(quality_offer_ || now < next_quality_offer_ms_)
+		return;
+	LOGI("The connection stays bad: offering %dp", lower);
+	quality_offer_ = lower;
+	quality_offer_until_ms_ = now + 15 * 1000;
+	next_quality_offer_ms_ = now + 10 * 60 * 1000;
+	request_redraw();
+}
+
+int App::lower_resolution() const
+{
+	if(!session_)
+		return 0;
+	const VideoSettings &now = session_->params().video;
+	const int lower = now.stepped_down(1).resolution;
+	return lower < now.resolution ? lower : 0;
+}
+
+void App::lower_stream_resolution()
+{
+	const int lower = lower_resolution();
+	if(!lower)
+		return;
+	LOGI("The connection stays bad: going on with %dp", lower);
+	quality_offer_ = 0;
+	quality_offer_until_ms_ = 0;
+	quality_lowered_ms_ = SDL_GetTicks();
+	if(settings.auto_quality)
+	{
+		// Remembered for the next stream as well, which finds its own way back up. The
+		// seconds that led here have had their effect with that.
+		int &step = stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote;
+		step = std::min(step + 1, kQualityStepMax);
+		health_seconds_ = health_unstable_seconds_ = 0;
+		mark_settings_dirty();
+	}
+	else
+		live_step_++;
+	reconnect_stream();
+}
+
 VideoSettings App::stream_video(bool local) const
 {
 	const VideoSettings &chosen = local ? settings.video_local : settings.video_remote;
-	if(!settings.auto_quality)
-		return chosen;
-	return chosen.stepped_down(local ? settings.auto_step_local : settings.auto_step_remote);
+	const int step = settings.auto_quality ? (local ? settings.auto_step_local : settings.auto_step_remote) : 0;
+	return chosen.stepped_down(step + live_step_);
 }
 
 void App::settle_auto_quality()
@@ -2391,6 +2700,7 @@ void App::set_stream_resolution(int resolution)
 	chosen.resolution = resolution;
 	// A choice made by hand is the new starting point for automatic quality
 	(stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote) = 0;
+	live_step_ = 0;
 	mark_settings_dirty();
 	reconnect_stream();
 }
@@ -2652,7 +2962,7 @@ void App::graphics_reset()
 	LOGW("The graphics device was reset");
 	ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
 	if(video_)
-		video_->reset();
+		video_->graphics_reset();
 	request_redraw();
 }
 
@@ -2718,6 +3028,7 @@ void App::take_screenshot()
 // Fills the screens with made-up consoles so they can be looked at without a PlayStation
 void App::setup_demo()
 {
+	settings.update_version = demo_mode_ == "home-update" ? "999.0.0" : "";
 	auto make_host = [](const char *name, const char *addr, const char *id, bool ps5, ChiakiDiscoveryHostState state, const char *app) {
 		DiscoveredHost h;
 		h.name = name;
@@ -2778,6 +3089,15 @@ void App::setup_demo()
 		screen_ = Screen::Settings;
 		settings_tab_ = 5;
 	}
+	else if(demo_mode_ == "crash-report")
+	{
+		crash_text_ = std::string("Farplay crash report\nFarplay ") + app_version_text() + " on Windows, 12 processors, 16268 MB of memory\n"
+			"When: 2026-12-20 19:42 UTC, after 0:14:07\nWhat: reading from memory at 0x18 that isn't there\nWhere: the main thread\n\n"
+			"Calls, the last one first\n 0  Farplay.exe+0x4c1f2\n 1  Farplay.exe+0x3a870\n 2  Farplay.exe+0x11d05\n 3  KERNEL32.DLL+0x17374\n\n"
+			"The last lines of the log\n[   0.004] I Farplay on Windows\n[   0.310] I Renderer: direct3d11\n[  12.402] I Stream connected\n";
+		crash_path_ = "C:\\Users\\[user]\\AppData\\Roaming\\Farplay\\Farplay\\crashes\\crash-2026-12-20-194207.txt";
+		open_crash_report(true);
+	}
 	else if(demo_mode_ == "settings-profiles" || demo_mode_ == "settings-profiles-empty")
 	{
 		screen_ = Screen::Settings;
@@ -2816,7 +3136,7 @@ void App::setup_demo()
 		// Twenty minutes on Wi-Fi with a weak signal now and then
 		StreamReport report;
 		StreamReport::Setup setup;
-		setup.app_version = FARPLAY_VERSION;
+		setup.app_version = app_version();
 		setup.system = "Windows";
 		setup.when = "2026-03-14 20:15";
 		setup.width = 1920;
@@ -2943,7 +3263,7 @@ void App::setup_demo()
 		flow_.status = "Waking up " + flow_.console.name + "...";
 		screen_ = Screen::Connecting;
 	}
-	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable"
+	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable" || demo_mode_ == "stream-offer"
 		|| demo_mode_ == "stream-recording" || demo_mode_ == "stream-sharp" || demo_mode_ == "stream-menu-full")
 	{
 		if(demo_mode_ == "stream-sharp")
@@ -2973,6 +3293,11 @@ void App::setup_demo()
 		settings.show_stats = demo_mode_ == "stream" || demo_mode_ == "stream-touch";
 		stream_menu_open_ = demo_mode_ == "stream-menu" || demo_mode_ == "stream-menu-full";
 		demo_recording_ = demo_mode_ == "stream-recording";
+		if(demo_mode_ == "stream-offer" || demo_mode_ == "stream-menu-full")
+		{
+			quality_offer_ = 720;
+			quality_offer_until_ms_ = SDL_GetTicks() + 60 * 1000;
+		}
 		if(demo_mode_ == "stream-menu-full")
 		{
 			settings.replay_seconds = 30;

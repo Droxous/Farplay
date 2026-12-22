@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "gamepads.h"
+#include "input_thread.h"
 #include "log.h"
 
 #include <cmath>
@@ -103,8 +104,10 @@ Gamepads::Options::Options()
 
 void Gamepads::set_options(const Options &options)
 {
+	InputLock lock;
 	const bool triggers_before = triggers_on();
 	options_ = options;
+	changes_++;
 	for(auto &pad : pads_)
 	{
 		// Buttons that are held right now follow the new assignment
@@ -145,6 +148,7 @@ void Gamepads::rebuild_buttons(Pad &pad) const
 
 Gamepads::~Gamepads()
 {
+	InputLock lock;
 	clear_effects();
 	for(auto &pad : pads_)
 		SDL_CloseGamepad(pad->gamepad);
@@ -222,9 +226,11 @@ void Gamepads::remove(SDL_JoystickID id)
 
 void Gamepads::set_streaming(bool streaming)
 {
+	InputLock lock;
 	if(streaming_ == streaming)
 		return;
 	streaming_ = streaming;
+	changes_++;
 	for(auto &pad : pads_)
 	{
 		enable_sensors(*pad, streaming);
@@ -242,7 +248,36 @@ void Gamepads::set_streaming(bool streaming)
 		clear_effects();
 }
 
+int Gamepads::count() const
+{
+	InputLock lock;
+	return (int)pads_.size();
+}
+
+void Gamepads::set_rumble_scale(float scale)
+{
+	InputLock lock;
+	console_rumble_scale_ = scale;
+}
+
+void Gamepads::set_dualsense_intensity(uint8_t value)
+{
+	InputLock lock;
+	dualsense_intensity_ = value;
+}
+
 bool Gamepads::handle_event(const SDL_Event &event)
+{
+	if(event.type < SDL_EVENT_GAMEPAD_AXIS_MOTION || event.type > SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)
+		return false;
+	InputLock lock;
+	if(!apply_event(event))
+		return false;
+	changes_++;
+	return true;
+}
+
+bool Gamepads::apply_event(const SDL_Event &event)
 {
 	switch(event.type)
 	{
@@ -347,6 +382,7 @@ bool Gamepads::handle_event(const SDL_Event &event)
 
 ChiakiControllerState Gamepads::state() const
 {
+	InputLock lock;
 	ChiakiControllerState out;
 	chiaki_controller_state_set_idle(&out);
 	float deadzone = (float)options_.stick_deadzone / 100.0f;
@@ -369,6 +405,7 @@ ChiakiControllerState Gamepads::state() const
 
 bool Gamepads::has_motion() const
 {
+	InputLock lock;
 	for(const auto &pad : pads_)
 		if(pad->motion.active())
 			return true;
@@ -377,6 +414,7 @@ bool Gamepads::has_motion() const
 
 std::vector<std::string> Gamepads::names() const
 {
+	InputLock lock;
 	std::vector<std::string> out;
 	for(const auto &pad : pads_)
 	{
@@ -388,6 +426,7 @@ std::vector<std::string> Gamepads::names() const
 
 bool Gamepads::has_dualsense() const
 {
+	InputLock lock;
 	for(const auto &pad : pads_)
 		if(pad->dualsense || pad->dualsense_edge)
 			return true;
@@ -396,6 +435,7 @@ bool Gamepads::has_dualsense() const
 
 int Gamepads::battery_percent() const
 {
+	InputLock lock;
 	int lowest = -1;
 	for(const auto &pad : pads_)
 	{
@@ -433,6 +473,7 @@ void Gamepads::dualsense_rumble(Pad &pad, uint8_t left, uint8_t right)
 
 void Gamepads::rumble(uint8_t left, uint8_t right)
 {
+	InputLock lock;
 	float user_scale = (float)options_.rumble_strength / 100.0f;
 	for(auto &pad : pads_)
 	{
@@ -453,6 +494,7 @@ void Gamepads::rumble(uint8_t left, uint8_t right)
 
 void Gamepads::set_led(uint8_t r, uint8_t g, uint8_t b)
 {
+	InputLock lock;
 	led_known_ = true;
 	led_ = {r, g, b};
 	for(auto &pad : pads_)
@@ -461,6 +503,7 @@ void Gamepads::set_led(uint8_t r, uint8_t g, uint8_t b)
 
 void Gamepads::set_player_index(int index)
 {
+	InputLock lock;
 	player_index_ = index;
 	for(auto &pad : pads_)
 		SDL_SetGamepadPlayerIndex(pad->gamepad, index);
@@ -468,6 +511,7 @@ void Gamepads::set_player_index(int index)
 
 void Gamepads::set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8_t type_right, const uint8_t *right)
 {
+	InputLock lock;
 	trigger_left_.type = type_left;
 	std::copy(left, left + 10, trigger_left_.data.begin());
 	trigger_right_.type = type_right;
@@ -480,6 +524,7 @@ void Gamepads::set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8
 
 void Gamepads::set_console_triggers(bool on)
 {
+	InputLock lock;
 	const bool before = triggers_on();
 	console_triggers_ = on;
 	if(triggers_on() == before)
@@ -509,6 +554,7 @@ void Gamepads::apply_triggers(Pad &pad)
 
 void Gamepads::set_mic_led(bool muted)
 {
+	InputLock lock;
 	mic_muted_ = muted ? 1 : 0;
 	for(auto &pad : pads_)
 		apply_mic_led(*pad);
@@ -529,12 +575,15 @@ void Gamepads::apply_mic_led(Pad &pad)
 
 void Gamepads::recenter_motion()
 {
+	InputLock lock;
+	changes_++;
 	for(auto &pad : pads_)
 		pad->motion.recenter(pad->state);
 }
 
 void Gamepads::clear_effects()
 {
+	InputLock lock;
 	trigger_left_ = trigger_right_ = TriggerEffect();
 	console_triggers_ = true;
 	led_known_ = false;

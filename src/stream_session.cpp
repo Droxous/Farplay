@@ -5,6 +5,7 @@
 #include "screenshot.h"
 #include "stream_tuning.h"
 #include "util.h"
+#include "version.h"
 
 #include <chiaki/videoreceiver.h>
 
@@ -27,9 +28,6 @@ constexpr double kLossToldMaxInternet = 0.15;
 // Room in the system for stream data that arrives while it isn't being read
 constexpr int kReceiveBufferBytes = 2 * 1024 * 1024;
 
-#ifndef FARPLAY_VERSION
-#define FARPLAY_VERSION "dev"
-#endif
 
 std::string local_time_text()
 {
@@ -70,6 +68,7 @@ StreamSession::StreamSession(const Settings &settings, Gamepads &gamepads, Video
 	: settings_(settings), gamepads_(gamepads), renderer_(renderer)
 {
 	chiaki_controller_state_set_idle(&last_sent_);
+	chiaki_controller_state_set_idle(&local_input_);
 }
 
 void StreamSession::detach()
@@ -77,6 +76,7 @@ void StreamSession::detach()
 	if(detached_)
 		return;
 	detached_ = true;
+	input_thread_.stop();
 	// Work that is still queued for the main thread, or is added from now on, is dropped
 	*alive_ = false;
 	// The microphone feeds the encoder, which sends through the session's connection:
@@ -142,10 +142,16 @@ void StreamSession::apply_settings()
 	touch_.set_scale((float)settings_.touch_scale / 100.0f);
 	touch_.set_placements(settings_.touch_layout);
 	touch_.set_ps5_touchpad(is_ps5());
-	assist_.configure(settings_.controls());
+	{
+		InputLock lock;
+		assist_.configure(settings_.controls());
+	}
+	reduce_noise_ = settings_.mic_noise_reduction;
 	renderer_.set_sharpen(settings_.sharpen);
-	// Sharpening works on the picture in memory, where a direct picture never is
-	decoder_.set_direct_output(direct_video_ && settings_.sharpen == 0);
+	renderer_.set_upscale(settings_.upscale);
+	if(settings_.upscale)
+		renderer_.sharpens_on_card(); // gets it ready now rather than with the first picture
+	decoder_.set_direct_output(direct_video_ && !sharpens_in_memory());
 	// Phones and tablets have nowhere the user could reach to put a video file
 	recorder_.set_replay_seconds(is_mobile_platform() || params_.controller_only ? 0 : settings_.replay_seconds);
 	if(settings_.touch_controls == TouchControlsMode::Always || (params_.controller_only && is_mobile_platform()))
@@ -170,6 +176,8 @@ void StreamSession::apply_settings()
 	options.adaptive_triggers = settings_.adaptive_triggers;
 	options.ps5_touchpad = is_ps5();
 	gamepads_.set_options(options);
+	if(connected_ && !quit_received_ && !stop_requested_)
+		run_input_thread();
 	input_dirty_ = true;
 }
 
@@ -213,10 +221,10 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		direct_why_.clear();
 		if(direct_asked_ && !settings_.hardware_decoding)
 			direct_why_ = "hardware decoding is switched off";
-		else if(direct_asked_ && settings_.sharpen != 0)
+		else if(direct_asked_ && sharpens_in_memory())
 			// Sharpening needs every picture in memory. Fetching it from the device that
 			// is also busy drawing is slower than the usual decoding, so that is used.
-			direct_why_ = "sharpening was on when the stream began, and the two don't go together";
+			direct_why_ = "sharpening is on and can't be done on the graphics card: " + renderer_.why_not_on_card();
 		else if(direct_asked_)
 			direct_device = renderer_.direct_device(&direct_why_);
 		const bool direct_tried = direct_device != nullptr;
@@ -238,7 +246,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			direct_why_ = "the decoder couldn't work with the graphics device the app draws with";
 		if(direct_asked_)
 			LOGI("Direct video: %s", direct_text().c_str());
-		decoder_.set_direct_output(direct_video_ && settings_.sharpen == 0);
+		decoder_.set_direct_output(direct_video_ && !sharpens_in_memory());
 		decoder_.set_frame_callback([] { wake_main(); });
 		// Decoding gets a thread of its own, so the thread the stream arrives on is back
 		// with the network and the sound at once
@@ -456,6 +464,7 @@ void StreamSession::stop()
 	if(stop_requested_ || quit_received_)
 		return;
 	stop_requested_ = true;
+	input_thread_.stop();
 	mic_live_ = false;
 	mic_.set_paused(true);
 	if(session_started_)
@@ -506,12 +515,13 @@ bool StreamSession::toggle_mic()
 	// or the one in use is gone
 	if(mic_muted_ && !mic_.usable(settings_.audio_in_device))
 	{
-		ChiakiOpusEncoder *encoder = &opus_encoder_;
-		std::atomic<bool> *live = &mic_live_;
 		bool opened = mic_.open(settings_.audio_in_device, kMicChannels, kMicRate, kMicFrameSamples,
-			[encoder, live](int16_t *samples, size_t) {
-				if(live->load())
-					chiaki_opus_encoder_frame(samples, encoder);
+			[this](int16_t *samples, size_t count) {
+				if(!mic_live_)
+					return;
+				if(reduce_noise_)
+					noise_reducer_.process(samples, count / kMicChannels, kMicChannels);
+				chiaki_opus_encoder_frame(samples, &opus_encoder_);
 			});
 		if(!opened)
 		{
@@ -534,6 +544,7 @@ void StreamSession::set_input_blocked(bool blocked)
 {
 	if(input_blocked_ == blocked)
 		return;
+	InputLock lock;
 	input_blocked_ = blocked;
 	if(blocked)
 	{
@@ -549,6 +560,7 @@ void StreamSession::set_input_blocked(bool blocked)
 		held_over_l2_ = pads.l2_state > 0;
 		held_over_r2_ = pads.r2_state > 0;
 	}
+	collect_local_input();
 	input_dirty_ = true;
 }
 
@@ -605,10 +617,47 @@ bool StreamSession::handle_event(const SDL_Event &event)
 	return changed;
 }
 
+void StreamSession::collect_local_input()
+{
+	InputLock lock;
+	chiaki_controller_state_or(&local_input_, const_cast<ChiakiControllerState *>(&keyboard_.state()),
+		const_cast<ChiakiControllerState *>(&touch_.state()));
+	local_motion_ = device_motion_.active();
+	if(local_motion_)
+	{
+		const ChiakiControllerState &m = device_motion_.state();
+		local_input_.gyro_x = m.gyro_x;
+		local_input_.gyro_y = m.gyro_y;
+		local_input_.gyro_z = m.gyro_z;
+		local_input_.accel_x = m.accel_x;
+		local_input_.accel_y = m.accel_y;
+		local_input_.accel_z = m.accel_z;
+		local_input_.orient_x = m.orient_x;
+		local_input_.orient_y = m.orient_y;
+		local_input_.orient_z = m.orient_z;
+		local_input_.orient_w = m.orient_w;
+	}
+}
+
+void StreamSession::run_input_thread()
+{
+	if(settings_.fast_input && InputThread::supported())
+		input_thread_.start([this] { input_tick(); });
+	else
+		input_thread_.stop();
+}
+
+void StreamSession::input_tick()
+{
+	InputLock lock;
+	if(gamepads_.changes() != pad_changes_seen_ || (!input_blocked_ && assist_.time_dependent()))
+		send_input(false);
+}
+
 void StreamSession::send_input(bool force)
 {
-	if(!session_started_ || quit_received_)
-		return;
+	InputLock lock;
+	pad_changes_seen_ = gamepads_.changes();
 	ChiakiControllerState state;
 	chiaki_controller_state_set_idle(&state);
 	if(!input_blocked_)
@@ -622,12 +671,10 @@ void StreamSession::send_input(bool force)
 			pads.l2_state = 0;
 		if(held_over_r2_)
 			pads.r2_state = 0;
-		ChiakiControllerState tmp;
-		chiaki_controller_state_or(&tmp, &pads, const_cast<ChiakiControllerState *>(&keyboard_.state()));
-		chiaki_controller_state_or(&state, &tmp, const_cast<ChiakiControllerState *>(&touch_.state()));
-		if(device_motion_.active() && !gamepads_.has_motion())
+		chiaki_controller_state_or(&state, &pads, &local_input_);
+		if(local_motion_ && !gamepads_.has_motion())
 		{
-			const ChiakiControllerState &m = device_motion_.state();
+			const ChiakiControllerState &m = local_input_;
 			state.gyro_x = m.gyro_x;
 			state.gyro_y = m.gyro_y;
 			state.gyro_z = m.gyro_z;
@@ -681,6 +728,8 @@ bool StreamSession::update()
 	}
 	if(frame)
 	{
+		// Sharpening may have had to move from the graphics card to memory
+		decoder_.set_direct_output(direct_video_ && !sharpens_in_memory());
 		picture_ = StreamReport::Picture();
 		picture_.arrival_ns = timing.arrival_ns;
 		picture_.decoded_ns = timing.decoded_ns;
@@ -718,16 +767,21 @@ bool StreamSession::update()
 		fps_window_start_ = now;
 	}
 
-	if(!input_blocked_ && (keyboard_.tick(now) || assist_.time_dependent()))
+	if(!input_blocked_ && keyboard_.tick(now))
 		input_dirty_ = true;
-
-	if(input_dirty_)
+	if(session_started_ && !quit_received_)
 	{
-		input_dirty_ = false;
-		send_input(false);
+		if(input_dirty_)
+		{
+			input_dirty_ = false;
+			collect_local_input();
+			send_input(false);
+		}
+		else
+			input_tick();
+		if(connected_ && now >= last_send_ms_ + kInputKeepaliveMs)
+			send_input(true);
 	}
-	else if(connected_ && now - last_send_ms_ > kInputKeepaliveMs)
-		send_input(true);
 	return new_picture;
 }
 
@@ -770,8 +824,8 @@ std::string StreamSession::direct_text()
 		return "stopped: a picture couldn't be shown straight from the graphics card";
 	if(!decoder_.direct())
 		return "stopped: decoding with the graphics device the app draws with kept failing";
-	if(settings_.sharpen != 0)
-		return "not used while sharpening is on";
+	if(sharpens_in_memory())
+		return "not used while sharpening is on, which can't be done on the graphics card: " + renderer_.why_not_on_card();
 	return "in use";
 }
 
@@ -942,6 +996,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			status_.clear();
 			input_dirty_ = true;
 			LOGI("Stream connected");
+			run_input_thread();
 			{
 				int room = stream_receive_buffer((uintptr_t)session_.stream_connection.takion.sock, kReceiveBufferBytes);
 				if(room > 0)
@@ -950,7 +1005,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			if(settings_.stream_reports && !params_.controller_only)
 			{
 				StreamReport::Setup setup;
-				setup.app_version = FARPLAY_VERSION;
+				setup.app_version = app_version_text();
 				setup.system = SDL_GetPlatform();
 				setup.when = local_time_text();
 				setup.width = (int)profile_.width;
@@ -969,6 +1024,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			break;
 		case CHIAKI_EVENT_QUIT:
 		{
+			input_thread_.stop();
 			connected_ = false;
 			quit_received_ = true;
 			mic_live_ = false;

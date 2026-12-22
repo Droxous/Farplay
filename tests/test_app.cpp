@@ -59,8 +59,13 @@ struct StreamSessionTestAccess
 		session.handle_event_main(event, std::string());
 	}
 	// As if it went through PlayStation Network, which is taken down in the background
-	static void through_psn(StreamSession &session) { session.params_.psn = true; }
-	static const ChiakiControllerState &sent(StreamSession &session) { return session.last_sent_; }
+	static void through_psn(StreamSession &session, bool on = true) { session.params_.psn = on; }
+	static ChiakiControllerState sent(StreamSession &session)
+	{
+		InputLock lock;
+		return session.last_sent_;
+	}
+	static bool reads_controllers_aside(StreamSession &session) { return session.input_thread_.running(); }
 	static bool video(StreamSession &session, std::vector<uint8_t> &sample)
 	{
 		return StreamSession::video_sample_cb(sample.data(), sample.size(), 0, false, &session);
@@ -72,6 +77,7 @@ struct AppTestAccess
 {
 	static int frames_drawn(App &app) { return app.frame_count_; }
 	static void redraw(App &app) { app.request_redraw(); }
+	static void apply_settings(App &app) { app.apply_settings(); }
 	static StreamSession *session(App &app) { return app.session_.get(); }
 	static bool session_going(App &app) { return app.pending_session_delete_; }
 	static bool pending(App &app) { return app.pending_connect_.active; }
@@ -99,10 +105,25 @@ struct AppTestAccess
 		return false;
 	}
 	static void set_resolution(App &app, int resolution) { app.set_stream_resolution(resolution); }
+	// Seconds of a stream, all of them with trouble or without
+	static void seconds(App &app, int count, bool trouble)
+	{
+		for(int i = 0; i < count; i++)
+			app.note_stream_second(trouble, SDL_GetTicks());
+	}
+	static int offer(App &app) { return app.quality_offer_; }
+	// As if the last offer and the last step down were long ago
+	static void forget_lowering(App &app) { app.next_quality_offer_ms_ = app.quality_lowered_ms_ = 0; }
+	static bool mini(App &app) { return app.mini_; }
+	static SDL_Window *window(App &app) { return app.window_; }
+	static bool offer_shown(App &app) { return app.quality_offer_until_ms_ > SDL_GetTicks(); }
+	static SDL_FRect offer_rect(App &app) { return app.quality_offer_rect_; }
 	static void forget_consoles(App &app) { app.consoles_dirty_ = true; }
 	static void set_psn(App &app, std::function<void(bool)> waiter) { app.psn_token_waiters_.push_back(std::move(waiter)); }
 	static void sign_out(App &app) { app.psn_sign_out(); }
 	static size_t psn_waiting(App &app) { return app.psn_token_waiters_.size(); }
+	static void update_result(App &app, const UpdateCheck &r, bool asked) { app.on_update_check(r, asked); }
+	static std::string newer(App &app) { return app.newer_version(); }
 	static void graphics_reset(App &app) { app.graphics_reset(); }
 	static void save_png(App &app, const std::string &path)
 	{
@@ -805,6 +826,87 @@ TEST(app_with_nothing_but_a_controller)
 	CHECK(AppTestAccess::frames_drawn(app) - before <= 3);
 }
 
+TEST(app_sends_a_press_while_the_picture_waits_for_the_display)
+{
+	AppRun run(nullptr, true);
+	if(run.app && !run.pad)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	if(!InputThread::supported())
+	{
+		CHECK(!StreamSessionTestAccess::reads_controllers_aside(*session));
+		return;
+	}
+	CHECK(StreamSessionTestAccess::reads_controllers_aside(*session));
+	// How long until a press is on its way while this thread, which draws, does nothing at all
+	auto wait_for = [&](uint32_t buttons) {
+		const Uint64 from = SDL_GetTicksNS();
+		while(StreamSessionTestAccess::sent(*session).buttons != buttons && SDL_GetTicksNS() - from < 1000 * SDL_NS_PER_MS)
+			SDL_DelayNS(100 * SDL_NS_PER_US);
+		return (double)(SDL_GetTicksNS() - from) / 1e6;
+	};
+	double worst = 0, sum = 0;
+	const int presses = 40;
+	for(int i = 0; i < presses; i++)
+	{
+		const bool down = i % 2 == 0;
+		SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_SOUTH, down);
+		const double took = wait_for(down ? (uint32_t)CHIAKI_CONTROLLER_BUTTON_CROSS : 0u);
+		worst = std::max(worst, took);
+		sum += took;
+		SDL_Delay(1 + i % 3);
+	}
+	std::printf("    a press was sent after %.1f ms on average, %.1f ms at worst\n", sum / presses, worst);
+	CHECK(sum / presses < 50); // this machine may be busy with other things
+	CHECK(worst < 1000);
+
+	// Keys held on the keyboard stay held when a controller moves
+	run.key(SDL_SCANCODE_RETURN, true);
+	run.step();
+	const uint32_t enter = StreamSessionTestAccess::sent(*session).buttons;
+	CHECK(enter != 0);
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_NORTH, true);
+	wait_for(enter | CHIAKI_CONTROLLER_BUTTON_PYRAMID);
+	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, enter | (uint32_t)CHIAKI_CONTROLLER_BUTTON_PYRAMID);
+	run.key(SDL_SCANCODE_RETURN, false);
+	run.step();
+	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_PYRAMID);
+
+	// Behind the menu nothing gets through, on this thread or the other
+	AppTestAccess::menu(*run.app) = true;
+	run.step();
+	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, 0u);
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_WEST, true);
+	SDL_Delay(30);
+	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, 0u);
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_WEST, false);
+	SDL_SetJoystickVirtualButton(run.pad, SDL_GAMEPAD_BUTTON_NORTH, false);
+	run.step();
+	AppTestAccess::menu(*run.app) = false;
+	run.step();
+
+	// Turned off, the drawing thread does it all, as it does on other systems
+	run.app->settings.fast_input = false;
+	AppTestAccess::apply_settings(*run.app);
+	CHECK(!StreamSessionTestAccess::reads_controllers_aside(*session));
+	run.button(SDL_GAMEPAD_BUTTON_EAST, true);
+	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_MOON);
+	run.button(SDL_GAMEPAD_BUTTON_EAST, false);
+	run.app->settings.fast_input = true;
+	AppTestAccess::apply_settings(*run.app);
+	CHECK(StreamSessionTestAccess::reads_controllers_aside(*session));
+	// It ends with the stream
+	StreamSessionTestAccess::quit(*session);
+	CHECK(!StreamSessionTestAccess::reads_controllers_aside(*session));
+}
+
 TEST(app_keys_during_a_stream)
 {
 	AppRun run([](Settings &s) {
@@ -848,6 +950,225 @@ TEST(app_keys_during_a_stream)
 	CHECK(AppTestAccess::dialog(*run.app) == App::Dialog::None);
 	CHECK(run_until(*run.app, 10000, [&] { return !AppTestAccess::pending(*run.app) && AppTestAccess::session(*run.app); }));
 	CHECK(AppTestAccess::screen(*run.app) == App::Screen::Connecting);
+}
+
+TEST(app_mini_window_and_back)
+{
+	AppRun run([](Settings &s) { s.auto_reconnect = false; });
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	App &app = *run.app;
+	SDL_Window *window = AppTestAccess::window(app);
+	int w = 0, h = 0, x = 0, y = 0;
+	SDL_SetWindowSize(window, 900, 600);
+	run.step(200);
+	CHECK_EQ(app.settings.window_width, 900);
+
+	run.tap(SDL_SCANCODE_F7);
+	run.step(200);
+	CHECK(AppTestAccess::mini(app));
+	SDL_GetWindowSize(window, &w, &h);
+	CHECK(w < 640 && h < 360);
+	CHECK_NEAR((double)w / h, 16.0 / 9.0, 0.02);
+	const char *driver = SDL_GetCurrentVideoDriver();
+	if(driver && std::string(driver) != "dummy") // which knows nothing about other windows
+		CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP) != 0);
+	// Pushed elsewhere and made a bit larger: remembered, apart from the normal window
+	SDL_SetWindowSize(window, 512, 288);
+	SDL_SetWindowPosition(window, 40, 60);
+	run.step(200);
+	CHECK_EQ(app.settings.mini_width, 512);
+	CHECK_EQ(app.settings.mini_x, 40);
+	CHECK_EQ(app.settings.mini_y, 60);
+	CHECK_EQ(app.settings.window_width, 900);
+	CHECK_EQ(app.settings.window_height, 600);
+	// The menu needs more room
+	run.tap(SDL_SCANCODE_F1);
+	run.step(200);
+	CHECK(AppTestAccess::menu(app));
+	CHECK(!AppTestAccess::mini(app));
+	SDL_GetWindowSize(window, &w, &h);
+	CHECK_EQ(w, 900);
+	CHECK_EQ(h, 600);
+	CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP) == 0);
+	run.tap(SDL_SCANCODE_F1);
+
+	// From full screen and back to it
+	run.tap(SDL_SCANCODE_F11);
+	run.step(300);
+	CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
+	run.tap(SDL_SCANCODE_F7);
+	run.step(300);
+	CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) == 0);
+	SDL_GetWindowSize(window, &w, &h);
+	CHECK_EQ(w, 512);
+	run.tap(SDL_SCANCODE_F7);
+	run.step(300);
+	CHECK((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
+	run.tap(SDL_SCANCODE_F11);
+	run.step(300);
+	SDL_GetWindowSize(window, &w, &h);
+	CHECK_EQ(w, 900);
+
+	// The same place again, and it survives the stream starting again
+	run.tap(SDL_SCANCODE_F7);
+	run.step(200);
+	SDL_GetWindowSize(window, &w, &h);
+	SDL_GetWindowPosition(window, &x, &y);
+	CHECK_EQ(w, 512);
+	CHECK_EQ(x, 40);
+	CHECK_EQ(y, 60);
+	AppTestAccess::set_resolution(app, 540);
+	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(run_until(app, 10000, [&] { return !AppTestAccess::pending(app) && AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+	CHECK(AppTestAccess::mini(app));
+	session = AppTestAccess::session(app);
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	StreamSessionTestAccess::on_its_own(*session);
+	run.step(200);
+	StreamSessionTestAccess::connected(*session);
+	run.step(200);
+	CHECK(AppTestAccess::mini(app));
+
+	// The end of the stream is the end of it
+	StreamSessionTestAccess::quit(*session);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	run.step(200);
+	CHECK(!AppTestAccess::mini(app));
+	SDL_GetWindowSize(window, &w, &h);
+	CHECK_EQ(w, 900);
+	CHECK_EQ(h, 600);
+	CHECK_EQ(app.settings.window_width, 900);
+	AppTestAccess::close_dialog(app);
+	// And without a stream there is none
+	run.tap(SDL_SCANCODE_F7);
+	CHECK(!AppTestAccess::mini(app));
+}
+
+TEST(app_says_when_there_is_a_newer_version)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	CHECK_EQ(AppTestAccess::newer(app), std::string());
+	UpdateCheck found;
+	found.state = UpdateCheck::State::Newer;
+	found.version = "999.0.0";
+	AppTestAccess::update_result(app, found, false);
+	CHECK(AppTestAccess::toast_with(app, "Farplay 999.0.0 is available"));
+	CHECK_EQ(AppTestAccess::newer(app), std::string("999.0.0"));
+	run.step(100);
+	// No answer changes nothing, and none being published takes it back
+	AppTestAccess::update_result(app, UpdateCheck(), false);
+	CHECK_EQ(AppTestAccess::newer(app), std::string("999.0.0"));
+	UpdateCheck none;
+	none.state = UpdateCheck::State::NothingPublished;
+	AppTestAccess::update_result(app, none, false);
+	CHECK_EQ(AppTestAccess::newer(app), std::string());
+	// One that was installed in the meantime isn't new any more
+	app.settings.update_version = "0.0.1";
+	CHECK_EQ(AppTestAccess::newer(app), std::string());
+}
+
+TEST(app_offers_a_lower_resolution_when_the_connection_stays_bad)
+{
+	AppRun run([](Settings &s) { s.video_local.resolution = s.video_remote.resolution = 1080; });
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	App &app = *run.app;
+	// Lets the running session end and the next one, if one is waiting, begin
+	auto next = [&]() -> StreamSession * {
+		StreamSessionTestAccess::quit(*AppTestAccess::session(app), CHIAKI_QUIT_REASON_STOPPED);
+		if(!run_until(app, 10000, [&] { return !AppTestAccess::pending(app) && AppTestAccess::session(app) && !AppTestAccess::session_going(app); }))
+			return nullptr;
+		StreamSession *s = AppTestAccess::session(app);
+		StreamSessionTestAccess::on_its_own(*s);
+		run.step(200);
+		StreamSessionTestAccess::connected(*s);
+		run.step();
+		return s;
+	};
+	CHECK_EQ(session->params().video.resolution, 1080);
+	// A bad moment is nothing yet
+	AppTestAccess::seconds(app, 7, true);
+	AppTestAccess::seconds(app, 40, false);
+	CHECK_EQ(AppTestAccess::offer(app), 0);
+	run.tap(SDL_SCANCODE_F8);
+	CHECK(!AppTestAccess::pending(app));
+	// Ten bad seconds are, and F8 takes the offer
+	AppTestAccess::seconds(app, 10, true);
+	CHECK_EQ(AppTestAccess::offer(app), 720);
+	CHECK(AppTestAccess::offer_shown(app));
+	run.step(300);
+	const SDL_FRect box = AppTestAccess::offer_rect(app);
+	CHECK(box.w > 100 && box.h > 20 && box.x >= 0 && box.y >= 0 && box.x + box.w <= 800 && box.y + box.h <= 600);
+	run.tap(SDL_SCANCODE_F8);
+	CHECK(AppTestAccess::pending(app));
+	session = next();
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	CHECK_EQ(session->params().video.resolution, 720);
+	CHECK_EQ(app.settings.video_local.resolution, 1080); // the user's own choice stays
+	CHECK_EQ(app.settings.auto_step_local, 0);
+	CHECK_EQ(AppTestAccess::offer(app), 0);
+	// Not again right away
+	AppTestAccess::seconds(app, 30, true);
+	CHECK_EQ(AppTestAccess::offer(app), 0);
+
+	// Allowed to do it by itself: first it waits whether the last step was enough
+	app.settings.bad_connection = BadConnection::Lower;
+	AppTestAccess::seconds(app, 1, true);
+	CHECK(!AppTestAccess::pending(app));
+	AppTestAccess::forget_lowering(app);
+	AppTestAccess::seconds(app, 1, true);
+	CHECK(AppTestAccess::pending(app));
+	CHECK(AppTestAccess::toast_with(app, "goes on at 540p"));
+	session = next();
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	CHECK_EQ(session->params().video.resolution, 540);
+
+	// Over the internet it asks even then, and getting better takes the offer back
+	StreamSessionTestAccess::through_psn(*session);
+	AppTestAccess::forget_lowering(app);
+	AppTestAccess::seconds(app, 12, true);
+	CHECK(!AppTestAccess::pending(app));
+	CHECK_EQ(AppTestAccess::offer(app), 360);
+	AppTestAccess::seconds(app, 61, false);
+	CHECK_EQ(AppTestAccess::offer(app), 0);
+	StreamSessionTestAccess::through_psn(*session, false);
+
+	// Back at the consoles, the next stream gets another chance
+	StreamSessionTestAccess::quit(*session);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	AppTestAccess::close_dialog(app);
+	run.step(300);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	// The search for consoles rested during the stream
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::console(app, "Test PS5") != nullptr; }));
+	session = run.stream();
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	CHECK_EQ(session->params().video.resolution, 1080);
+	// Nothing means nothing
+	app.settings.bad_connection = BadConnection::Nothing;
+	AppTestAccess::forget_lowering(app);
+	AppTestAccess::seconds(app, 30, true);
+	CHECK(!AppTestAccess::pending(app));
+	CHECK_EQ(AppTestAccess::offer(app), 0);
 }
 
 TEST(app_recording_goes_on_after_a_reconnect)

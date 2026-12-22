@@ -19,7 +19,8 @@ void App::draw_connecting()
 	float icon_h = dp(72);
 	bool ps5 = flow_.console.ps5;
 	float icon_w = ps5 ? icon_h * 0.52f : icon_h * 1.15f;
-	draw_console(dl, ImVec2(center.x - icon_w * 0.5f, center.y - dp(150)), icon_h, ps5, u32(col::text, 0.9f));
+	if(vp->Size.y >= dp(320)) // the mini window has no room for it
+		draw_console(dl, ImVec2(center.x - icon_w * 0.5f, center.y - dp(150)), icon_h, ps5, u32(col::text, 0.9f));
 
 	ImGui::PushFont(g_font_bold, ImGui::GetStyle().FontSizeBase * 1.45f);
 	ImVec2 ns = ImGui::CalcTextSize(flow_.console.name.c_str());
@@ -93,6 +94,12 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 			set_fullscreen(!(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
 			return true;
 		}
+		// Unless the game has that key
+		if(sc == SDL_SCANCODE_F7 && !is_mobile_platform() && !settings.key_map.count((int)sc))
+		{
+			set_mini(!mini_);
+			return true;
+		}
 		if(ctrl && sc == SDL_SCANCODE_S)
 		{
 			settings.show_stats = !settings.show_stats;
@@ -137,6 +144,26 @@ bool App::stream_handle_hotkey(const SDL_Event &event)
 	// Keys held with Ctrl or Alt are shortcuts, not buttons
 	if(event.type == SDL_EVENT_KEY_DOWN && (shortcut_mods & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
 		return true;
+	if(quality_offer_until_ms_ > SDL_GetTicks() && quality_offer_)
+	{
+		bool taken = event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_F8;
+		const ImVec2 size = ImGui::GetIO().DisplaySize;
+		if(event.type == SDL_EVENT_FINGER_DOWN)
+		{
+			const SDL_FPoint at{event.tfinger.x * size.x, event.tfinger.y * size.y};
+			taken = SDL_PointInRectFloat(&at, &quality_offer_rect_);
+		}
+		else if(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.which != SDL_TOUCH_MOUSEID && !mouse_captured_ && event.button.button == SDL_BUTTON_LEFT)
+		{
+			const SDL_FPoint at{event.button.x, event.button.y};
+			taken = SDL_PointInRectFloat(&at, &quality_offer_rect_);
+		}
+		if(taken)
+		{
+			lower_stream_resolution();
+			return true;
+		}
+	}
 	if(event.type == SDL_EVENT_FINGER_DOWN)
 	{
 		// Three fingers at once open the menu, for when the touch controls are turned off
@@ -302,6 +329,25 @@ void App::draw_stream()
 		ImGui::PopFont();
 	}
 
+	if(quality_offer_ && quality_offer_until_ms_ > now && !stream_menu_open_)
+	{
+		// Pressed with F8, clicked or touched. A controller finds it in the menu, as every
+		// one of its buttons belongs to the game.
+		char first[64], second[96];
+		SDL_snprintf(first, sizeof(first), "The connection can't keep up with %dp", session_ ? session_->params().video.resolution : 1080);
+		SDL_snprintf(second, sizeof(second), is_mobile_platform() ? "Touch here to go on with %dp, after a short pause"
+			: "F8 goes on with %dp, after a short pause. It is in the menu as well", quality_offer_);
+		ImVec2 t1 = ImGui::CalcTextSize(first), t2 = ImGui::CalcTextSize(second);
+		ImVec2 pad(dp(18), dp(11));
+		float w = std::max(t1.x, t2.x) + pad.x * 2, h = t1.y + t2.y + dp(4) + pad.y * 2;
+		ImVec2 a(center.x - w * 0.5f, safe_max_.y - dp(36) - h);
+		dl->AddRectFilled(a, ImVec2(a.x + w, a.y + h), IM_COL32(0, 0, 0, 200), dp(14));
+		dl->AddRect(a, ImVec2(a.x + w, a.y + h), IM_COL32(245, 180, 60, 150), dp(14));
+		dl->AddText(ImVec2(center.x - t1.x * 0.5f, a.y + pad.y), u32(col::text), first);
+		dl->AddText(ImVec2(center.x - t2.x * 0.5f, a.y + pad.y + t1.y + dp(4)), u32(col::text_dim), second);
+		quality_offer_rect_ = SDL_FRect{a.x, a.y, w, h};
+	}
+
 	if(volume_shown_until_ms_ > now && !stream_menu_open_)
 	{
 		char text[32];
@@ -317,7 +363,7 @@ void App::draw_stream()
 		dl->AddText(ImVec2(a.x + pad.x, a.y + pad.y), IM_COL32(235, 238, 242, 255), text);
 	}
 
-	if(stream_hint_until_ms_ > now && !stream_menu_open_)
+	if(stream_hint_until_ms_ > now && !stream_menu_open_ && quality_offer_until_ms_ <= now)
 	{
 		const char *text = controller_only && !is_mobile_platform() ? "This device is the controller. F1 opens the menu"
 			: is_mobile_platform() ? "Menu: the button at the top, or touch with three fingers"
@@ -399,6 +445,16 @@ void App::draw_stream_menu()
 			stream_menu_open_ = false;
 		if(ImGui::IsWindowAppearing())
 			ImGui::SetItemDefaultFocus();
+		if(quality_offer_)
+		{
+			char label[64];
+			SDL_snprintf(label, sizeof(label), "Go on with %dp", quality_offer_);
+			if(ui::button(label, wide) && session_)
+				lower_stream_resolution();
+			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+			text_dim_wrapped("The connection keeps struggling. A lower resolution needs less of it. The stream starts again for that.");
+			ImGui::PopFont();
+		}
 
 		bool controller_only = session_ ? session_->controller_only() : demo_controller_only_;
 		bool desktop = !is_mobile_platform();
@@ -466,8 +522,13 @@ void App::draw_stream_menu()
 			if(ui::button(fullscreen ? "Leave full screen" : "Full screen", half_size))
 				set_fullscreen(!fullscreen);
 			ImGui::SameLine();
+			if(!controller_only)
+			{
+				if(ui::button("Mini window", half_size) && session_)
+					set_mini(true);
+			}
 		}
-		if(ui::button("Settings", ImVec2(desktop ? half : -FLT_MIN, dp(44))))
+		if(ui::button("Settings", ImVec2(desktop && controller_only ? half : -FLT_MIN, dp(44))))
 		{
 			settings_return_ = Screen::Stream;
 			screen_ = Screen::Settings;

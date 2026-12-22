@@ -33,7 +33,7 @@ SDL_Colorspace frame_colorspace(const AVFrame *frame)
 
 } // namespace
 
-VideoRenderer::VideoRenderer(SDL_Renderer *renderer) : renderer_(renderer)
+VideoRenderer::VideoRenderer(SDL_Renderer *renderer) : renderer_(renderer), enhancer_(renderer)
 {
 	const SDL_PixelFormat *formats = (const SDL_PixelFormat *)SDL_GetPointerProperty(
 		SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, nullptr);
@@ -62,6 +62,13 @@ void VideoRenderer::reset()
 	colorspace_ = SDL_COLORSPACE_UNKNOWN;
 	width_ = height_ = 0;
 	has_picture_ = false;
+	fresh_ = true;
+}
+
+void VideoRenderer::graphics_reset()
+{
+	reset();
+	enhancer_.reset();
 }
 
 AVBufferRef *VideoRenderer::direct_device(std::string *why) const
@@ -152,7 +159,7 @@ bool VideoRenderer::upload_direct(const AVFrame *frame)
 		reset();
 		return false;
 	}
-	has_picture_ = true;
+	has_picture_ = fresh_ = true;
 	return true;
 }
 
@@ -173,14 +180,15 @@ bool VideoRenderer::upload(const AVFrame *frame)
 	const enum AVPixelFormat format = (enum AVPixelFormat)frame->format;
 	const bool luma8 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P || (format == AV_PIX_FMT_NV12 && supports_nv12_);
 	const bool luma16 = (format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_YUV420P10LE) && supports_p010_;
-	if(sharpen_ > 0 && (luma8 || luma16))
+	const int sharpen = enhance_.sharpen > 0 && !sharpens_on_card() ? enhance_.sharpen : 0;
+	if(sharpen > 0 && (luma8 || luma16))
 	{
 		int stride = luma8 ? w : w * 2;
 		sharp_.resize((size_t)stride * h);
 		if(luma8)
-			sharpen_plane8(luma, luma_stride, sharp_.data(), stride, w, h, sharpen_);
+			sharpen_plane8(luma, luma_stride, sharp_.data(), stride, w, h, sharpen);
 		else
-			sharpen_plane16((const uint16_t *)luma, luma_stride, (uint16_t *)sharp_.data(), stride, w, h, sharpen_,
+			sharpen_plane16((const uint16_t *)luma, luma_stride, (uint16_t *)sharp_.data(), stride, w, h, sharpen,
 				format == AV_PIX_FMT_P010LE ? 65535 : 1023);
 		luma = sharp_.data();
 		luma_stride = stride;
@@ -264,7 +272,7 @@ bool VideoRenderer::upload(const AVFrame *frame)
 		}
 		return false;
 	}
-	has_picture_ = true;
+	has_picture_ = fresh_ = true;
 	return true;
 }
 
@@ -317,6 +325,10 @@ void VideoRenderer::draw(const SDL_FRect &area, AspectMode mode)
 		return;
 	SDL_FRect src;
 	layout(width_, height_, area, mode, src, dest_);
+	const bool fresh = fresh_;
+	fresh_ = false;
+	if((enhance_.sharpen > 0 || enhance_.upscale) && enhancer_.draw(texture_, src, dest_, enhance_, fresh))
+		return;
 	SDL_RenderTexture(renderer_, texture_, &src, &dest_);
 }
 

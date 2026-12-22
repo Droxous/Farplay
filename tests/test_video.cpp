@@ -565,6 +565,91 @@ TEST(direct_video_on_the_renderers_device)
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
+TEST(sharpened_and_enlarged_pictures_keep_their_colours)
+{
+	// Through whatever the renderer offers here: the graphics card with Direct3D 11 (on
+	// Windows always there, if need be as its software device), memory elsewhere
+	if(!SDL_InitSubSystem(SDL_INIT_VIDEO))
+	{
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+		CHECK(SDL_InitSubSystem(SDL_INIT_VIDEO));
+		SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+	}
+	SDL_Window *window = SDL_CreateWindow("Farplay test", 640, 360, SDL_WINDOW_HIDDEN);
+	SDL_Renderer *sdl_renderer = window ? SDL_CreateRenderer(window, "direct3d11") : nullptr;
+	if(window && !sdl_renderer)
+	{
+		SDL_SetHint(SDL_HINT_RENDER_DIRECT3D11_WARP, "1");
+		sdl_renderer = SDL_CreateRenderer(window, "direct3d11");
+		SDL_ResetHint(SDL_HINT_RENDER_DIRECT3D11_WARP);
+	}
+	if(window && !sdl_renderer)
+		sdl_renderer = SDL_CreateRenderer(window, "software");
+	CHECK(sdl_renderer != nullptr);
+	if(sdl_renderer)
+	{
+		VideoRenderer renderer(sdl_renderer);
+		std::printf("    renderer %s, sharpening %s\n", SDL_GetRendererName(sdl_renderer), renderer.sharpens_on_card() ? "on the graphics card" : "in memory");
+		AVFrame *frame = av_frame_alloc();
+		frame->format = AV_PIX_FMT_NV12;
+		frame->width = 320;
+		frame->height = 180;
+		frame->colorspace = AVCOL_SPC_BT709;
+		CHECK(av_frame_get_buffer(frame, 0) >= 0);
+		// Pink on the left, a dark blue on the right
+		for(int y = 0; y < frame->height; y++)
+			for(int x = 0; x < frame->width; x++)
+				frame->data[0][y * frame->linesize[0] + x] = x < 160 ? 168 : 60;
+		for(int y = 0; y < frame->height / 2; y++)
+			for(int x = 0; x < frame->width / 2; x++)
+			{
+				frame->data[1][y * frame->linesize[1] + x * 2] = x < 80 ? 110 : 160;
+				frame->data[1][y * frame->linesize[1] + x * 2 + 1] = x < 80 ? 170 : 110;
+			}
+		struct Colour
+		{
+			Uint8 r = 0, g = 0, b = 0, a = 0;
+		};
+		auto show = [&](int sharpen, bool upscale, int x, int y) {
+			renderer.set_sharpen(sharpen);
+			renderer.set_upscale(upscale);
+			CHECK(renderer.upload(frame));
+			SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 255);
+			SDL_RenderClear(sdl_renderer);
+			SDL_FRect area{0, 0, 640, 360};
+			renderer.draw(area, AspectMode::Fit);
+			SDL_Rect one{x, y, 1, 1};
+			SDL_Surface *pixel = SDL_RenderReadPixels(sdl_renderer, &one);
+			Colour c;
+			CHECK(pixel && SDL_ReadSurfacePixel(pixel, 0, 0, &c.r, &c.g, &c.b, &c.a));
+			SDL_DestroySurface(pixel);
+			return c;
+		};
+		for(int x : {100, 540})
+		{
+			const Colour plain = show(0, false, x, 200), fine = show(70, true, x, 200);
+			CHECK_NEAR(plain.r, fine.r, 2);
+			CHECK_NEAR(plain.g, fine.g, 2);
+			CHECK_NEAR(plain.b, fine.b, 2);
+			if(x == 100)
+				CHECK(plain.r > 200 && plain.g > 100 && plain.g < 190);
+			else
+				CHECK(plain.b > plain.r + 40);
+		}
+		// Asked to start over, as after the graphics driver was reset
+		renderer.graphics_reset();
+		CHECK(!renderer.has_frame());
+		const Colour again = show(30, true, 100, 200);
+		CHECK(again.r > 200);
+		av_frame_free(&frame);
+	}
+	if(sdl_renderer)
+		SDL_DestroyRenderer(sdl_renderer);
+	if(window)
+		SDL_DestroyWindow(window);
+	SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
 namespace {
 
 bool wait_for(int timeout_ms, const std::function<bool()> &condition)

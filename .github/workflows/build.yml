@@ -209,6 +209,19 @@ jobs:
       - name: Test
         run: ctest --test-dir build -V
 
+      # Once more with real windows, as the tests normally do without. For information:
+      # what a build machine's desktop allows isn't a reason to fail the build.
+      - name: Try the mini window on the desktop
+        continue-on-error: true
+        env:
+          SDL_VIDEO_DRIVER: windows
+        shell: pwsh
+        run: |
+          $env:PATH = "${{ github.workspace }}\build\vcpkg_installed\x64-windows\bin;$env:PATH"
+          $exe = Get-ChildItem build -Recurse -Filter farplay_tests.exe | Select-Object -First 1
+          & $exe.FullName app_mini
+          if ($LASTEXITCODE -ne 0) { throw "The test ended with $LASTEXITCODE" }
+
       - name: Package
         shell: pwsh
         run: |
@@ -227,6 +240,53 @@ jobs:
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'The app did not exit' }
           if ($p.ExitCode -ne 0) { throw "The app exited with code $($p.ExitCode)" }
           if (-not (Test-Path home.png)) { throw 'No screenshot was written' }
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path $nsis)) { choco install nsis -y --no-progress }
+          cmake -DSOURCE=dist/Farplay -DOUTPUT=dist/setup/Farplay-windows-x64-setup.exe -P platform/windows/make-installer.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'Making the installer failed' }
+
+      - name: Install, start, update and remove
+        shell: pwsh
+        run: |
+          $setup = 'dist\setup\Farplay-windows-x64-setup.exe'
+          $app = "$env:LOCALAPPDATA\Programs\Farplay"
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
+          foreach ($file in Get-ChildItem dist\Farplay -Recurse -File -Name) {
+            if (-not (Test-Path (Join-Path $app $file))) { throw "$file wasn't installed" }
+          }
+          # While Farplay runs, nothing is replaced
+          $running = Start-Process "$app\Farplay.exe" -ArgumentList '--demo','home' -PassThru
+          Start-Sleep 5
+          if ($running.HasExited) { throw 'The installed app did not stay open' }
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 2) { throw "Installing over the running app ended with $($p.ExitCode)" }
+          $running.Kill(); $running.WaitForExit()
+          Start-Sleep 1
+          # An update, in a folder that holds something of the user's as well
+          Set-Content "$app\mine.txt" 'mine'
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The update ended with $($p.ExitCode)" }
+          $p = Start-Process "$app\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          for ($i = 0; $i -lt 30 -and (Test-Path "$app\Uninstall.exe"); $i++) { Start-Sleep 1 }
+          $left = @(Get-ChildItem $app -Recurse -Name)
+          if ($left.Count -ne 1 -or $left[0] -ne 'mine.txt') { throw "Left behind: $($left -join ', ')" }
+          Remove-Item $app -Recurse
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Farplay-windows-setup
+          path: dist/setup/Farplay-windows-x64-setup.exe
+
+      # Turns the addresses in a crash report into places in the source
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-symbols
+          path: build/Farplay.pdb
 
       - uses: actions/upload-artifact@v7
         with:
@@ -584,6 +644,7 @@ jobs:
           cp artifacts/Farplay-macos-arm64/Farplay-macos-arm64.zip release/
           cp artifacts/Farplay-ios/Farplay-ios.ipa release/
           cp artifacts/Farplay-android-arm64/Farplay-android-arm64.apk release/
+          cp artifacts/Farplay-windows-setup/Farplay-windows-x64-setup.exe release/
           mv artifacts/Farplay-windows-x64 artifacts/Farplay
           (cd artifacts && zip -qr ../release/Farplay-windows-x64.zip Farplay)
           ls -l release

@@ -235,7 +235,7 @@ void App::draw_settings()
 				changed |= toggle_row("Hardware decoding", "Decodes video on the graphics chip. Turn off only if the picture is broken.", &settings.hardware_decoding);
 				if(SDL_strcmp(SDL_GetPlatform(), "Windows") == 0 || demo_mode_ == "settings-direct")
 					changed |= toggle_row("Direct video", "Experimental. Decoded pictures stay on the graphics card instead of being copied into memory and back, "
-						"which saves a few milliseconds for each one. Needs hardware decoding, and is not used while sharpening is on. "
+						"which saves a few milliseconds for each one. Needs hardware decoding. "
 						"Turn it off again if the picture is black, green or flickers. Applies from the next connection.", &settings.direct_video);
 				changed |= toggle_row("VSync", "Prevents tearing. Turning it off can lower the delay slightly.", &settings.vsync);
 				if(!is_mobile_platform())
@@ -243,8 +243,13 @@ void App::draw_settings()
 				row("Picture size", "Fit shows everything; Zoom fills the screen and crops; Stretch fills it and distorts.");
 				changed |= choice<AspectMode>("##aspect", settings.aspect, {{AspectMode::Fit, "Fit"}, {AspectMode::Zoom, "Zoom"}, {AspectMode::Stretch, "Stretch"}});
 				changed |= toggle_row("Show statistics", "Bitrate, frame rate and losses in a corner of the stream.", &settings.show_stats);
-				row("Sharpening", "Makes a soft picture crisper, most visibly below 1080p. Uses some processor time for every picture.");
+				const bool on_card = demo_mode_ == "settings-direct" || (video_ && video_->sharpens_on_card());
+				row("Sharpening", on_card ? "Makes a soft picture crisper, most visibly below 1080p. Done on the graphics card."
+					: "Makes a soft picture crisper, most visibly below 1080p. Uses some processor time for every picture.");
 				changed |= ImGui::SliderInt("##sharpen", &settings.sharpen, 0, 100, settings.sharpen == 0 ? "Off" : "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				if(on_card)
+					changed |= toggle_row("Better enlarging", "When the picture is smaller than the window, such as 720p on a big screen, edges and text stay crisp and lines smooth. "
+						"Work for the graphics card: turn it off if the picture gets less steady.", &settings.upscale);
 				{
 					std::string detail = "After a stream that kept stuttering, the next one starts one resolution lower; after a long steady one it goes back up.";
 					int local = settings.video_local.stepped_down(settings.auto_step_local).resolution;
@@ -253,6 +258,10 @@ void App::draw_settings()
 						detail += " Right now: " + std::to_string(local) + "p at home, " + std::to_string(remote) + "p away.";
 					changed |= toggle_row("Adjust the resolution by itself", detail.c_str(), &settings.auto_quality);
 				}
+				row("When the connection stays bad", "During a stream. Going on with a lower resolution takes a pause of a few seconds; it lasts until you are back here. "
+					"Over the internet it is only ever suggested.");
+				changed |= choice<BadConnection>("##badconnection", settings.bad_connection,
+					{{BadConnection::Suggest, "Suggest a lower resolution"}, {BadConnection::Lower, "Lower the resolution"}, {BadConnection::Nothing, "Do nothing"}});
 #if defined(SDL_PLATFORM_WINDOWS) || defined(SDL_PLATFORM_APPLE)
 				changed |= toggle_row("HDR output", "Experimental. Shows HDR video with its full brightness on an HDR display instead of toning it down. "
 					"Needs \"H.265 with HDR\" as the video format and HDR turned on for the display. Applies the next time Farplay starts.", &settings.hdr_output);
@@ -304,6 +313,7 @@ void App::draw_settings()
 				changed |= device_combo("##out", settings.audio_out_device, audio_playback_device_names());
 				row("Microphone", "Applies the next time the microphone is turned on.");
 				changed |= device_combo("##in", settings.audio_in_device, audio_recording_device_names());
+				changed |= toggle_row("Reduce background noise", "Takes fans, keyboards and the like out of what the microphone picks up. Turn it off for anything that isn't a voice.", &settings.mic_noise_reduction);
 				changed |= toggle_row("Turn the microphone on when connecting", "Otherwise it stays muted until you turn it on in the stream menu.", &settings.start_mic_unmuted);
 				end_rows();
 			}
@@ -327,6 +337,8 @@ void App::draw_settings()
 				changed |= toggle_row("Adaptive triggers", "Trigger resistance on a DualSense.", &settings.adaptive_triggers);
 				row("Stick dead zone", "Ignores small stick movements. Raise it if a worn stick drifts.");
 				changed |= ImGui::SliderInt("##deadzone", &settings.stick_deadzone, 0, 30, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				if(InputThread::supported())
+					changed |= toggle_row("Send buttons at once", "Reads the controller on the side, so a press doesn't wait for the picture being drawn. Turn it off if a controller misbehaves during a stream.", &settings.fast_input);
 				changed |= toggle_row("Swap the bottom and right buttons", "For controllers with a Nintendo-style layout.", &settings.swap_cross_circle);
 				if(is_mobile_platform())
 					changed |= toggle_row("Use this device's motion sensors", "When the controller has none of its own, or with touch controls.", &settings.device_motion);
@@ -570,9 +582,14 @@ void App::draw_settings()
 				row("Last stream", "Where the time went, and what stood out.");
 				if(ui::button("Show report", ImVec2(-FLT_MIN, 0)))
 					open_stream_report();
+				row("Last crash", "If Farplay ever stopped by itself: what happened, to pass on. Kept on this device only.");
+				if(ui::button("Show crash report", ImVec2(-FLT_MIN, 0)))
+					open_crash_report(false);
 				row("Log", "What the app has been doing since it started.");
 				if(ui::button("Show log", ImVec2(-FLT_MIN, 0)))
 					open_dialog(Dialog::Log);
+				changed |= toggle_row("Look for new versions", "Asks GitHub once a day whether there is a newer Farplay, and says so on the start screen. "
+					"Nothing about you or your console is sent, and nothing is installed by itself.", &settings.update_check);
 				row("About");
 				if(ui::button("About Farplay", ImVec2(-FLT_MIN, 0)))
 					open_dialog(Dialog::About);

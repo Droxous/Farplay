@@ -9,7 +9,7 @@ if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
 	endif()
 endif()
 
-project(Farplay VERSION 0.1.0 LANGUAGES C CXX)
+project(Farplay VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,13 @@ if(VCPKG_TOOLCHAIN AND NOT PKG_CONFIG_EXECUTABLE)
 		NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 endif()
 set(FETCHCONTENT_QUIET OFF)
+
+if(MSVC)
+	# A crash report from a release build says where in the app it happened as a number;
+	# the symbol file made next to the app (and not shipped with it) turns that into a line
+	add_compile_options(/Z7)
+	add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
 
 if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 	# Visual Studio's C++ library refuses clang-cl versions older than the one it ships with
@@ -140,6 +147,33 @@ target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
 # ---------------------------------------------------------------------------
+# RNNoise: takes fans and keyboards out of what the microphone picks up
+# ---------------------------------------------------------------------------
+# It has no build file for CMake; the sources are all there is to it
+FetchContent_Declare(rnnoise
+	GIT_REPOSITORY https://github.com/xiph/rnnoise.git
+	GIT_TAG 6cbfd53eb348a8d394e0757b4025c6ded34eb2b6) # v0.1.1
+FetchContent_MakeAvailable(rnnoise)
+add_library(rnnoise STATIC
+	${rnnoise_SOURCE_DIR}/src/celt_lpc.c
+	${rnnoise_SOURCE_DIR}/src/denoise.c
+	${rnnoise_SOURCE_DIR}/src/kiss_fft.c
+	${rnnoise_SOURCE_DIR}/src/pitch.c
+	${rnnoise_SOURCE_DIR}/src/rnn.c
+	${rnnoise_SOURCE_DIR}/src/rnn_data.c
+	${rnnoise_SOURCE_DIR}/src/rnn_reader.c)
+target_include_directories(rnnoise SYSTEM PUBLIC ${rnnoise_SOURCE_DIR}/include)
+# Two of its names are so general that another library may have them as well
+target_compile_definitions(rnnoise PRIVATE common=rnnoise_common_state compute_rnn=rnnoise_compute_rnn)
+if(MSVC)
+	target_compile_definitions(rnnoise PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+	target_compile_options(rnnoise PRIVATE /W0)
+else()
+	target_compile_options(rnnoise PRIVATE -w)
+	target_link_libraries(rnnoise PUBLIC m)
+endif()
+
+# ---------------------------------------------------------------------------
 # JSON for settings
 # ---------------------------------------------------------------------------
 find_package(nlohmann_json CONFIG QUIET)
@@ -219,6 +253,9 @@ endif()
 # The app, as a static library (shared by the executable and the tests)
 # ---------------------------------------------------------------------------
 add_library(farplay_core STATIC
+	src/version.cpp
+	src/crash.cpp
+	src/updates.cpp
 	src/log.cpp
 	src/main_queue.cpp
 	src/util.cpp
@@ -230,18 +267,21 @@ add_library(farplay_core STATIC
 	src/video_decoder.cpp
 	src/video_renderer.cpp
 	src/sharpen.cpp
+	src/enhance.cpp
 	src/input_assist.cpp
 	src/mkv_writer.cpp
 	src/recorder.cpp
 	src/shortcuts.cpp
 	src/screenshot.cpp
 	src/audio.cpp
+	src/noise_reducer.cpp
 	src/pacing.cpp
 	src/direct_video.cpp
 	src/report_files.cpp
 	src/stream_report.cpp
 	src/stream_tuning.cpp
 	src/gamepads.cpp
+	src/input_thread.cpp
 	src/keyboard.cpp
 	src/touch_controls.cpp
 	src/stream_session.cpp
@@ -255,8 +295,13 @@ add_library(farplay_core STATIC
 	src/app.cpp
 	${EMBEDDED_SOURCES})
 target_include_directories(farplay_core PUBLIC src)
-target_compile_definitions(farplay_core PUBLIC
-	FARPLAY_VERSION="${PROJECT_VERSION}")
+# Which build this is, for reports: the source revision, where the build service says so
+set(FARPLAY_BUILD "local")
+if(DEFINED ENV{GITHUB_SHA})
+	string(SUBSTRING "$ENV{GITHUB_SHA}" 0 8 FARPLAY_BUILD)
+endif()
+set_source_files_properties(src/version.cpp PROPERTIES
+	COMPILE_DEFINITIONS "FARPLAY_VERSION=\"${PROJECT_VERSION}\";FARPLAY_BUILD=\"${FARPLAY_BUILD}\"")
 if(FARPLAY_EMBED_CA_BUNDLE)
 	target_compile_definitions(farplay_core PRIVATE FARPLAY_EMBED_CA_BUNDLE=1)
 endif()
@@ -266,7 +311,9 @@ target_link_libraries(farplay_core PUBLIC
 	imgui
 	farplay_ffmpeg
 	nlohmann_json::nlohmann_json
-	CURL::libcurl)
+	CURL::libcurl
+	rnnoise
+	${CMAKE_DL_LIBS})
 if(WIN32)
 	# Desktop shortcuts are made through the shell's COM interfaces
 	target_link_libraries(farplay_core PUBLIC ole32 uuid shell32)
@@ -315,9 +362,10 @@ elseif(APPLE)
 	target_link_libraries(farplay PRIVATE farplay_core)
 else()
 	if(WIN32)
-		add_executable(farplay WIN32 src/main.cpp platform/windows/farplay.rc)
-		# So the resource compiler finds the icon next to the script
-		set_source_files_properties(platform/windows/farplay.rc PROPERTIES
+		configure_file(platform/windows/farplay.rc.in "${CMAKE_CURRENT_BINARY_DIR}/farplay.rc" @ONLY)
+		add_executable(farplay WIN32 src/main.cpp "${CMAKE_CURRENT_BINARY_DIR}/farplay.rc")
+		# So the resource compiler finds the icon
+		set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/farplay.rc" PROPERTIES
 			INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows")
 	else()
 		add_executable(farplay src/main.cpp)

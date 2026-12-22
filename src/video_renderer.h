@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "enhance.h"
 #include "settings.h"
 
 #include <SDL3/SDL.h>
@@ -36,8 +37,17 @@ class VideoRenderer
 		// Draws the last uploaded picture into the given area of the window
 		void draw(const SDL_FRect &area, AspectMode mode);
 		void reset();
-		// Crisper picture, 0 (off) to 100. Costs processor time for every picture.
-		void set_sharpen(int strength) { sharpen_ = strength; }
+		// The graphics card has lost everything that was on it
+		void graphics_reset();
+		// Crisper picture, 0 (off) to 100. Done on the graphics card where that is possible;
+		// elsewhere it costs processor time for every picture.
+		void set_sharpen(int strength) { enhance_.sharpen = strength; }
+		// Edges stay thin and smooth when the picture is enlarged. Only on the graphics card.
+		void set_upscale(bool on) { enhance_.upscale = on; }
+		// Whether sharpening leaves the picture where it is, on the graphics card. If not, it
+		// needs the picture in memory, and why_not_on_card() says what stands in the way.
+		bool sharpens_on_card() { return enhancer_.available(); }
+		const std::string &why_not_on_card() const { return enhancer_.why_not(); }
 
 		bool has_frame() const { return texture_ != nullptr && has_picture_; }
 		int width() const { return width_; }
@@ -67,7 +77,9 @@ class VideoRenderer
 		bool supports_nv12_ = false;
 		SDL_FRect dest_{};
 		std::vector<uint8_t> scratch_;
-		int sharpen_ = 0;
+		PictureEnhancer enhancer_;
+		PictureEnhancer::Options enhance_;
+		bool fresh_ = false; // something was uploaded since the last draw
 		std::vector<uint8_t> sharp_;
 		SwsContext *sws_ = nullptr;
 		int sws_format_ = -1;

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "connection_watch.h"
 #include "discovery.h"
+#include "updates.h"
 #include "gamepads.h"
 #include "pacing.h"
 #include "psn.h"
@@ -75,12 +77,13 @@ class App
 		// Returns false when the app should exit
 		bool iterate();
 		void shutdown();
+		static bool SDLCALL pad_event_watch(void *userdata, SDL_Event *event);
 		// init() already did everything that was asked for on the command line (--wake)
 		bool finished() const { return finished_; }
 
 		// --- used by the screens ---
 		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport, CrashReport };
 
 		Settings settings;
 		void save_settings();
@@ -113,6 +116,12 @@ class App
 		// The settings as they were last read from or written to the file
 		void note_settings_saved() { settings_on_disk_ = settings.to_json(); }
 		void watch_stream_health(Uint64 now);
+		// One second of a stream has passed, with trouble on the network or without
+		void note_stream_second(bool trouble, Uint64 now);
+		// The resolution one step below the one in use, 0 if there is none
+		int lower_resolution() const;
+		// Starts the stream again with it. Lasts until the user is back at the consoles.
+		void lower_stream_resolution();
 		// Sends the wake-up signal to the console named on the command line
 		bool run_wake();
 		// Automatic quality: what the next stream uses, decided from how this one went
@@ -139,6 +148,17 @@ class App
 		// After a new picture of the stream went to the display: keeps it from running late
 		void pace_picture(Uint64 now);
 		void set_fullscreen(bool fullscreen);
+		// The stream in a small window that stays on top of the others, with the controller
+		// still playing while another app is in front. Desktop only.
+		void set_mini(bool mini);
+		// Looks for a newer version now and then, or because the user asked
+		void maybe_check_for_update(Uint64 now);
+		void start_update_check(bool asked);
+		void on_update_check(const UpdateCheck &result, bool asked);
+		// The newer version there is, empty if none is known
+		std::string newer_version() const;
+		void open_releases_page();
+		float window_scale() const; // window units for one unit at 100 %
 		void toast(const std::string &text);
 		void show_message(const std::string &title, const std::string &text);
 		void show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok);
@@ -147,6 +167,8 @@ class App
 		void keep_stream_report();
 		// Shows the report of the last stream, also one from before the app was started
 		void open_stream_report();
+		// fresh: the app has just been started again after a crash
+		void open_crash_report(bool fresh);
 		// Tells the session what its pictures are shown with
 		void report_display();
 		void open_dialog(Dialog dialog);
@@ -198,6 +220,7 @@ class App
 		void draw_confirm_dialog();
 		void draw_log_dialog();
 		void draw_stream_report_dialog();
+		void draw_crash_report_dialog();
 		void draw_about_dialog();
 		void draw_licences_dialog();
 		void draw_toasts();
@@ -335,6 +358,11 @@ class App
 		// the file it was saved to
 		std::string report_text_;
 		std::vector<std::string> report_lines_;
+		// The crash report being shown
+		std::string crash_text_;
+		std::string crash_path_;
+		std::vector<std::string> crash_lines_;
+		bool crash_fresh_ = false;
 		std::string report_path_;
 
 		// Message / confirm dialogs
@@ -380,6 +408,14 @@ class App
 		bool pending_session_delete_ = false;
 		bool stream_menu_open_ = false;
 		bool was_fullscreen_before_stream_ = false;
+		bool mini_ = false;
+		bool update_busy_ = false;
+		std::string update_answer_; // what the About window says about the last check
+		// The window as it was before, to go back to
+		SDL_Rect before_mini_{};
+		bool before_mini_fullscreen_ = false;
+		bool before_mini_maximized_ = false;
+		std::string before_mini_background_; // SDL's setting for controllers in the background
 		Uint64 stream_hint_until_ms_ = 0;
 		Uint64 stream_connected_ms_ = 0;
 		Uint64 volume_shown_until_ms_ = 0;
@@ -393,6 +429,15 @@ class App
 		// For automatic quality: how much of the stream was unstable
 		int health_seconds_ = 0;
 		int health_unstable_seconds_ = 0;
+		// Help for a connection that stays bad: the resolution that is on offer (0: none),
+		// until when that is shown over the picture, and where
+		ConnectionWatch connection_watch_;
+		int quality_offer_ = 0;
+		Uint64 quality_offer_until_ms_ = 0;
+		Uint64 next_quality_offer_ms_ = 0;
+		Uint64 quality_lowered_ms_ = 0;
+		SDL_FRect quality_offer_rect_{};
+		int live_step_ = 0; // steps taken during this visit to the console
 		bool stream_is_local_ = true;
 		// What the console says it is running, asked now and then during a stream at home
 		std::unique_ptr<HostProbe> title_probe_;

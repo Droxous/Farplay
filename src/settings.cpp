@@ -748,14 +748,18 @@ std::string Settings::to_json() const
 		{"aspect", (int)aspect},
 		{"show_stats", show_stats},
 		{"sharpen", sharpen},
+		{"upscale", upscale},
 		{"hdr_output", hdr_output},
 		{"auto_quality", auto_quality},
+		{"bad_connection", (int)bad_connection},
 		{"auto_step_local", auto_step_local},
 		{"auto_step_remote", auto_step_remote},
 	};
 	j["audio"] = {
 		{"volume", volume},
 		{"start_mic_unmuted", start_mic_unmuted},
+		{"mic_noise_reduction", mic_noise_reduction},
+		{"fast_input", fast_input},
 		{"out_device", audio_out_device},
 		{"in_device", audio_in_device},
 	};
@@ -798,11 +802,16 @@ std::string Settings::to_json() const
 		{"auto_reconnect", auto_reconnect},
 		{"verbose_log", verbose_log},
 		{"stream_reports", stream_reports},
+		{"update_check", update_check},
+		{"update_checked", update_checked},
+		{"update_version", update_version},
 		{"port_guessing", port_guessing},
 		{"console_keyboard", console_keyboard},
 		{"connect_on_start", connect_on_start},
 	};
 	j["window"] = {{"width", window_width}, {"height", window_height}};
+	if(mini_width > 0)
+		j["mini_window"] = {{"width", mini_width}, {"x", mini_x}, {"y", mini_y}};
 
 	json hosts = json::array();
 	for(const auto &h : registered_hosts)
@@ -863,9 +872,11 @@ bool Settings::from_json(const std::string &text)
 		get_enum(*it, "aspect", aspect, 2);
 		get(*it, "show_stats", show_stats);
 		get(*it, "sharpen", sharpen);
+		get(*it, "upscale", upscale);
 		sharpen = std::clamp(sharpen, 0, 100);
 		get(*it, "hdr_output", hdr_output);
 		get(*it, "auto_quality", auto_quality);
+		get_enum(*it, "bad_connection", bad_connection, 2);
 		get(*it, "auto_step_local", auto_step_local);
 		get(*it, "auto_step_remote", auto_step_remote);
 		auto_step_local = std::clamp(auto_step_local, 0, kQualityStepMax);
@@ -883,6 +894,8 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "volume", volume);
 		volume = std::clamp(volume, 0, 200);
 		get(*it, "start_mic_unmuted", start_mic_unmuted);
+		get(*it, "mic_noise_reduction", mic_noise_reduction);
+		get(*it, "fast_input", fast_input);
 		get(*it, "out_device", audio_out_device);
 		get(*it, "in_device", audio_in_device);
 	}
@@ -948,6 +961,9 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "auto_reconnect", auto_reconnect);
 		get(*it, "verbose_log", verbose_log);
 		get(*it, "stream_reports", stream_reports);
+		get(*it, "update_check", update_check);
+		get(*it, "update_checked", update_checked);
+		get(*it, "update_version", update_version);
 		get(*it, "port_guessing", port_guessing);
 		get(*it, "console_keyboard", console_keyboard);
 		get(*it, "connect_on_start", connect_on_start);
@@ -958,6 +974,15 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "height", window_height);
 		window_width = std::clamp(window_width, 480, 16384);
 		window_height = std::clamp(window_height, 270, 16384);
+	}
+	if(auto it = j.find("mini_window"); it != j.end() && it->is_object())
+	{
+		get(*it, "width", mini_width);
+		get(*it, "x", mini_x);
+		get(*it, "y", mini_y);
+		mini_width = std::clamp(mini_width, 0, 16384);
+		mini_x = std::clamp(mini_x, -65536, 65536);
+		mini_y = std::clamp(mini_y, -65536, 65536);
 	}
 
 	if(auto it = j.find("registered_hosts"); it != j.end() && it->is_array())

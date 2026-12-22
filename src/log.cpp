@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "log.h"
+#include "crash.h"
 
 #include <SDL3/SDL.h>
 
@@ -75,6 +76,7 @@ void log_cb(ChiakiLogLevel level, const char *msg, void *)
 	s.lines.push_back(line);
 	while(s.lines.size() > kMaxLines)
 		s.lines.pop_front();
+	crash_note(line.c_str());
 	if(s.file && s.file_bytes < kMaxFileBytes)
 	{
 		int written = fprintf(s.file, "%s\n", line.c_str());

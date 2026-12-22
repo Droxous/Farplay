@@ -9,6 +9,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -47,6 +48,7 @@ struct DualSenseEffects
 static_assert(sizeof(DualSenseEffects) == 47, "DualSense effect report must be 47 bytes");
 
 // All connected game controllers, merged into one PlayStation controller state.
+// Every method may be called from any thread.
 class Gamepads
 {
 	public:
@@ -74,11 +76,13 @@ class Gamepads
 
 		// Returns true if the event changed the controller state
 		bool handle_event(const SDL_Event &event);
+		// Goes up with every change of the state
+		uint32_t changes() const { return changes_; }
 
 		// Combined state of all controllers
 		ChiakiControllerState state() const;
 		bool has_motion() const;
-		int count() const { return (int)pads_.size(); }
+		int count() const;
 		std::vector<std::string> names() const;
 		bool has_dualsense() const;
 		// Charge of the controller that has the least left, 0..100, or -1 if none reports
@@ -88,8 +92,8 @@ class Gamepads
 		// --- Feedback from the console ---
 		void rumble(uint8_t left, uint8_t right);
 		// Console side intensity settings (see ChiakiDualSenseEffectIntensity)
-		void set_rumble_scale(float scale) { console_rumble_scale_ = scale; }
-		void set_dualsense_intensity(uint8_t value) { dualsense_intensity_ = value; }
+		void set_rumble_scale(float scale);
+		void set_dualsense_intensity(uint8_t value);
 		void set_led(uint8_t r, uint8_t g, uint8_t b);
 		void set_player_index(int index);
 		void set_trigger_effects(uint8_t type_left, const uint8_t *left, uint8_t type_right, const uint8_t *right);
@@ -118,6 +122,7 @@ class Gamepads
 			std::map<std::pair<int, int>, uint8_t> touches;
 		};
 
+		bool apply_event(const SDL_Event &event);
 		void add(SDL_JoystickID id);
 		void remove(SDL_JoystickID id);
 		Pad *find(SDL_JoystickID id);
@@ -130,6 +135,8 @@ class Gamepads
 		void apply_triggers(Pad &pad);
 		void apply_mic_led(Pad &pad);
 
+		// Everything below is only touched with the InputLock held
+		std::atomic<uint32_t> changes_{0};
 		std::vector<std::unique_ptr<Pad>> pads_;
 		Options options_;
 		bool streaming_ = false;

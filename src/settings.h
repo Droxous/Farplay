@@ -43,6 +43,8 @@ struct ManualHost
 };
 
 enum class AspectMode { Fit = 0, Zoom = 1, Stretch = 2 };
+// What to do during a stream whose connection stays bad
+enum class BadConnection { Nothing = 0, Suggest = 1, Lower = 2 };
 enum class DisconnectAction { Ask = 0, StayOn = 1, Sleep = 2 };
 enum class TouchControlsMode { Auto = 0, Always = 1, Never = 2 };
 enum class HapticsMode { Auto = 0, RumbleOnly = 1, Off = 2 };
@@ -191,12 +193,15 @@ struct Settings
 	AspectMode aspect = AspectMode::Fit;
 	bool show_stats = false;
 	int sharpen = 0; // percent, 0 = off
+	// Enlarges the picture with care for edges (Windows, on the graphics card)
+	bool upscale = false;
 	// Ask the graphics system for an HDR picture instead of flattening HDR video to SDR.
 	// Experimental; read when the app starts.
 	bool hdr_output = false;
 	// Start lower than the chosen resolution after an unstable stream, and go back up
 	// after a clean one
 	bool auto_quality = false;
+	BadConnection bad_connection = BadConnection::Suggest;
 	int auto_step_local = 0;  // steps below video_local.resolution, 0..kQualityStepMax
 	int auto_step_remote = 0;
 
@@ -208,6 +213,7 @@ struct Settings
 	// --- Audio ---
 	int volume = 100; // percent
 	bool start_mic_unmuted = false;
+	bool mic_noise_reduction = true;
 	std::string audio_out_device; // "" = system default
 	std::string audio_in_device;
 
@@ -221,6 +227,8 @@ struct Settings
 	bool swap_cross_circle = false;
 	bool swap_sticks = false;
 	int stick_deadzone = 0; // percent
+	// Controllers are read and sent without waiting for the picture (Windows and Linux)
+	bool fast_input = true;
 	// Controller buttons that do something else than usual: PadSource -> PadInput (buttons
 	// only), kPadTargetNone or kPadTargetMic
 	std::map<int, int> pad_map;
@@ -250,6 +258,10 @@ struct Settings
 	bool verbose_log = false;
 	// Keep a record of how each stream went, see StreamReport
 	bool stream_reports = true;
+	// Asking GitHub, at most once a day, whether there is a newer Farplay
+	bool update_check = true;
+	int64_t update_checked = 0; // unix seconds
+	std::string update_version; // the newer version found, empty if there is none
 	bool port_guessing = false; // extra connection attempts for mobile hotspots and double NAT
 	// Text fields on the console are filled in from this device instead of with the
 	// console's on-screen keyboard. Experimental: untested by the streaming core's authors on PS5.
@@ -270,6 +282,10 @@ struct Settings
 	// --- Window ---
 	int window_width = 1280;
 	int window_height = 720;
+	// The mini window: its width (the height follows from it), and where it was left
+	int mini_width = 0; // 0: not used yet
+	int mini_x = 0;
+	int mini_y = 0;
 
 	// --- Consoles ---
 	std::vector<RegisteredHost> registered_hosts;

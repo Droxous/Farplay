@@ -147,6 +147,8 @@ TEST(settings_round_trip)
 	s.show_stats = true;
 	s.volume = 40;
 	s.start_mic_unmuted = true;
+	s.mic_noise_reduction = false;
+	s.fast_input = false;
 	s.audio_out_device = "Speakers (USB)";
 	s.haptics = HapticsMode::RumbleOnly;
 	s.rumble_strength = 60;
@@ -211,6 +213,8 @@ TEST(settings_round_trip)
 	CHECK_EQ(r.show_stats, true);
 	CHECK_EQ(r.volume, 40);
 	CHECK_EQ(r.start_mic_unmuted, true);
+	CHECK_EQ(r.mic_noise_reduction, false);
+	CHECK_EQ(r.fast_input, false);
 	CHECK_EQ(r.audio_out_device, s.audio_out_device);
 	CHECK_EQ((int)r.haptics, (int)HapticsMode::RumbleOnly);
 	CHECK_EQ(r.rumble_strength, 60);

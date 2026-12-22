@@ -4,12 +4,14 @@
 #include "test.h"
 
 #include "input_assist.h"
+#include "noise_reducer.h"
 #include "settings.h"
 #include "sharpen.h"
 #include "audio.h"
 #include "stream_tuning.h"
 #include "shortcuts.h"
 #include "touch_controls.h"
+#include "updates.h"
 
 #include <SDL3/SDL.h>
 
@@ -17,6 +19,7 @@
 #include <chiaki/sock.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <cstring>
@@ -377,9 +380,17 @@ TEST(profiles_saved_and_loaded)
 	s.mouse_mode = MouseMode::Camera; // changed after switching back: must be what is saved
 	s.auto_profiles = false;
 	s.sharpen = 40;
+	s.upscale = true;
+	s.bad_connection = BadConnection::Lower;
 	s.hdr_output = true;
 	s.direct_video = true;
 	s.stream_reports = false;
+	s.update_check = false;
+	s.update_checked = 1766000000;
+	s.update_version = "9.0.0";
+	s.mini_width = 500;
+	s.mini_x = -300;
+	s.mini_y = 40;
 	s.auto_quality = true;
 	s.auto_step_local = 2;
 	s.replay_seconds = 30;
@@ -404,9 +415,17 @@ TEST(profiles_saved_and_loaded)
 	CHECK_EQ(loaded.profiles[0].title_name, std::string("Some Racer"));
 	CHECK_EQ(loaded.profiles[1].controls.stick_deadzone, 20);
 	CHECK_EQ(loaded.sharpen, 40);
+	CHECK(loaded.upscale);
+	CHECK(loaded.bad_connection == BadConnection::Lower);
 	CHECK(loaded.hdr_output);
 	CHECK(loaded.direct_video);
 	CHECK(!loaded.stream_reports);
+	CHECK(!loaded.update_check);
+	CHECK(loaded.update_checked == 1766000000);
+	CHECK_EQ(loaded.update_version, std::string("9.0.0"));
+	CHECK_EQ(loaded.mini_width, 500);
+	CHECK_EQ(loaded.mini_x, -300);
+	CHECK_EQ(loaded.mini_y, 40);
 	CHECK(loaded.auto_quality);
 	CHECK_EQ(loaded.auto_step_local, 2);
 	CHECK_EQ(loaded.replay_seconds, 30);
@@ -803,4 +822,128 @@ TEST(sound_moves_to_another_device_while_playing)
 	}
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 	SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+}
+
+namespace {
+
+// Something like a voice: a buzz of about 120 Hz with the resonances of a vowel, in
+// syllables. amplitude 0 = silence.
+std::vector<float> like_a_voice(size_t samples, float amplitude)
+{
+	std::vector<float> out(samples, 0.0f);
+	double phase = 0;
+	for(size_t i = 0; i < samples; i++)
+	{
+		const double t = (double)i / 48000.0;
+		const double pitch = 120.0 + 15.0 * std::sin(2 * SDL_PI_D * 0.7 * t);
+		phase += pitch / 48000.0;
+		const double syllable = std::max(0.0, std::sin(2 * SDL_PI_D * 3.0 * t));
+		double sum = 0;
+		for(int n = 1; n * pitch < 4000; n++)
+		{
+			const double f = n * pitch;
+			double gain = 0.02;
+			for(double formant : {600.0, 1100.0, 2500.0})
+				gain += 1.0 / (1.0 + std::pow((f - formant) / 90.0, 2.0));
+			sum += gain * std::sin(2 * SDL_PI_D * n * phase);
+		}
+		out[i] = (float)(amplitude * syllable * sum / 6.0);
+	}
+	return out;
+}
+
+struct Levels
+{
+	double before = 0, after = 0;
+	double change_db() const { return 20.0 * std::log10((after + 1e-9) / (before + 1e-9)); }
+};
+
+// Runs mono sound through the noise reducer as the microphone would, and compares how
+// loud the second half is before and after
+Levels reduce(const std::vector<float> &sound)
+{
+	NoiseReducer reducer;
+	double before = 0, after = 0;
+	size_t counted = 0;
+	for(size_t at = 0; at + 480 <= sound.size(); at += 480)
+	{
+		int16_t block[480 * 2];
+		for(size_t i = 0; i < 480; i++)
+			block[i * 2] = block[i * 2 + 1] = (int16_t)std::clamp(sound[at + i], -32768.0f, 32767.0f);
+		int16_t original[480 * 2];
+		memcpy(original, block, sizeof(block));
+		reducer.process(block, 480, 2);
+		for(size_t i = 0; i < 480; i++)
+			CHECK_EQ(block[i * 2], block[i * 2 + 1]);
+		if(at < sound.size() / 2)
+			continue;
+		for(size_t i = 0; i < 480; i++)
+		{
+			before += (double)original[i * 2] * original[i * 2];
+			after += (double)block[i * 2] * block[i * 2];
+		}
+		counted += 480;
+	}
+	return {std::sqrt(before / (double)counted), std::sqrt(after / (double)counted)};
+}
+
+} // namespace
+
+TEST(microphone_noise_is_reduced_and_a_voice_kept)
+{
+	const size_t samples = 48000 * 4;
+	uint32_t random = 1;
+	auto noise = [&random] {
+		random = random * 1664525u + 1013904223u;
+		return (float)((int32_t)random) / 2147483648.0f;
+	};
+	// A fan: noise with more of the low tones
+	std::vector<float> fan(samples);
+	float low = 0;
+	for(float &s : fan)
+	{
+		low += 0.15f * (noise() - low);
+		s = low * 6000.0f;
+	}
+	std::vector<float> voice = like_a_voice(samples, 9000.0f);
+	std::vector<float> both(samples);
+	for(size_t i = 0; i < samples; i++)
+		both[i] = voice[i] + fan[i] * 0.3f;
+
+	const Levels fan_only = reduce(fan), voice_only = reduce(voice), mixed = reduce(both);
+	std::printf("    fan %.1f dB, voice %.1f dB, voice with the fan behind it %.1f dB\n",
+		fan_only.change_db(), voice_only.change_db(), mixed.change_db());
+	CHECK(fan_only.before > 200);
+	CHECK(fan_only.change_db() < -15.0);
+	CHECK(voice_only.before > 500);
+	CHECK(voice_only.change_db() > -3.0);
+	CHECK(voice_only.change_db() < 1.0);
+	CHECK(mixed.change_db() > -4.0);
+
+	// A block of any other size can't be worked on and stays as it is
+	NoiseReducer reducer;
+	int16_t odd[100];
+	std::fill(odd, odd + 100, (int16_t)77);
+	reducer.process(odd, 50, 2);
+	CHECK(std::all_of(odd, odd + 100, [](int16_t s) { return s == 77; }));
+}
+
+TEST(new_versions)
+{
+	CHECK(version_is_newer("v0.3.0", "0.2.0"));
+	CHECK(version_is_newer("0.10.0", "0.9.9"));
+	CHECK(version_is_newer("1.0", "0.9.9"));
+	CHECK(!version_is_newer("0.2.0", "0.2.0"));
+	CHECK(!version_is_newer("0.1.9", "0.2.0"));
+	for(const char *odd : {"", "v", "abc", "1.2.3.4", "1.2.3-beta", "1..2", "1.2.", "99999999999.0.0", "-1.0.0"})
+		CHECK(!version_is_newer(odd, "0.2.0"));
+
+	UpdateCheck r = read_release_answer(200, R"({"tag_name":"v0.3.0","html_url":"https://example.org/x"})", "0.2.0");
+	CHECK(r.state == UpdateCheck::State::Newer);
+	CHECK_EQ(r.version, std::string("0.3.0"));
+	CHECK(read_release_answer(200, R"({"tag_name":"v0.2.0"})", "0.2.0").state == UpdateCheck::State::Current);
+	CHECK(read_release_answer(404, "", "0.2.0").state == UpdateCheck::State::NothingPublished);
+	CHECK(read_release_answer(403, "{}", "0.2.0").state == UpdateCheck::State::Failed);
+	for(const char *odd : {"", "[]", "nonsense", "{}", R"({"tag_name":5})", R"({"tag_name":"nightly"})"})
+		CHECK(read_release_answer(200, odd, "0.2.0").state == UpdateCheck::State::Failed);
 }

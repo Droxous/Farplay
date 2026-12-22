@@ -20,6 +20,8 @@ std::string url_decode(const std::string &s);
 // Value of a query parameter in a URL, or empty
 std::string url_query_param(const std::string &url, const std::string &name);
 
+// Without the line breaks; an empty last line is left out
+std::vector<std::string> split_lines(const std::string &text);
 std::string trim(const std::string &s);
 std::string to_lower(std::string s);
 bool starts_with(const std::string &s, const std::string &prefix);

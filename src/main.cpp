@@ -4,9 +4,27 @@
 #include <SDL3/SDL_main.h>
 
 #include "app.h"
+#include "crash.h"
+
+#include <string>
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv)
 {
+	bool demo = false;
+	std::string crash;
+	for(int i = 1; i < argc; i++)
+	{
+		const std::string arg = argv[i];
+		demo |= arg == "--demo";
+		// To see that crash reports work: --crash memory, exception, abort or thread
+		if(arg == "--crash" && i + 1 < argc)
+			crash = argv[++i];
+	}
+	if(!demo)
+		fp::crash_init(fp::crash_folder());
+	if(!crash.empty())
+		fp::crash_on_purpose(crash);
+
 	fp::App *app = new fp::App();
 	*appstate = app;
 	if(!app->init(argc, argv))

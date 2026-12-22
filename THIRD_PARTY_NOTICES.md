@@ -9,6 +9,7 @@ Farplay itself is licensed under the GNU Affero General Public License, version 
 | Dear ImGui | User interface | MIT | https://github.com/ocornut/imgui |
 | FFmpeg (libavcodec, libavutil, libswscale) | Video decoding | LGPL-2.1-or-later | https://ffmpeg.org |
 | Opus | Audio decoding and microphone encoding | BSD-3-Clause | https://opus-codec.org |
+| RNNoise | Taking background noise out of the microphone's sound | BSD-3-Clause | https://github.com/xiph/rnnoise |
 | OpenSSL | Cryptography and TLS | Apache-2.0 | https://www.openssl.org |
 | curl | HTTPS and WebSocket requests | curl licence (MIT-style) | https://curl.se |
 | nanopb | Protocol Buffers encoding | zlib | https://github.com/nanopb/nanopb |
@@ -84,7 +85,7 @@ Copyright (c) 1998-2026 The OpenSSL Project Authors. Copyright (c) 1995-1998 Eri
 
 ## Other BSD- and MIT-licensed components
 
-Jerasure: Copyright (c) 2013, James S. Plank and Kevin Greenan. GF-Complete: Copyright (c) 2013, James S. Plank, Ethan L. Miller, Kevin M. Greenan, Benjamin A. Arnold, John A. Burnum, Adam W. Disney, Allen C. McBride. MiniUPnPc: Copyright (c) 2005-2026, Thomas BERNARD. libevent: Copyright (c) 2000-2007 Niels Provos, Copyright (c) 2007-2012 Niels Provos and Nick Mathewson. These are distributed under the 3-clause BSD licence, whose conditions and disclaimer are those reproduced in the Opus section above, with the respective copyright holders' names in place of the ones listed there.
+Jerasure: Copyright (c) 2013, James S. Plank and Kevin Greenan. GF-Complete: Copyright (c) 2013, James S. Plank, Ethan L. Miller, Kevin M. Greenan, Benjamin A. Arnold, John A. Burnum, Adam W. Disney, Allen C. McBride. MiniUPnPc: Copyright (c) 2005-2026, Thomas BERNARD. RNNoise: Copyright (c) 2017, Mozilla, Copyright (c) 2007-2017, Jean-Marc Valin, Copyright (c) 2005-2017, Xiph.Org Foundation, Copyright (c) 2003-2004, Mark Borgerding. libevent: Copyright (c) 2000-2007 Niels Provos, Copyright (c) 2007-2012 Niels Provos and Nick Mathewson. These are distributed under the 3-clause BSD licence, whose conditions and disclaimer are those reproduced in the Opus section above, with the respective copyright holders' names in place of the ones listed there.
 
 json-c: Copyright (c) 2009-2012 Eric Haszlakiewicz, Copyright (c) 2004, 2005 Metaparadigm Pte Ltd. JSON for Modern C++: Copyright (c) 2013-2026 Niels Lohmann. These are distributed under the MIT licence, whose text is the one reproduced in the Dear ImGui section above.
 

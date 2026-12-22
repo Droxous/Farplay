@@ -19,7 +19,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Every controller button can be given another job, back paddles included; sticks can be swapped; a DualSense's mute button switches the microphone
 - Keyboard and mouse as a controller, with keys you can rebind; the mouse can be the touchpad or move the camera like in a PC game
 - On-screen controls for touch screens that you can arrange yourself: move, resize or hide every button; the phone's own motion sensors can stand in for the controller's
-- Microphone for voice chat
+- Microphone for voice chat, with background noise reduction
 - Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
 - Reconnects by itself when the connection drops for a moment (a recording goes on in a new file), and shows a small sign when the network can't keep up
 - Screenshots of the game as PNG files, and a warning when the controller's battery runs low
@@ -32,7 +32,12 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
 - Stays smooth by itself: sound keeps in step with the picture after a hiccup in the network (it catches up instead of cutting out), the picture doesn't fall a screen refresh behind, and on Windows the Wi-Fi adapter doesn't search for other networks while you play
 - A report after every stream that says where the time went and what stood out: the network (lost or late pictures), this device (decoding, waiting) or the display. Settings > General > Last stream; it stays on the device and names neither you nor your console
-- Sharpening for a crisper picture at lower resolutions
+- Sharpening for a crisper picture at lower resolutions, and on Windows a better way of enlarging it to a big screen, both done by the graphics card
+- Help when the connection stays bad: offers to go on with a lower resolution during the stream, or does it by itself if you allow that
+- Buttons are sent the moment they are pressed, without waiting for a picture being drawn (Windows, Linux)
+- Mini window: the game in a small window that stays on top of the others, with the controller still playing while you use another app
+- If Farplay ever crashes, it notes down where, for you to pass on (Settings > General > Last crash)
+- Says on the start screen when there is a newer version
 - Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
 - Experimental, Windows: "Direct video" keeps decoded pictures on the graphics card instead of copying them into memory and back (Settings > Video > Display, off by default)
@@ -43,7 +48,8 @@ Builds for every platform are produced by GitHub Actions on each change. Open th
 
 | Artifact | For |
 | --- | --- |
-| `Farplay-windows-x64` | Windows 10/11, 64 bit |
+| `Farplay-windows-setup` | Windows 10/11, 64 bit: the installer |
+| `Farplay-windows-x64` | The same without installing: a folder to run it from |
 | `Farplay-android-arm64` | Android 9 or newer (phones, tablets, Android TV) |
 | `Farplay-ios` | iPhone and iPad, iOS/iPadOS 15 or newer (unsigned, see below) |
 | `Farplay-macos-arm64` | macOS 12 or newer on Apple silicon (only built on request, see below) |
@@ -55,7 +61,7 @@ GitHub deletes these artifacts after a while (90 days unless you changed it). To
 
 ### Windows
 
-Unpack the download anywhere and run `Farplay.exe`. Windows may warn that the app is from an unknown publisher the first time (More info > Run anyway), and will ask whether to let it through the firewall: allow it on private networks, otherwise consoles can't be found.
+Unpack `Farplay-windows-setup` and run the installer. It installs for your user only and needs no administrator; a newer installer started over it is an update. Or unpack `Farplay-windows-x64` anywhere and run `Farplay.exe`. Both use the same settings, which also stay when Farplay is removed (they are in `%APPDATA%\Farplay`). Windows may warn that the app is from an unknown publisher the first time (More info > Run anyway), and will ask whether to let it through the firewall: allow it on private networks, otherwise consoles can't be found.
 
 ### Android
 
@@ -128,6 +134,8 @@ The mouse moves a finger on the touchpad while its left button is held; the othe
 | --- | --- |
 | F1 or Ctrl+M | Stream menu |
 | F11 or Alt+Enter | Fullscreen |
+| F7 | Mini window and back (computers) |
+| F8 | Take the lower resolution Farplay offers when the connection stays bad |
 | Ctrl+S | Statistics |
 | F12 or Ctrl+P | Screenshot (saved to Pictures/Farplay) |
 | F10 | Start or stop a recording (saved to Videos/Farplay) |
@@ -151,7 +159,15 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 
 **Shortcuts and the command line.** "Desktop shortcuts" in a console's menu (Windows, Linux) makes two shortcuts: one that connects to that console and one that wakes it from rest mode. They use `Farplay --connect "Name"` and `Farplay --wake "Name"`, which also work from scripts. Waking needs the console on your own network.
 
-**Sharpening and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
+**Mini window** (computers). F7, or "Mini window" in the stream menu, puts the game into a small window that stays on top of the others. Drag and resize it like any window; Farplay remembers its place. While it is there, your controller keeps playing even when another app is in front. F7 goes back, and so does opening the stream menu.
+
+**When the connection stays bad.** If about a third of the last half minute had trouble, Farplay offers the next lower resolution: press F8, click or touch the offer, or find it in the stream menu with the controller. The picture pauses while the stream starts again. Settings > Video > "When the connection stays bad" can make this happen by itself (at home only; over the internet Farplay always asks, because connecting takes longer there) or turn it off. The lower resolution lasts until you are back at the list of consoles.
+
+**Crash reports.** Should Farplay stop by itself, it writes down where in the app that happened and the last lines of its log, and shows that at the next start with a button to copy it. Addresses, names of folders and long codes are taken out. Nothing is sent anywhere.
+
+**New versions.** Once a day Farplay asks GitHub for the latest published version and says so on the start screen if there is a newer one. Nothing is installed by itself, and nothing about you is sent. Settings > General > "Look for new versions" turns it off. This needs a version published on the Releases page of a public repository; until there is one, nothing is shown.
+
+**Sharpening, enlarging and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. On Windows, "Better enlarging" next to it draws edges cleaner when the picture is smaller than the window, such as 720p on a big screen. There the graphics card does both, so they work together with "Direct video". "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
 
 **Typing (experimental).** With Settings > General > "Type for the console on this device" turned on, a text field opens in Farplay whenever the console asks for text, so you can use your keyboard, or your phone's, instead of picking letters with the controller. This part of the Remote Play protocol is not used by other open clients on PS5 and has not been tested on a console yet: if text entry misbehaves with it, turn it off again.
 

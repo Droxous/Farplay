@@ -136,6 +136,21 @@ std::string url_query_param(const std::string &url, const std::string &name)
 	return {};
 }
 
+std::vector<std::string> split_lines(const std::string &text)
+{
+	std::vector<std::string> lines;
+	size_t at = 0;
+	while(at < text.size())
+	{
+		size_t nl = text.find('\n', at);
+		if(nl == std::string::npos)
+			nl = text.size();
+		lines.push_back(text.substr(at, nl - at));
+		at = nl + 1;
+	}
+	return lines;
+}
+
 std::string trim(const std::string &s)
 {
 	size_t begin = 0;

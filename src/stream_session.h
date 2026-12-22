@@ -5,6 +5,8 @@
 #include "gamepads.h"
 #include "input_assist.h"
 #include "keyboard.h"
+#include "input_thread.h"
+#include "noise_reducer.h"
 #include "recorder.h"
 #include "settings.h"
 #include "stream_report.h"
@@ -125,8 +127,6 @@ class StreamSession
 
 		// Feeds keyboard, mouse, touch and device sensors. Returns true if input changed.
 		bool handle_event(const SDL_Event &event);
-		// Call when a gamepad event changed the shared Gamepads state
-		void gamepads_changed() { input_dirty_ = true; }
 		// While set, the console sees an untouched controller (the app's menu has the input)
 		void set_input_blocked(bool blocked);
 		// Per loop iteration: uploads a new picture if there is one, sends input.
@@ -184,7 +184,13 @@ class StreamSession
 
 		void handle_event_main(const ChiakiEvent &event, const std::string &text);
 		void psn_connect_thread(std::string duid, bool ps5);
+		// Puts together what the keyboard, the mouse, the screen and the device's sensors say
+		void collect_local_input();
+		// Adds the controllers to that and sends it, if it is anything new. From the main
+		// thread and the input thread.
 		void send_input(bool force);
+		void input_tick();
+		void run_input_thread();
 		void post(std::function<void()> fn);
 		void update_dualsense_intensity();
 		void stop_rumble();
@@ -208,6 +214,8 @@ class StreamSession
 		VideoDecoder decoder_;
 		AudioOutput audio_;
 		HapticsOutput haptics_;
+		NoiseReducer noise_reducer_; // the microphone's thread only, once that is open
+		std::atomic<bool> reduce_noise_{true};
 		MicInput mic_;
 		KeyboardInput keyboard_;
 		InputAssist assist_;
@@ -236,7 +244,13 @@ class StreamSession
 		std::atomic<int> haptics_mode_{0};
 		std::atomic<int> rumble_strength_{100};
 
+		// The keyboard, the mouse, the screen or the sensors have something new
 		bool input_dirty_ = true;
+		// The rest up to last_send_ms_, and assist_, belong to whoever holds the InputLock
+		InputThread input_thread_;
+		ChiakiControllerState local_input_{};
+		bool local_motion_ = false;
+		uint32_t pad_changes_seen_ = 0;
 		bool input_blocked_ = false;
 		// What was held on a controller when the menu closed. The press was meant for the
 		// menu, so the game only sees it once it has been let go and pressed again.
@@ -244,7 +258,7 @@ class StreamSession
 		bool held_over_l2_ = false, held_over_r2_ = false;
 		bool detached_ = false;
 		ChiakiControllerState last_sent_{};
-		Uint64 last_send_ms_ = 0;
+		std::atomic<Uint64> last_send_ms_{0};
 
 		// Console side DualSense settings
 		std::atomic<int> rumble_intensity_{0x00}; // negative = turned off on the console
@@ -282,6 +296,8 @@ class StreamSession
 		std::string direct_why_;
 		// For the report: "in use", or why not. Empty when it wasn't asked for.
 		std::string direct_text();
+		// Sharpening that needs the picture in memory, where a direct picture never is
+		bool sharpens_in_memory() { return settings_.sharpen != 0 && !renderer_.sharpens_on_card(); }
 		double app_ms_ = 0;
 		double picture_held_ms_ = 0, picture_work_ms_ = 0;
 		Uint64 last_reading_ms_ = 0;

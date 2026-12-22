@@ -5,13 +5,11 @@
 #include "shortcuts.h"
 #include "ui.h"
 #include "util.h"
+#include "version.h"
 
 #include <algorithm>
 #include <cstring>
 
-#ifndef FARPLAY_VERSION
-#define FARPLAY_VERSION "dev"
-#endif
 
 // Made by CMake from the licence files of the project
 extern "C" {
@@ -144,6 +142,9 @@ void App::draw_dialogs()
 			break;
 		case Dialog::StreamReport:
 			draw_stream_report_dialog();
+			break;
+		case Dialog::CrashReport:
+			draw_crash_report_dialog();
 			break;
 		case Dialog::None:
 			break;
@@ -844,16 +845,66 @@ void App::draw_stream_report_dialog()
 	end_dialog(Dialog::StreamReport);
 }
 
+void App::draw_crash_report_dialog()
+{
+	if(!begin_dialog(crash_fresh_ ? "Farplay stopped unexpectedly last time###crash" : "Last crash###crash", 900))
+		return;
+	text_dim_wrapped("This is what it noted down. It says where in the app things went wrong and what the app was doing, "
+		"without your account, your console or your network. It stays on this device unless you pass it on.");
+	float height = std::min(dp(400), ImGui::GetMainViewport()->WorkSize.y - dp(270));
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, col::bg);
+	ImGui::BeginChild("lines", ImVec2(-FLT_MIN, std::max(height, dp(100))), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+	ImGui::PushFont(font_mono_, ImGui::GetStyle().FontSizeBase * 0.8f);
+	for(const std::string &line : crash_lines_)
+		ImGui::TextUnformatted(line.c_str());
+	ImGui::PopFont();
+	touch_scroll();
+	ImGui::EndChild();
+	ImGui::PopStyleColor();
+	if(!crash_path_.empty())
+	{
+		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
+		text_dim_wrapped(("Saved as " + crash_path_).c_str());
+		ImGui::PopFont();
+	}
+	int pressed = dialog_buttons("Close", "Copy to clipboard");
+	if(dialog_just_opened_)
+		ImGui::SetItemDefaultFocus();
+	if(pressed == 2)
+	{
+		SDL_SetClipboardText(crash_text_.c_str());
+		toast("Crash report copied");
+	}
+	else if(pressed == 1 || dialog_cancel_pressed())
+		close_dialog();
+	end_dialog(Dialog::CrashReport);
+}
+
 void App::draw_about_dialog()
 {
 	if(!begin_dialog("About Farplay", 520))
 		return;
-	ImGui::TextUnformatted("Farplay " FARPLAY_VERSION);
+	ImGui::Text("Farplay %s", app_version_text());
+	const std::string newer = newer_version();
+	if(!newer.empty())
+	{
+		if(primary_button(("Get Farplay " + newer).c_str(), ImVec2(-FLT_MIN, dp(40))))
+			open_releases_page();
+	}
+	else
+	{
+		ImGui::BeginDisabled(update_busy_);
+		if(ui::button("Look for a new version", ImVec2(-FLT_MIN, dp(40))))
+			start_update_check(true);
+		ImGui::EndDisabled();
+		if(!update_answer_.empty())
+			text_dim_wrapped(update_answer_.c_str());
+	}
 	text_dim_wrapped("A free Remote Play client for PlayStation 5 and PlayStation 4.");
 	ImGui::Dummy(ImVec2(0, dp(2)));
 	text_dim_wrapped("Farplay is free software under the GNU Affero General Public License, version 3. Its source code is available to you; "
 		"see the project page.");
-	text_dim_wrapped("The streaming protocol is implemented by chiaki-ng (AGPL-3.0). Farplay also builds on SDL, Dear ImGui, FFmpeg, Opus, "
+	text_dim_wrapped("The streaming protocol is implemented by chiaki-ng (AGPL-3.0). Farplay also builds on SDL, Dear ImGui, FFmpeg, Opus, RNNoise, "
 		"OpenSSL, curl, nanopb, json-c, miniupnpc and the Inter typeface. The button below shows their licences.");
 	text_dim_wrapped("This project is not affiliated with or endorsed by Sony Interactive Entertainment. \"PlayStation\", \"PS5\", \"PS4\" and "
 		"\"DualSense\" are trademarks of Sony Interactive Entertainment Inc.");

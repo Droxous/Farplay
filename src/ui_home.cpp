@@ -2,12 +2,9 @@
 #include "app.h"
 #include "ui.h"
 #include "util.h"
+#include "version.h"
 
 #include <algorithm>
-
-#ifndef FARPLAY_VERSION
-#define FARPLAY_VERSION "dev"
-#endif
 
 namespace fp {
 
@@ -249,11 +246,26 @@ void App::draw_home()
 		draw_icon(dl, icon, ImVec2(safe_min_.x + margin + dp(10), y + footer_h * 0.5f), dp(18), u32(names.empty() ? col::text_dim : col::good));
 		const float text_x = safe_min_.x + margin + dp(28);
 		dl->AddText(ImVec2(text_x, y + (footer_h - text_h) * 0.5f), u32(col::text_dim), text.c_str());
-		const char *version = "Farplay " FARPLAY_VERSION;
+		const std::string newer = settings.update_check ? newer_version() : std::string();
+		const std::string version_text = newer.empty() ? std::string("Farplay ") + app_version() : "Get Farplay " + newer;
+		const char *version = version_text.c_str();
 		ImVec2 vs = ImGui::CalcTextSize(version);
 		// Only where there is room for both
 		if(text_x + ImGui::CalcTextSize(text.c_str()).x + dp(16) < safe_max_.x - margin - vs.x)
-			dl->AddText(ImVec2(safe_max_.x - margin - vs.x, y + (footer_h - text_h) * 0.5f), u32(col::text_dim, 0.7f), version);
+		{
+			const ImVec2 at(safe_max_.x - margin - vs.x, y + (footer_h - text_h) * 0.5f);
+			if(newer.empty())
+				dl->AddText(at, u32(col::text_dim, 0.7f), version);
+			else
+			{
+				// Something to press: it opens the page to get it from
+				ImGui::SetCursorScreenPos(ImVec2(at.x - dp(8), y));
+				if(ImGui::InvisibleButton("##update", ImVec2(vs.x + dp(16), footer_h)))
+					open_releases_page();
+				const bool lit = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+				dl->AddText(at, u32(lit ? col::text : col::accent), version);
+			}
+		}
 		ImGui::PopFont();
 	}
 	draw_root_end();
