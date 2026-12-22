@@ -246,7 +246,8 @@ jobs:
         run: |
           $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path $nsis)) { choco install nsis -y --no-progress }
-          cmake -DSOURCE=dist/Farplay -DOUTPUT=dist/setup/Farplay-windows-x64-setup.exe -P platform/windows/make-installer.cmake
+          # In quotes: PowerShell would split it at the dot otherwise
+          cmake "-DSOURCE=dist/Farplay" "-DOUTPUT=dist/setup/Farplay-windows-x64-setup.exe" -P platform/windows/make-installer.cmake
           if ($LASTEXITCODE -ne 0) { throw 'Making the installer failed' }
 
       - name: Install, start, update and remove
