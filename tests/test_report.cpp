@@ -386,6 +386,12 @@ TEST(report_names_the_dropouts_the_app_showed)
 	CHECK(!s.trouble);
 	CHECK(mentions(s, "2 times several pictures were lost at once (at 0:50, 1:40): short dropouts of the network"));
 	CHECK(mentions(s, "Unstable connection"));
+	CHECK(mentions(s, "for the console above all"));
+	// Knowing where it was, the advice is about that instead
+	report.set_weak_link("The weak link is this device's Wi-Fi.");
+	s = report.summary();
+	CHECK(mentions(s, "The weak link is this device's Wi-Fi."));
+	CHECK(!mentions(s, "for the console above all"));
 
 	// Every ten seconds: that is trouble, and more of them than are listed
 	StreamReport often;

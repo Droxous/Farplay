@@ -111,6 +111,14 @@ struct AppTestAccess
 		for(int i = 0; i < count; i++)
 			app.note_stream_second(trouble, SDL_GetTicks());
 	}
+	// A stream of that many seconds that ended, some of them with trouble
+	static void settle(App &app, int all, int troubled)
+	{
+		app.health_seconds_ = all;
+		app.health_unstable_seconds_ = troubled;
+		app.settle_auto_quality();
+	}
+	static VideoSettings next_video(App &app) { return app.stream_video(app.stream_is_local_); }
 	static int offer(App &app) { return app.quality_offer_; }
 	// As if the last offer and the last step down were long ago
 	static void forget_lowering(App &app) { app.next_quality_offer_ms_ = app.quality_lowered_ms_ = 0; }
@@ -1099,6 +1107,27 @@ TEST(app_offers_a_lower_resolution_when_the_connection_stays_bad)
 		return s;
 	};
 	CHECK_EQ(session->params().video.resolution, 1080);
+	{
+		// What a stream showed the connection to carry decides about the next one
+		const Settings before = app.settings;
+		// The console of the tests isn't at an address of a home network
+		CHECK_EQ(session->params().video.bitrate, 12000); // automatic, nothing learned yet
+		AppTestAccess::settle(app, 600, 0);
+		CHECK_EQ(AppTestAccess::next_video(app).bitrate, 12000); // steady, but hardly anything came in
+		AppTestAccess::settle(app, 600, 100);
+		CHECK_EQ(AppTestAccess::next_video(app).bitrate, 9000);
+		CHECK_EQ(AppTestAccess::next_video(app).resolution, 1080);
+		// With the resolution adjusted as well, the bitrate still goes first
+		app.settings.auto_quality = true;
+		AppTestAccess::settle(app, 600, 100);
+		CHECK_EQ(app.settings.auto_step_remote, 0);
+		// One chosen by hand is left alone, and then it is the resolution's turn
+		app.settings.video_remote.bitrate = 20000;
+		AppTestAccess::settle(app, 600, 100);
+		CHECK_EQ(app.settings.auto_step_remote, 1);
+		CHECK_EQ(app.settings.learned_bitrate_remote, 9000);
+		app.settings = before;
+	}
 	// A bad moment is nothing yet
 	AppTestAccess::seconds(app, 7, true);
 	AppTestAccess::seconds(app, 40, false);

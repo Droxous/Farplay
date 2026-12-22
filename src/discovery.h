@@ -77,6 +77,14 @@ class Discovery
 		std::unique_ptr<Scan> scan_;
 };
 
+// IPv4 address and netmask of every usable network interface (network byte order)
+struct LocalNetwork
+{
+	uint32_t address = 0;
+	uint32_t netmask = 0;
+};
+std::vector<LocalNetwork> local_networks();
+
 // How a console answered when it was asked directly, a number of times
 struct ProbeResult
 {
@@ -86,6 +94,8 @@ struct ProbeResult
 	double worst_ms = 0;
 	// Average difference between the delay of one answer and the next
 	double jitter_ms = 0;
+	// The delay of the latest answer, -1 if the latest question got none
+	double last_ms = -1;
 	bool finished = false;
 	// What the latest answer said about the console (state, running game)
 	bool has_host = false;

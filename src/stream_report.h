@@ -120,6 +120,8 @@ class StreamReport
 		void arrived(uint64_t now_ns, size_t bytes, int missing = -1);
 		void shown(const Picture &picture);
 		void reading(const Reading &reading, uint64_t now_ns);
+		// A sentence about which part of the network was the weak one, empty = not known
+		void set_weak_link(const std::string &text);
 		// Something worth knowing when it happened ("asked for a keyframe")
 		void note(const std::string &text, uint64_t now_ns);
 		void end(uint64_t now_ns);
@@ -163,6 +165,7 @@ class StreamReport
 		bool started_ = false;
 		Setup setup_;
 		Device device_;
+		std::string weak_link_;
 		uint64_t begin_ns_ = 0;
 		uint64_t end_ns_ = 0;
 		uint64_t last_arrival_ns_ = 0;

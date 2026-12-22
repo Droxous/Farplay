@@ -276,7 +276,10 @@ add_library(farplay_core STATIC
 	src/audio.cpp
 	src/noise_reducer.cpp
 	src/pacing.cpp
+	src/link_probe.cpp
 	src/direct_video.cpp
+	src/direct_video_android.cpp
+	src/direct_video_linux.cpp
 	src/report_files.cpp
 	src/stream_report.cpp
 	src/stream_tuning.cpp
@@ -332,7 +335,7 @@ endif()
 if(ANDROID)
 	add_library(farplay SHARED src/main.cpp)
 	set_target_properties(farplay PROPERTIES OUTPUT_NAME main)
-	target_link_libraries(farplay PRIVATE farplay_core android log mediandk)
+	target_link_libraries(farplay PRIVATE farplay_core android log mediandk nativewindow EGL GLESv2)
 elseif(APPLE)
 	set(FARPLAY_BUNDLE_ID "io.github.farplay" CACHE STRING "Bundle identifier")
 	add_executable(farplay MACOSX_BUNDLE src/main.cpp)

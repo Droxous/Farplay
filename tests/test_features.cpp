@@ -488,10 +488,10 @@ TEST(streams_over_the_internet_start_smaller)
 	CHECK_EQ(fresh.video_local.resolution, 1080);
 	CHECK_EQ(fresh.video_local.bitrate, 0);
 	CHECK_EQ(fresh.video_remote.resolution, 720);
-	CHECK_EQ(fresh.video_remote.bitrate, 8000);
+	CHECK_EQ(fresh.video_remote.bitrate, 0);
+	CHECK_EQ(fresh.video_remote.automatic_bitrate(false, 0), 8000);
 	CHECK_EQ(fresh.video_remote.fps, 60);
 	CHECK(fresh.video_remote == VideoSettings::internet_default());
-	CHECK_EQ(fresh.video_remote.to_profile(true).bitrate, 8000u);
 
 	// Settings saved before that, never changed from what they started as: moved once
 	// (codec 1 is H.265)
@@ -499,7 +499,7 @@ TEST(streams_over_the_internet_start_smaller)
 	CHECK(old.from_json(R"({"version":1,"video":{"local":{"resolution":1080,"fps":60,"bitrate":0,"codec":1},
 		"remote":{"resolution":1080,"fps":60,"bitrate":0,"codec":1}}})"));
 	CHECK_EQ(old.video_remote.resolution, 720);
-	CHECK_EQ(old.video_remote.bitrate, 8000);
+	CHECK_EQ(old.video_remote.bitrate, 0);
 	CHECK_EQ(old.video_local.resolution, 1080);
 	CHECK_EQ(old.video_local.bitrate, 0);
 
@@ -513,6 +513,16 @@ TEST(streams_over_the_internet_start_smaller)
 	CHECK_EQ(small.video_remote.resolution, 540);
 	CHECK_EQ(small.video_remote.fps, 30);
 
+	// The 8 Mbit/s that came with 720p for a while: automatic now, which starts with the same
+	Settings between;
+	CHECK(between.from_json(R"({"version":2,"video":{"remote":{"resolution":720,"fps":60,"bitrate":8000,"codec":1}}})"));
+	CHECK_EQ(between.video_remote.bitrate, 0);
+	// From here on 8 Mbit/s is a choice
+	between.video_remote.bitrate = 8000;
+	Settings kept;
+	CHECK(kept.from_json(between.to_json()));
+	CHECK_EQ(kept.video_remote.bitrate, 8000);
+
 	// And once saved again, 1080p there is a choice like any other
 	Settings again;
 	again.video_remote = VideoSettings();
@@ -522,6 +532,61 @@ TEST(streams_over_the_internet_start_smaller)
 	CHECK(loaded.from_json(saved));
 	CHECK_EQ(loaded.video_remote.resolution, 1080);
 	CHECK_EQ(loaded.video_remote.bitrate, 0);
+}
+
+TEST(automatic_bitrate_follows_the_connection)
+{
+	VideoSettings v; // 1080p
+	CHECK_EQ(v.automatic_bitrate(true, 0), 15000);
+	CHECK_EQ(v.automatic_bitrate(true, 22000), 22000);
+	CHECK_EQ(v.automatic_bitrate(true, 90000), 30000);
+	CHECK_EQ(v.automatic_bitrate(true, 100), 5000);
+	CHECK_EQ(v.automatic_bitrate(false, 0), 12000);
+	CHECK_EQ(v.automatic_bitrate(false, 90000), 20000);
+
+	v.bitrate = 15000;
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.2, 600, 14000), 11300);  // struggled
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.2, 30, 14000), 15000);   // too short to say
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 14000), 18000);  // steady
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 200, 14000), 15000);  // not long enough
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 5000), 15000);   // the limit wasn't reached
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.02, 600, 14000), 15000); // neither good nor bad
+	// It settles at the ends instead of running away
+	for(int i = 0; i < 20; i++)
+		v.bitrate = next_automatic_bitrate(v, true, 0.0, 600, 99000);
+	CHECK_EQ(v.bitrate, 30000);
+	for(int i = 0; i < 20; i++)
+		v.bitrate = next_automatic_bitrate(v, true, 0.5, 600, 99000);
+	CHECK_EQ(v.bitrate, 5000);
+
+	Settings s;
+	s.learned_bitrate_local = 21000;
+	s.learned_bitrate_remote = 6000;
+	Settings loaded;
+	CHECK(loaded.from_json(s.to_json()));
+	CHECK_EQ(loaded.learned_bitrate_local, 21000);
+	CHECK_EQ(loaded.learned_bitrate_remote, 6000);
+}
+
+TEST(direct_video_starts_from_its_default_once)
+{
+	Settings s;
+	CHECK_EQ(s.direct_video, Settings::direct_video_default());
+	// Files from before don't say whether "off" was a choice
+	CHECK(s.from_json(R"({"version":2,"video":{"direct_video":false}})"));
+	CHECK_EQ(s.direct_video, Settings::direct_video_default());
+	// Whoever had it on keeps it
+	Settings on;
+	CHECK(on.from_json(R"({"version":2,"video":{"direct_video":true}})"));
+	CHECK(on.direct_video);
+	// From now on it is what was chosen, either way
+	for(bool choice : {true, false})
+	{
+		Settings chosen, loaded;
+		chosen.direct_video = choice;
+		CHECK(loaded.from_json(chosen.to_json()));
+		CHECK_EQ(loaded.direct_video, choice);
+	}
 }
 
 TEST(room_for_arriving_stream_data)

@@ -120,7 +120,9 @@ class VideoDecoder
 
 		// With a direct device: whether pictures are handed out as they are on the graphics
 		// card (on by default) or copied into memory like without one. Can be changed at
-		// any time; applies from the next picture.
+		// any time; applies from the next picture. Where the pictures can't be copied (Android)
+		// the decoder is opened anew instead and the stream needs a keyframe; from then on it
+		// works without the direct device.
 		void set_direct_output(bool on) { direct_output_ = on; }
 		// Whether the decoder is working with the direct device
 		bool direct();
@@ -141,6 +143,8 @@ class VideoDecoder
 
 	private:
 		bool open(bool hardware, std::string &error);
+		// Opens the decoder without the direct device and gives it the parameter sets
+		void reopen_locked(bool hardware);
 		// shared: the device to use, instead of making one
 		bool open_with_hw_type(const AVCodec *codec, AVHWDeviceType type, AVBufferRef *shared = nullptr);
 		bool open_software(const AVCodec *codec, const char *label);

@@ -313,7 +313,11 @@ void App::draw_stream()
 	else if((unstable_until_ms_ > now || demo_mode_ == "stream-unstable") && !stream_menu_open_)
 	{
 		// A quiet sign that stutter comes from the network, for those who don't watch the numbers
-		const char *text = "Unstable connection";
+		std::string words = "Unstable connection";
+		const std::string where = demo_mode_.empty() ? weak_link_label(weak_link_, link_medium_) : weak_link_label(WeakLink::ConsoleSide, LinkMedium::Wifi);
+		if(!where.empty())
+			words += ": " + where;
+		const char *text = words.c_str();
 		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.85f);
 		ImVec2 ts = ImGui::CalcTextSize(text);
 		ImVec2 pad(dp(12), dp(7));

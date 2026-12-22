@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "app.h"
 #include "crash.h"
+#include "direct_video.h"
 
 #include "http.h"
 #include "log.h"
@@ -407,9 +408,19 @@ bool App::init(int argc, char **argv)
 		return true;
 	}
 
+	if(settings_path_.empty())
+		settings_path_ = pref_path() + "settings.json";
 	log_init(demo_mode_.empty() ? pref_path() + "farplay.log" : std::string());
 	LOGI("Farplay %s on %s", app_version_text(), SDL_GetPlatform());
 
+#if defined(SDL_PLATFORM_LINUX)
+	if(demo_mode_.empty())
+	{
+		// The settings proper are read further down; this has to be known before
+		Settings early;
+		direct_video_prepare_window(early.load(settings_path_) && early.direct_video && early.hardware_decoding);
+	}
+#endif
 	if(!SDL_Init(SDL_INIT_VIDEO))
 	{
 		LOGE("Starting the video system failed: %s", SDL_GetError());
@@ -422,8 +433,6 @@ bool App::init(int argc, char **argv)
 	if(!SDL_InitSubSystem(SDL_INIT_SENSOR))
 		LOGW("No motion sensor support: %s", SDL_GetError());
 
-	if(settings_path_.empty())
-		settings_path_ = pref_path() + "settings.json";
 	if(demo_mode_.empty() || demo_mode_ == "saved")
 	{
 		switch(settings.load_or_recover(settings_path_))
@@ -594,8 +603,9 @@ void App::shutdown()
 		SDL_HideWindow(window_); // the rest can take a moment
 	if(session_ && settings.disconnect_action == DisconnectAction::Sleep && session_->connected())
 		session_->sleep_console();
-	title_probe_.reset();
+	link_probe_.reset();
 	test_.probe.reset();
+	test_.router_probe.reset();
 	if(session_ && !pending_session_delete_)
 	{
 		// Closing the window is an ordinary way to end a stream: what belongs to its end
@@ -1227,25 +1237,34 @@ void App::start_session(const StreamSession::Params &params)
 		last_picture_ms_ = 0;
 		if(discovery_)
 			discovery_->set_active(false);
-		// At home the console can be asked which game it is running, for the profiles
+		// Who still answers when the stream has trouble: the router, and at home the console.
+		// The console's answers also say which game it is running, for the profiles.
 		running_title_id_.clear();
 		running_title_name_.clear();
 		title_switch_pending_ = false;
-		title_probe_.reset();
-		if(!flow_.psn && !flow_.console.address.empty())
+		link_probe_.reset();
+		link_watch_ = LinkWatch(!flow_.psn && stream_is_local_);
+		weak_link_ = WeakLink::Unknown;
+		link_medium_ = LinkMedium::Unknown;
+		if(!flow_.psn && !flow_.console.address.empty() && flow_.console.discovered)
+			on_running_title(flow_.console.host.running_app_titleid, flow_.console.host.running_app_name);
 		{
-			if(flow_.console.discovered)
-				on_running_title(flow_.console.host.running_app_titleid, flow_.console.host.running_app_name);
 			std::weak_ptr<bool> alive = alive_;
-			title_probe_ = std::make_unique<HostProbe>(flow_.console.address, 0, 15000, [this, alive](const ProbeResult &result) {
-				if(!result.has_host)
-					return;
-				std::string id = result.host.running_app_titleid, name = result.host.running_app_name;
-				post_to_main([this, alive, id, name] {
-					if(!alive.expired() && session_ && session_->connected())
-						on_running_title(id, name);
+			std::string last_id, last_name;
+			bool told = false;
+			link_probe_ = std::make_unique<LinkProbe>(flow_.psn ? std::string() : flow_.console.address,
+				[this, alive, last_id, last_name, told](const DiscoveredHost &host) mutable {
+					if(told && host.running_app_titleid == last_id && host.running_app_name == last_name)
+						return;
+					told = true;
+					last_id = host.running_app_titleid;
+					last_name = host.running_app_name;
+					std::string id = last_id, name = last_name;
+					post_to_main([this, alive, id, name] {
+						if(!alive.expired() && session_ && session_->connected())
+							on_running_title(id, name);
+					});
 				});
-			});
 		}
 		// The mini window stays one when the stream starts again
 		if(!mini_)
@@ -1343,7 +1362,7 @@ void App::fail_connect(const std::string &text)
 
 void App::end_session()
 {
-	title_probe_.reset();
+	link_probe_.reset();
 	if(session_)
 	{
 		// A recording is completed before the session goes, so that it can still be reported
@@ -2558,7 +2577,23 @@ void App::watch_stream_health(Uint64 now)
 	int newly_lost = s.frames_lost - health_frames_lost_;
 	health_frames_lost_ = s.frames_lost;
 	health_seconds_++;
-	note_stream_second(!first && (newly_lost >= 3 || s.packet_loss > 0.05), now);
+	const bool trouble = !first && (newly_lost >= 3 || s.packet_loss > 0.05);
+	if(link_probe_ && !first)
+	{
+		link_watch_.second(trouble, link_probe_->take());
+		const WeakLink found = link_watch_.verdict();
+		const LinkMedium medium = link_probe_->medium();
+		if(found != weak_link_ || medium != link_medium_)
+		{
+			weak_link_ = found;
+			link_medium_ = medium;
+			const std::string text = weak_link_text(found, medium);
+			if(!text.empty())
+				LOGI("%s", text.c_str());
+			session_->set_weak_link(text);
+		}
+	}
+	note_stream_second(trouble, now);
 	if(s.controller_battery >= 0 && s.controller_battery <= 15)
 	{
 		if(!low_battery_warned_)
@@ -2654,18 +2689,47 @@ VideoSettings App::stream_video(bool local) const
 {
 	const VideoSettings &chosen = local ? settings.video_local : settings.video_remote;
 	const int step = settings.auto_quality ? (local ? settings.auto_step_local : settings.auto_step_remote) : 0;
-	return chosen.stepped_down(step + live_step_);
+	VideoSettings out = chosen.stepped_down(step + live_step_);
+	if(out.bitrate <= 0)
+		out.bitrate = out.automatic_bitrate(local, local ? settings.learned_bitrate_local : settings.learned_bitrate_remote);
+	return out;
 }
 
 void App::settle_auto_quality()
 {
 	int seconds = health_seconds_, unstable = health_unstable_seconds_;
 	health_seconds_ = health_unstable_seconds_ = 0;
-	if(!settings.auto_quality || seconds <= 0)
+	if(seconds <= 0)
 		return;
 	const VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
 	int &step = stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote;
-	int next = next_quality_step(step, (double)unstable / (double)seconds, (double)seconds);
+	const double share = (double)unstable / (double)seconds;
+	int next = settings.auto_quality ? next_quality_step(step, share, (double)seconds) : step;
+	if(chosen.bitrate <= 0 && session_)
+	{
+		// The bitrate comes down first. Once it is at half of what is usual and that didn't
+		// help, it is the resolution's turn; on the way back up the resolution comes first.
+		const VideoSettings &used = session_->params().video;
+		const bool resolution_first = settings.auto_quality && (share > 0.05 ? used.bitrate <= used.default_bitrate() / 2 : next < step);
+		const int learned = next_automatic_bitrate(used, stream_is_local_, share, (double)seconds,
+			session_->report().summary().mbit_peak * 1000.0);
+		if(!resolution_first)
+		{
+			next = step;
+			if(learned != used.bitrate)
+			{
+				(stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote) = learned;
+				mark_settings_dirty();
+				LOGI("Automatic bitrate: %d of %d seconds were unstable at %d kbit/s, the next stream uses %d", unstable, seconds, used.bitrate, learned);
+				char text[128];
+				SDL_snprintf(text, sizeof(text), learned < used.bitrate ? "The connection struggled, so the next stream starts at %.0f Mbit/s"
+					: "The connection was steady, so the next stream may use %.0f Mbit/s", learned / 1000.0);
+				toast(text);
+			}
+		}
+	}
+	if(!settings.auto_quality)
+		return;
 	int before = chosen.stepped_down(step).resolution, after = chosen.stepped_down(next).resolution;
 	// A step that changes nothing (already at the lowest resolution) isn't taken, so the
 	// way back up is never longer than the way down was
@@ -2829,6 +2893,9 @@ void App::begin_connection_test(const ConsoleEntry &console)
 	test_.probe.reset();
 	test_.console = console;
 	test_.result = ProbeResult();
+	test_.router_probe.reset();
+	test_.router = ProbeResult();
+	test_.medium = LinkMedium::Unknown;
 	std::weak_ptr<bool> alive = alive_;
 	// 25 questions, ten a second
 	test_.probe = std::make_unique<HostProbe>(console.address, 25, 100, [this, alive](const ProbeResult &result) {
@@ -2836,9 +2903,18 @@ void App::begin_connection_test(const ConsoleEntry &console)
 			if(alive.expired() || !test_.probe)
 				return;
 			test_.result = result;
+			if(test_.router_probe)
+			{
+				test_.router = test_.router_probe->result();
+				test_.medium = test_.router_probe->medium();
+				if(result.finished)
+					test_.router_probe.reset();
+			}
 			request_redraw();
 		});
 	});
+	// The router at the same time: whichever answers badly is the side to look at
+	test_.router_probe = std::make_unique<RouterProbe>(console.address, 0, 100);
 	open_dialog(Dialog::ConnectionTest);
 }
 
@@ -3129,6 +3205,12 @@ void App::setup_demo()
 		test_.result.worst_ms = demo_mode_ == "connection-test" ? 7.9 : 96.0;
 		test_.result.jitter_ms = demo_mode_ == "connection-test" ? 1.1 : 14.5;
 		test_.result.finished = true;
+		test_.router = test_.result;
+		test_.router.answered = 25;
+		test_.router.average_ms = 2.1;
+		test_.router.worst_ms = 5.0;
+		test_.router.jitter_ms = 0.8;
+		test_.medium = LinkMedium::Wifi;
 		open_dialog(Dialog::ConnectionTest);
 	}
 	else if(demo_mode_ == "stream-report")

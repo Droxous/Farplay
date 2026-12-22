@@ -657,6 +657,14 @@ void App::draw_connection_test_dialog()
 				number("Delay", line);
 				SDL_snprintf(line, sizeof(line), "%.1f ms from one answer to the next", r.jitter_ms);
 				number("Unevenness", line);
+				if(test_.router.sent > 0)
+				{
+					SDL_snprintf(line, sizeof(line), "%d of %d, %.0f ms on average, %.0f ms at worst", test_.router.answered, test_.router.sent,
+						test_.router.average_ms, test_.router.worst_ms);
+					number("Your router", line);
+				}
+				if(test_.medium != LinkMedium::Unknown)
+					number("This device", test_.medium == LinkMedium::Wifi ? "connected by Wi-Fi" : "connected by cable");
 				ImGui::EndTable();
 			}
 			ImGui::Dummy(ImVec2(0, dp(2)));
@@ -665,6 +673,16 @@ void App::draw_connection_test_dialog()
 				: grade == ConnectionGrade::Fair ? "Answers come late or unevenly. 720p will be steadier than 1080p; a network cable or the 5 GHz Wi-Fi band helps most."
 				: "Answers get lost or come very late. Expect stutter at any quality; a network cable for the console is the real fix.";
 			text_dim_wrapped(advice);
+			// Which side the trouble is on. In rest mode the console is slow by itself.
+			const bool bad = grade == ConnectionGrade::Fair || grade == ConnectionGrade::Poor;
+			if(bad && test_.router.sent >= 10 && !test_.console.standby() && is_local_address(test_.console.address))
+			{
+				const ConnectionGrade router = grade_connection(test_.router);
+				const bool router_bad = router == ConnectionGrade::None || router == ConnectionGrade::Poor || router == ConnectionGrade::Fair;
+				ImGui::TextWrapped("%s", router_bad
+					? "Your router answers this device just as badly, so the weak part is on this side: this device's own connection to the router."
+					: "Your router answers this device well, so the weak part is on the other side: between the router and the console.");
+			}
 			ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
 			text_dim_wrapped(test_.console.standby()
 				? "Measured while the console is in rest mode, when it answers more slowly than when it is on. This shows how quickly and reliably the console answers, not how much data the connection carries."
@@ -689,11 +707,13 @@ void App::draw_connection_test_dialog()
 		mark_settings_dirty();
 		toast(std::string(local ? "At home" : "Away from home") + ", streams now use " + std::to_string(suggested) + "p");
 		test_.probe.reset();
+		test_.router_probe.reset();
 		close_dialog();
 	}
 	else if(pressed == 2 || dialog_cancel_pressed())
 	{
 		test_.probe.reset();
+		test_.router_probe.reset();
 		if(dialog_ == Dialog::ConnectionTest)
 			close_dialog();
 	}

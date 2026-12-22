@@ -13,7 +13,8 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Finds consoles on your network by itself, also on networks that block broadcasts; consoles elsewhere can be added by address
 - Pairs with the 8-digit code from the console, wakes the console from rest mode and connects with one click or tap
 - Play over the internet through your PlayStation Network account, without forwarding ports
-- 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away (away starts at 720p and 8 Mbit/s, which fits through most home connections; raise it in Settings > Video if yours carries more)
+- 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away (away starts at 720p and 8 Mbit/s, which fits through most home connections)
+- Automatic bitrate that follows your connection: after each stream it goes down if there was trouble, or up after a long steady one, separately for home and away
 - Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
 - DualSense and DualShock 4 support: touchpad, motion sensors, rumble, and on PS5 adaptive triggers and haptic feedback; any other controller SDL knows works too
 - Every controller button can be given another job, back paddles included; sticks can be swapped; a DualSense's mute button switches the microphone
@@ -29,6 +30,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Aiming with motion: turn a DualSense, DualShock 4 or Switch Pro controller (or the phone) to move the camera in any game
 - Button help: buttons that stay held after one press, and rapid fire; one-handed layouts for the on-screen controls
 - Connection test that measures how quickly and evenly the console answers and suggests a resolution; optionally the resolution adjusts itself from one stream to the next
+- Weak link finder: when the stream has trouble, says whether it is this device's connection, the console's, or something beyond your router
 - Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
 - Stays smooth by itself: sound keeps in step with the picture after a hiccup in the network (it catches up instead of cutting out), the picture doesn't fall a screen refresh behind, and on Windows the Wi-Fi adapter doesn't search for other networks while you play
 - A report after every stream that says where the time went and what stood out: the network (lost or late pictures), this device (decoding, waiting) or the display. Settings > General > Last stream; it stays on the device and names neither you nor your console
@@ -40,7 +42,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Says on the start screen when there is a newer version
 - Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
-- Experimental, Windows: "Direct video" keeps decoded pictures on the graphics card instead of copying them into memory and back (Settings > Video > Display, off by default)
+- "Direct video" keeps decoded pictures on the graphics chip instead of copying them into memory and back. On by default on Windows; experimental, and off by default, on iPhone, iPad, Mac, Android and Linux (Settings > Video > Display)
 
 ## Getting the app
 
@@ -162,6 +164,12 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 **Mini window** (computers). F7, or "Mini window" in the stream menu, puts the game into a small window that stays on top of the others. Drag and resize it like any window; Farplay remembers its place. While it is there, your controller keeps playing even when another app is in front. F7 goes back, and so does opening the stream menu.
 
 **When the connection stays bad.** If about a third of the last half minute had trouble, Farplay offers the next lower resolution: press F8, click or touch the offer, or find it in the stream menu with the controller. The picture pauses while the stream starts again. Settings > Video > "When the connection stays bad" can make this happen by itself (at home only; over the internet Farplay always asks, because connecting takes longer there) or turn it off. The lower resolution lasts until you are back at the list of consoles.
+
+**Weak link finder.** During a stream Farplay asks your router four times a second for a sign of life, and at home the console twice a second. When the stream has trouble it compares who stopped answering: if the router did too, the trouble is between this device and the router; if only the console did, it is between the router and the console. After a few such moments the "Unstable connection" sign names the place, and the stream report says what helps. "Test the connection" in a console's menu does the same comparison without a stream. Some routers, and some kinds of Linux, don't allow being asked this way; then nothing is said.
+
+**Automatic bitrate.** With the bitrate slider all the way to the left, Farplay starts with what is usual for the resolution and learns from each stream of more than a minute. If more than one second in twenty had trouble, the next stream uses a quarter less. After five steady minutes that really used most of the limit, the next one may use a fifth more, up to twice the usual at home and a third more over the internet. "Start over" next to it forgets what was learned. A bitrate you set yourself is never changed.
+
+**Direct video.** The graphics chip decodes the pictures, and with this they stay on it until they are shown. At the start of each stream Farplay compares a picture shown this way with one that took the usual way, and goes back to the usual way if they differ (not on Android, where the system doesn't allow the comparison). HDR takes the usual way on Linux and Android. On Linux it needs VA-API and a restart of Farplay after switching it on. Tried on a real device so far: Windows only.
 
 **Crash reports.** Should Farplay stop by itself, it writes down where in the app that happened and the last lines of its log, and shows that at the next start with a button to copy it. Addresses, names of folders and long codes are taken out. Nothing is sent anywhere.
 

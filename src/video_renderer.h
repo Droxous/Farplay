@@ -30,10 +30,18 @@ class VideoRenderer
 		bool supports_hdr() const { return supports_p010_; }
 		// A device for the decoder with which pictures can stay on the graphics card
 		// (see direct_video.h), or nullptr, with why not. The caller owns the reference.
-		AVBufferRef *direct_device(std::string *why = nullptr) const;
+		AVBufferRef *direct_device(bool hdr, std::string *why = nullptr) const;
 
 		// Copies the picture into the texture. The frame stays owned by the caller.
 		bool upload(const AVFrame *frame);
+		// Compares the picture that was uploaded last with a copy of it that came through
+		// memory, and shows that copy from then on. Same: whether they look alike; Unclear if
+		// there is too little in the picture to tell (a dark screen).
+		enum class Match { Same, Different, Unclear };
+		Match compare_with(const AVFrame *copy);
+		// The last uploaded picture in memory, read back from the renderer. For pictures that
+		// can't be had any other way. nullptr if that fails; the caller frees it.
+		AVFrame *read_back();
 		// Draws the last uploaded picture into the given area of the window
 		void draw(const SDL_FRect &area, AspectMode mode);
 		void reset();
@@ -61,7 +69,10 @@ class VideoRenderer
 
 	private:
 		bool ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace,
-			SDL_TextureAccess access = SDL_TEXTUREACCESS_STREAMING);
+			SDL_TextureAccess access = SDL_TEXTUREACCESS_STREAMING, void *pixelbuffer = nullptr);
+		void drop_texture();
+		// The picture in small, as it is drawn
+		bool thumbnail(std::vector<uint8_t> &rgb);
 		bool upload_converted(const AVFrame *frame);
 		bool upload_direct(const AVFrame *frame);
 
@@ -70,8 +81,13 @@ class VideoRenderer
 		SDL_PixelFormat format_ = SDL_PIXELFORMAT_UNKNOWN;
 		SDL_Colorspace colorspace_ = SDL_COLORSPACE_UNKNOWN;
 		SDL_TextureAccess access_ = SDL_TEXTUREACCESS_STREAMING;
-		int width_ = 0;
+		int width_ = 0; // of the picture
 		int height_ = 0;
+		int texture_width_ = 0; // at least the picture's, which is in the upper left corner
+		int texture_height_ = 0;
+		// Pictures the texture shows or showed a moment ago, for as long as they are the
+		// decoder's own (direct video outside of Windows)
+		AVFrame *kept_[2] = {nullptr, nullptr};
 		bool has_picture_ = false;
 		bool supports_p010_ = false;
 		bool supports_nv12_ = false;

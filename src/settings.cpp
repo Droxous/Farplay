@@ -22,8 +22,16 @@ VideoSettings VideoSettings::internet_default()
 {
 	VideoSettings v;
 	v.resolution = 720;
-	v.bitrate = 8000;
 	return v;
+}
+
+bool Settings::direct_video_default()
+{
+#if defined(_WIN32)
+	return true;
+#else
+	return false;
+#endif
 }
 
 int VideoSettings::default_bitrate() const
@@ -35,6 +43,29 @@ int VideoSettings::default_bitrate() const
 		case 720: return 10000;
 		default: return 15000;
 	}
+}
+
+int VideoSettings::automatic_bitrate(bool home, int learned) const
+{
+	const int usual = default_bitrate();
+	// Over the internet it has to fit through the upload of the connection at home
+	const int start = home ? usual : usual * 4 / 5;
+	if(learned <= 0)
+		return start;
+	return std::clamp(learned, usual / 3, home ? usual * 2 : usual * 4 / 3);
+}
+
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps)
+{
+	const int now = used.bitrate > 0 ? used.bitrate : used.automatic_bitrate(home, 0);
+	double next = now;
+	if(stream_seconds >= 60 && unstable_fraction > 0.05)
+		next = now * 0.75;
+	else if(stream_seconds >= 300 && unstable_fraction < 0.005 && peak_kbps >= now * 0.7)
+		next = now * 1.2;
+	else
+		return now;
+	return used.automatic_bitrate(home, (int)(next / 100 + 0.5) * 100);
 }
 
 ChiakiConnectVideoProfile VideoSettings::to_profile(bool ps5) const
@@ -743,6 +774,7 @@ std::string Settings::to_json() const
 		{"remote", video_to_json(video_remote)},
 		{"hardware_decoding", hardware_decoding},
 		{"direct_video", direct_video},
+		{"direct_video_choice", 2},
 		{"vsync", vsync},
 		{"fullscreen", fullscreen},
 		{"aspect", (int)aspect},
@@ -754,6 +786,8 @@ std::string Settings::to_json() const
 		{"bad_connection", (int)bad_connection},
 		{"auto_step_local", auto_step_local},
 		{"auto_step_remote", auto_step_remote},
+		{"learned_bitrate_local", learned_bitrate_local},
+		{"learned_bitrate_remote", learned_bitrate_remote},
 	};
 	j["audio"] = {
 		{"volume", volume},
@@ -865,8 +899,32 @@ bool Settings::from_json(const std::string &text)
 		get(j, "version", version);
 		if(version < 2 && video_remote == VideoSettings())
 			video_remote = VideoSettings::internet_default();
+		// Later it was 720p with 8 Mbit/s as if that had been chosen. The same is what
+		// automatic starts with now, and that learns from there.
+		if(!it->contains("learned_bitrate_remote"))
+		{
+			VideoSettings untouched = VideoSettings::internet_default();
+			untouched.bitrate = 8000;
+			if(video_remote == untouched)
+				video_remote.bitrate = 0;
+		}
+		get(*it, "learned_bitrate_local", learned_bitrate_local);
+		get(*it, "learned_bitrate_remote", learned_bitrate_remote);
+		learned_bitrate_local = std::clamp(learned_bitrate_local, 0, 99999);
+		learned_bitrate_remote = std::clamp(learned_bitrate_remote, 0, 99999);
 		get(*it, "hardware_decoding", hardware_decoding);
-		get(*it, "direct_video", direct_video);
+		// It used to be off unless switched on, and the file doesn't tell whether that was a
+		// choice. So everybody starts from the default once more.
+		int choice = 0;
+		get(*it, "direct_video_choice", choice);
+		if(choice >= 2)
+			get(*it, "direct_video", direct_video);
+		else
+		{
+			bool before = false;
+			get(*it, "direct_video", before);
+			direct_video = before || direct_video_default();
+		}
 		get(*it, "vsync", vsync);
 		get(*it, "fullscreen", fullscreen);
 		get_enum(*it, "aspect", aspect, 2);

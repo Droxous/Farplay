@@ -227,6 +227,12 @@ void StreamReport::reading(const Reading &r, uint64_t now_ns)
 	audio_speed_high_ = std::max(audio_speed_high_, r.audio_speed);
 }
 
+void StreamReport::set_weak_link(const std::string &text)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	weak_link_ = text;
+}
+
 void StreamReport::note(const std::string &text, uint64_t now_ns)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -457,9 +463,12 @@ StreamReport::Summary StreamReport::summary_locked() const
 			network_named = true;
 		}
 		s.findings.push_back(fmt("%s several pictures were lost at once (at %s): short dropouts of the network, which is when "
-			"\"Unstable connection\" is shown. A cable instead of Wi-Fi, for the console above all, is what helps against them.",
-			Times(s.dropouts).c_str(), s.dropout_times.c_str()));
+			"\"Unstable connection\" is shown.%s",
+			Times(s.dropouts).c_str(), s.dropout_times.c_str(),
+			weak_link_.empty() ? " A cable instead of Wi-Fi, for the console above all, is what helps against them." : ""));
 	}
+	if(!weak_link_.empty() && (network_named || s.dropouts))
+		s.findings.push_back(weak_link_);
 	// More than now and then: more than once a minute
 	if((double)s.audio_dry > std::max(3.0, minutes))
 	{

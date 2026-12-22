@@ -19,15 +19,20 @@ extern "C" {
 
 namespace fp {
 
-bool direct_video_frame(const AVFrame *frame)
+// Linux and Android have files of their own
+#if !defined(__linux__)
+
+namespace {
+
+bool refuse(std::string *why, const char *reason)
 {
-	return frame && frame->format == AV_PIX_FMT_D3D11 && frame->data[0] && frame->hw_frames_ctx;
+	if(why)
+		*why = reason;
+	return false;
 }
 
-SDL_PixelFormat direct_video_format(const AVFrame *frame)
+SDL_PixelFormat picture_format(const AVFrame *frame)
 {
-	if(!direct_video_frame(frame))
-		return SDL_PIXELFORMAT_UNKNOWN;
 	const AVHWFramesContext *frames = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
 	switch(frames->sw_format)
 	{
@@ -37,7 +42,48 @@ SDL_PixelFormat direct_video_format(const AVFrame *frame)
 	}
 }
 
+bool renderer_draws(SDL_Renderer *renderer, SDL_PixelFormat format)
+{
+	const SDL_PixelFormat *formats = (const SDL_PixelFormat *)SDL_GetPointerProperty(
+		SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, nullptr);
+	for(; formats && *formats != SDL_PIXELFORMAT_UNKNOWN; formats++)
+		if(*formats == format)
+			return true;
+	return false;
+}
+
+} // namespace
+
+void direct_video_prepare_window(bool)
+{
+}
+
+void direct_video_decoded(AVFrame *, AVBufferRef *)
+{
+}
+
+bool direct_video_readable(const AVBufferRef *)
+{
+	return true;
+}
+
 #if defined(FARPLAY_DIRECT_VIDEO)
+
+bool direct_video_frame(const AVFrame *frame)
+{
+	return frame && frame->format == AV_PIX_FMT_D3D11 && frame->data[0] && frame->hw_frames_ctx;
+}
+
+bool direct_video_target(const AVFrame *frame, DirectTarget &target)
+{
+	if(!direct_video_frame(frame) || frame->width % 2 || frame->height % 2)
+		return false;
+	target = DirectTarget();
+	target.format = picture_format(frame);
+	target.width = frame->width;
+	target.height = frame->height;
+	return target.format != SDL_PIXELFORMAT_UNKNOWN;
+}
 
 namespace {
 
@@ -50,13 +96,15 @@ ID3D11Device *renderer_device(SDL_Renderer *renderer)
 
 } // namespace
 
-AVBufferRef *direct_video_device(SDL_Renderer *renderer, std::string *why)
+AVBufferRef *direct_video_device(SDL_Renderer *renderer, bool, std::string *why)
 {
 	auto no = [why](const char *reason) -> AVBufferRef * {
-		if(why)
-			*why = reason;
+		refuse(why, reason);
 		return nullptr;
 	};
+	// HDR pictures that can't be drawn as they are take the way through memory by themselves
+	if(!renderer_draws(renderer, SDL_PIXELFORMAT_NV12))
+		return no("the renderer can't draw the kind of picture the graphics card decodes");
 	ID3D11Device *device = renderer_device(renderer);
 	if(!device)
 		return no("the app isn't drawing with Direct3D 11");
@@ -132,13 +180,69 @@ bool direct_video_copy(SDL_Renderer *renderer, SDL_Texture *texture, const AVFra
 	return true;
 }
 
+#elif defined(__APPLE__)
+
+bool direct_video_frame(const AVFrame *frame)
+{
+	return frame && frame->format == AV_PIX_FMT_VIDEOTOOLBOX && frame->data[3] && frame->hw_frames_ctx;
+}
+
+AVBufferRef *direct_video_device(SDL_Renderer *renderer, bool hdr, std::string *why)
+{
+	const char *name = renderer ? SDL_GetRendererName(renderer) : nullptr;
+	if(!name || SDL_strcmp(name, "metal") != 0)
+	{
+		refuse(why, "the app isn't drawing with Metal");
+		return nullptr;
+	}
+	if(!renderer_draws(renderer, hdr ? SDL_PIXELFORMAT_P010 : SDL_PIXELFORMAT_NV12))
+	{
+		refuse(why, "the renderer can't draw the kind of picture the graphics chip decodes");
+		return nullptr;
+	}
+	AVBufferRef *device = nullptr;
+	if(av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0) < 0)
+	{
+		refuse(why, "the system offers no video decoding");
+		return nullptr;
+	}
+	return device;
+}
+
+bool direct_video_target(const AVFrame *frame, DirectTarget &target)
+{
+	if(!direct_video_frame(frame) || frame->width % 2 || frame->height % 2)
+		return false;
+	target = DirectTarget();
+	target.format = picture_format(frame);
+	target.width = frame->width;
+	target.height = frame->height;
+	target.pixelbuffer = frame->data[3]; // a CVPixelBufferRef
+	return target.format != SDL_PIXELFORMAT_UNKNOWN;
+}
+
+bool direct_video_copy(SDL_Renderer *renderer, SDL_Texture *texture, const AVFrame *frame)
+{
+	// Nothing to put anywhere: the texture was made around the picture
+	return renderer && texture && direct_video_frame(frame);
+}
+
 #else
 
-AVBufferRef *direct_video_device(SDL_Renderer *, std::string *why)
+bool direct_video_frame(const AVFrame *)
 {
-	if(why)
-		*why = "it needs Windows and Direct3D 11";
+	return false;
+}
+
+AVBufferRef *direct_video_device(SDL_Renderer *, bool, std::string *why)
+{
+	refuse(why, "it isn't supported on this system");
 	return nullptr;
+}
+
+bool direct_video_target(const AVFrame *, DirectTarget &)
+{
+	return false;
 }
 
 bool direct_video_copy(SDL_Renderer *, SDL_Texture *, const AVFrame *)
@@ -147,5 +251,7 @@ bool direct_video_copy(SDL_Renderer *, SDL_Texture *, const AVFrame *)
 }
 
 #endif
+
+#endif // not Linux
 
 } // namespace fp

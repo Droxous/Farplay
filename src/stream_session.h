@@ -147,6 +147,7 @@ class StreamSession
 		void set_display(const std::string &renderer, double refresh_hz, bool vsync);
 		// How the stream went, see StreamReport. Empty when reports are turned off.
 		const StreamReport &report() const { return report_; }
+		void set_weak_link(const std::string &text) { report_.set_weak_link(text); }
 		// Closes the report: nothing is added to it from here on
 		void finish_report();
 		// Re-reads volume, key map and similar from the settings
@@ -296,6 +297,13 @@ class StreamSession
 		std::string direct_why_;
 		// For the report: "in use", or why not. Empty when it wasn't asked for.
 		std::string direct_text();
+		std::string direct_stopped_;
+		// Whether what direct video shows is right, see check_direct_picture()
+		static constexpr int kDirectChecks = 30;
+		int direct_checks_left_ = 0;
+		int direct_shown_ = 0;
+		void check_direct_picture(const AVFrame *frame);
+		void stop_direct_video(const char *why);
 		// Sharpening that needs the picture in memory, where a direct picture never is
 		bool sharpens_in_memory() { return settings_.sharpen != 0 && !renderer_.sharpens_on_card(); }
 		double app_ms_ = 0;

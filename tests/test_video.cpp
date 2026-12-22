@@ -4,6 +4,7 @@
 
 #include "test.h"
 
+#include "direct_video.h"
 #include "screenshot.h"
 #include "util.h"
 #include "video_decoder.h"
@@ -15,7 +16,14 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
 #include <libavutil/opt.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <libavutil/hwcontext_drm.h>
+#endif
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -497,7 +505,7 @@ TEST(direct_video_on_the_renderers_device)
 	{
 		VideoRenderer renderer(sdl_renderer);
 		std::string why;
-		AVBufferRef *device = renderer.direct_device(&why);
+		AVBufferRef *device = renderer.direct_device(false, &why);
 		if(!device)
 			std::printf("    this renderer's device can't be used for decoding: %s\n", why.c_str());
 		else
@@ -564,6 +572,187 @@ TEST(direct_video_on_the_renderers_device)
 	SDL_DestroyWindow(window);
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
+
+namespace {
+
+// A picture with colours and edges in it, in memory
+AVFrame *colourful_picture(int w, int h)
+{
+	AVFrame *frame = av_frame_alloc();
+	frame->format = AV_PIX_FMT_NV12;
+	frame->width = w;
+	frame->height = h;
+	frame->colorspace = AVCOL_SPC_BT709;
+	if(av_frame_get_buffer(frame, 0) < 0)
+	{
+		av_frame_free(&frame);
+		return nullptr;
+	}
+	for(int y = 0; y < h; y++)
+		for(int x = 0; x < w; x++)
+			frame->data[0][y * frame->linesize[0] + x] = (uint8_t)(40 + (x * 4 / w) * 50);
+	for(int y = 0; y < h / 2; y++)
+		for(int x = 0; x < w / 2; x++)
+		{
+			frame->data[1][y * frame->linesize[1] + x * 2] = y < h / 4 ? 90 : 170;
+			frame->data[1][y * frame->linesize[1] + x * 2 + 1] = x < w / 4 ? 180 : 100;
+		}
+	return frame;
+}
+
+} // namespace
+
+TEST(a_wrong_picture_is_told_from_the_right_one)
+{
+	// What direct video is checked with at the start of a stream
+	SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+	const bool video = SDL_InitSubSystem(SDL_INIT_VIDEO);
+	SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+	CHECK(video);
+	SDL_Window *window = SDL_CreateWindow("Farplay test", 640, 360, SDL_WINDOW_HIDDEN);
+	SDL_Renderer *sdl_renderer = window ? SDL_CreateRenderer(window, "software") : nullptr;
+	CHECK(sdl_renderer != nullptr);
+	if(sdl_renderer)
+	{
+		VideoRenderer renderer(sdl_renderer);
+		AVFrame *right = colourful_picture(320, 180);
+		AVFrame *green = colourful_picture(320, 180);
+		AVFrame *dark = colourful_picture(320, 180);
+		CHECK(right && green && dark);
+		if(right && green && dark)
+		{
+			std::memset(green->data[1], 0, (size_t)green->linesize[1] * 90); // the usual mistake
+			std::memset(dark->data[0], 17, (size_t)dark->linesize[0] * 180);
+			std::memset(dark->data[1], 128, (size_t)dark->linesize[1] * 90);
+			CHECK(renderer.upload(right));
+			CHECK(renderer.compare_with(right) == VideoRenderer::Match::Same);
+			CHECK(renderer.upload(green));
+			CHECK(renderer.compare_with(right) == VideoRenderer::Match::Different);
+			CHECK(renderer.upload(dark));
+			CHECK(renderer.compare_with(right) == VideoRenderer::Match::Different);
+			// Black on both sides says nothing yet
+			CHECK(renderer.upload(dark));
+			CHECK(renderer.compare_with(dark) == VideoRenderer::Match::Unclear);
+			CHECK(renderer.has_frame());
+			CHECK_EQ(renderer.width(), 320);
+			// Read back as a whole, for a screenshot
+			CHECK(renderer.upload(right));
+			AVFrame *back = renderer.read_back();
+			CHECK(back != nullptr);
+			if(back)
+			{
+				CHECK_EQ(back->width, 320);
+				CHECK_EQ(back->height, 180);
+				std::string error;
+				const std::string path = std::string("farplay-test-read-back.png");
+				CHECK(save_frame_png(back, path, error));
+				SDL_RemovePath(path.c_str());
+				// The colours the picture stands for, in two corners
+				const uint8_t *first = back->data[0] + 10 * back->linesize[0] + 10 * 4;
+				const uint8_t *last = back->data[0] + 170 * back->linesize[0] + 310 * 4;
+				CHECK_NEAR(first[0], 121, 6);
+				CHECK_NEAR(first[1], 8, 6);
+				CHECK_NEAR(first[2], 0, 6);
+				CHECK_NEAR(last[0], 152, 6);
+				CHECK_NEAR(last[1], 209, 6);
+				CHECK_NEAR(last[2], 255, 6);
+				av_frame_free(&back);
+			}
+		}
+		av_frame_free(&right);
+		av_frame_free(&green);
+		av_frame_free(&dark);
+	}
+	SDL_DestroyRenderer(sdl_renderer);
+	SDL_DestroyWindow(window);
+	SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+TEST(direct_video_from_a_shared_buffer)
+{
+	// Linux: the decoder's picture comes as a buffer other parts of the system can use, and
+	// becomes the content of the renderer's textures. Here the buffer is ordinary memory,
+	// which the software version of OpenGL accepts. Needs an X11 or Wayland display.
+	direct_video_prepare_window(true);
+	const bool video = SDL_InitSubSystem(SDL_INIT_VIDEO);
+	SDL_Window *window = video ? SDL_CreateWindow("Farplay test", 640, 360, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN) : nullptr;
+	SDL_Renderer *sdl_renderer = window ? SDL_CreateRenderer(window, "opengl") : nullptr;
+	SDL_ResetHint(SDL_HINT_VIDEO_FORCE_EGL);
+	if(!sdl_renderer)
+		std::printf("    skipped: no OpenGL window here (%s)\n", SDL_GetError());
+	else
+	{
+		VideoRenderer renderer(sdl_renderer);
+		std::string why;
+		AVBufferRef *device = renderer.direct_device(true, &why);
+		CHECK(!device && !why.empty()); // HDR has to be converted
+		device = renderer.direct_device(false, &why);
+		std::printf("    decoding device: %s\n", device ? "yes" : why.c_str());
+		av_buffer_unref(&device);
+
+		constexpr int w = 320, h = 180, pitch = 512, rows = 192; // as large as a decoder would make it
+		AVFrame *right = colourful_picture(w, h);
+		const int fd = memfd_create("picture", 0);
+		const size_t size = (size_t)pitch * rows * 3 / 2;
+		CHECK(right && fd >= 0 && ftruncate(fd, (off_t)size) == 0);
+		uint8_t *memory = (uint8_t *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		CHECK(memory != MAP_FAILED);
+		if(right && memory != MAP_FAILED)
+		{
+			for(int y = 0; y < h; y++)
+				std::memcpy(memory + y * pitch, right->data[0] + y * right->linesize[0], w);
+			for(int y = 0; y < h / 2; y++)
+				std::memcpy(memory + (rows + y) * pitch, right->data[1] + y * right->linesize[1], w);
+			AVDRMFrameDescriptor desc = {};
+			desc.nb_objects = 1;
+			desc.objects[0].fd = fd;
+			desc.objects[0].size = size;
+			desc.objects[0].format_modifier = 0;
+			desc.nb_layers = 1;
+			desc.layers[0].nb_planes = 2;
+			desc.layers[0].planes[0].pitch = pitch;
+			desc.layers[0].planes[1].offset = (ptrdiff_t)pitch * rows;
+			desc.layers[0].planes[1].pitch = pitch;
+			AVFrame *frame = av_frame_alloc();
+			frame->format = AV_PIX_FMT_DRM_PRIME;
+			frame->width = w;
+			frame->height = h;
+			frame->colorspace = AVCOL_SPC_BT709;
+			frame->buf[0] = av_buffer_alloc(sizeof(desc));
+			frame->data[0] = frame->buf[0]->data;
+			std::memcpy(frame->data[0], &desc, sizeof(desc));
+			if(!renderer.upload(frame))
+				std::printf("    skipped: this OpenGL doesn't take ordinary memory (%s)\n", SDL_GetError());
+			else
+			{
+				std::printf("    the picture went in without a copy\n");
+				CHECK(renderer.compare_with(right) == VideoRenderer::Match::Same);
+				// Several in a row, with drawing in between
+				for(int i = 0; i < 5; i++)
+				{
+					CHECK(renderer.upload(frame));
+					renderer.draw(SDL_FRect{0, 0, 640, 360}, AspectMode::Fit);
+					SDL_RenderPresent(sdl_renderer);
+				}
+				CHECK(renderer.compare_with(right) == VideoRenderer::Match::Same);
+				// And what comes from memory afterwards is still right
+				CHECK(renderer.upload(right));
+				CHECK(renderer.compare_with(right) == VideoRenderer::Match::Same);
+			}
+			av_frame_free(&frame);
+			munmap(memory, size);
+		}
+		av_frame_free(&right);
+		if(fd >= 0)
+			close(fd);
+	}
+	SDL_DestroyRenderer(sdl_renderer);
+	SDL_DestroyWindow(window);
+	if(video)
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+#endif
 
 TEST(sharpened_and_enlarged_pictures_keep_their_colours)
 {

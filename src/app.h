@@ -2,6 +2,7 @@
 #pragma once
 
 #include "connection_watch.h"
+#include "link_probe.h"
 #include "discovery.h"
 #include "updates.h"
 #include "gamepads.h"
@@ -432,6 +433,11 @@ class App
 		// Help for a connection that stays bad: the resolution that is on offer (0: none),
 		// until when that is shown over the picture, and where
 		ConnectionWatch connection_watch_;
+		// Who stopped answering when the stream had trouble
+		std::unique_ptr<LinkProbe> link_probe_;
+		LinkWatch link_watch_;
+		WeakLink weak_link_ = WeakLink::Unknown;
+		LinkMedium link_medium_ = LinkMedium::Unknown;
 		int quality_offer_ = 0;
 		Uint64 quality_offer_until_ms_ = 0;
 		Uint64 next_quality_offer_ms_ = 0;
@@ -440,7 +446,6 @@ class App
 		int live_step_ = 0; // steps taken during this visit to the console
 		bool stream_is_local_ = true;
 		// What the console says it is running, asked now and then during a stream at home
-		std::unique_ptr<HostProbe> title_probe_;
 		std::string running_title_id_, running_title_name_;
 		bool title_switch_pending_ = false;
 		char new_profile_name_[64] = "";
@@ -518,6 +523,9 @@ class App
 			ConsoleEntry console;
 			std::unique_ptr<HostProbe> probe;
 			ProbeResult result;
+			std::unique_ptr<RouterProbe> router_probe;
+			ProbeResult router;
+			LinkMedium medium = LinkMedium::Unknown;
 		};
 		ConnectionTestState test_;
 

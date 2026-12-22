@@ -38,13 +38,8 @@ constexpr uint64_t kPingMs = 500;
 constexpr size_t kHostsMax = 16;
 constexpr uint64_t kDropPings = 3;
 
-struct LocalNetwork
-{
-	uint32_t address; // network byte order
-	uint32_t netmask;
-};
+} // namespace
 
-// IPv4 address and netmask of every usable network interface
 std::vector<LocalNetwork> local_networks()
 {
 	std::vector<LocalNetwork> out;
@@ -93,6 +88,8 @@ std::vector<LocalNetwork> local_networks()
 #endif
 	return out;
 }
+
+namespace {
 
 // IPv4 broadcast address of every usable network interface (network byte order)
 std::vector<uint32_t> broadcast_addresses()
@@ -841,6 +838,7 @@ struct HostProbe::Impl
 				cv.wait_for(lock, std::chrono::milliseconds(kAnswerTimeoutMs), [this] { return stop || !awaiting; });
 				if(stop)
 					return;
+				result.last_ms = awaiting ? -1 : last_ms;
 				awaiting = false;
 				copy = result;
 				lock.unlock();

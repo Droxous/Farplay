@@ -9,6 +9,8 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace fp {
@@ -55,12 +57,20 @@ VideoRenderer::~VideoRenderer()
 
 void VideoRenderer::reset()
 {
+	drop_texture();
+	for(AVFrame *&frame : kept_)
+		av_frame_free(&frame);
+}
+
+void VideoRenderer::drop_texture()
+{
 	if(texture_)
 		SDL_DestroyTexture(texture_);
 	texture_ = nullptr;
 	format_ = SDL_PIXELFORMAT_UNKNOWN;
 	colorspace_ = SDL_COLORSPACE_UNKNOWN;
 	width_ = height_ = 0;
+	texture_width_ = texture_height_ = 0;
 	has_picture_ = false;
 	fresh_ = true;
 }
@@ -71,28 +81,29 @@ void VideoRenderer::graphics_reset()
 	enhancer_.reset();
 }
 
-AVBufferRef *VideoRenderer::direct_device(std::string *why) const
+AVBufferRef *VideoRenderer::direct_device(bool hdr, std::string *why) const
 {
-	if(!supports_nv12_)
-	{
-		if(why)
-			*why = "the renderer can't draw the kind of picture the graphics card decodes";
-		return nullptr;
-	}
-	return direct_video_device(renderer_, why);
+	return direct_video_device(renderer_, hdr, why);
 }
 
-bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace, SDL_TextureAccess access)
+bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height, SDL_Colorspace colorspace, SDL_TextureAccess access, void *pixelbuffer)
 {
-	if(texture_ && format_ == format && width_ == width && height_ == height && colorspace_ == colorspace && access_ == access)
+	const bool same = texture_ && format_ == format && texture_width_ == width && texture_height_ == height && colorspace_ == colorspace && access_ == access;
+	if(same && !pixelbuffer)
+	{
+		width_ = width;
+		height_ = height;
 		return true;
-	reset();
+	}
+	drop_texture();
 	SDL_PropertiesID props = SDL_CreateProperties();
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, format);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, access);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, width);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, height);
 	SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, colorspace);
+	if(pixelbuffer)
+		SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pixelbuffer);
 	texture_ = SDL_CreateTextureWithProperties(renderer_, props);
 	SDL_DestroyProperties(props);
 	if(!texture_)
@@ -105,9 +116,10 @@ bool VideoRenderer::ensure_texture(SDL_PixelFormat format, int width, int height
 	format_ = format;
 	access_ = access;
 	colorspace_ = colorspace;
-	width_ = width;
-	height_ = height;
-	LOGI("Video texture: %dx%d %s", width, height, SDL_GetPixelFormatName(format));
+	width_ = texture_width_ = width;
+	height_ = texture_height_ = height;
+	if(!same)
+		LOGI("Video texture: %dx%d %s", width, height, SDL_GetPixelFormatName(format));
 	return true;
 }
 
@@ -145,13 +157,21 @@ bool VideoRenderer::upload_converted(const AVFrame *frame)
 
 bool VideoRenderer::upload_direct(const AVFrame *frame)
 {
-	// The picture is on the graphics card already: it is copied there, into a texture of
-	// the same kind. Nothing passes through memory, so there is nothing to sharpen either.
-	SDL_PixelFormat format = direct_video_format(frame);
-	if(format == SDL_PIXELFORMAT_UNKNOWN || (format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
-		|| (format == SDL_PIXELFORMAT_P010 && !supports_p010_) || frame->width % 2 || frame->height % 2)
+	// The picture is on the graphics card already and gets into the texture there. Nothing
+	// passes through memory, so there is nothing to sharpen there either.
+	DirectTarget target;
+	if(!direct_video_target(frame, target) || (target.format == SDL_PIXELFORMAT_NV12 && !supports_nv12_)
+		|| (target.format == SDL_PIXELFORMAT_P010 && !supports_p010_))
 		return false;
-	if(!ensure_texture(format, frame->width, frame->height, frame_colorspace(frame), SDL_TEXTUREACCESS_STATIC))
+#if !defined(_WIN32)
+	AVFrame *keep = av_frame_clone(frame);
+	if(!keep)
+		return false;
+	av_frame_free(&kept_[1]);
+	kept_[1] = kept_[0];
+	kept_[0] = keep;
+#endif
+	if(!ensure_texture(target.format, target.width, target.height, frame_colorspace(frame), SDL_TEXTUREACCESS_STATIC, target.pixelbuffer))
 		return false;
 	if(!direct_video_copy(renderer_, texture_, frame))
 	{
@@ -159,6 +179,8 @@ bool VideoRenderer::upload_direct(const AVFrame *frame)
 		reset();
 		return false;
 	}
+	width_ = frame->width;
+	height_ = frame->height;
 	has_picture_ = fresh_ = true;
 	return true;
 }
@@ -276,6 +298,91 @@ bool VideoRenderer::upload(const AVFrame *frame)
 	return true;
 }
 
+bool VideoRenderer::thumbnail(std::vector<uint8_t> &rgb)
+{
+	constexpr int w = 64, h = 36;
+	if(!has_frame())
+		return false;
+	SDL_Texture *small = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
+	if(!small)
+		return false;
+	SDL_Texture *before = SDL_GetRenderTarget(renderer_);
+	bool ok = SDL_SetRenderTarget(renderer_, small);
+	if(ok)
+	{
+		SDL_FRect src, dst;
+		layout(width_, height_, SDL_FRect{0, 0, (float)w, (float)h}, AspectMode::Stretch, src, dst);
+		ok = SDL_RenderTexture(renderer_, texture_, &src, &dst);
+		SDL_Surface *pixels = ok ? SDL_RenderReadPixels(renderer_, nullptr) : nullptr;
+		SDL_Surface *plain = pixels ? SDL_ConvertSurface(pixels, SDL_PIXELFORMAT_RGB24) : nullptr;
+		ok = plain && plain->w == w && plain->h == h;
+		rgb.clear();
+		for(int y = 0; ok && y < h; y++)
+		{
+			const uint8_t *row = (const uint8_t *)plain->pixels + y * plain->pitch;
+			rgb.insert(rgb.end(), row, row + w * 3);
+		}
+		SDL_DestroySurface(plain);
+		SDL_DestroySurface(pixels);
+		SDL_SetRenderTarget(renderer_, before);
+	}
+	SDL_DestroyTexture(small);
+	return ok;
+}
+
+AVFrame *VideoRenderer::read_back()
+{
+	if(!has_frame())
+		return nullptr;
+	SDL_Texture *full = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, width_, height_);
+	if(!full)
+		return nullptr;
+	AVFrame *frame = nullptr;
+	SDL_Texture *before = SDL_GetRenderTarget(renderer_);
+	if(SDL_SetRenderTarget(renderer_, full))
+	{
+		const SDL_FRect src{0, 0, (float)width_, (float)height_};
+		SDL_Surface *pixels = SDL_RenderTexture(renderer_, texture_, &src, nullptr) ? SDL_RenderReadPixels(renderer_, nullptr) : nullptr;
+		SDL_Surface *plain = pixels ? SDL_ConvertSurface(pixels, SDL_PIXELFORMAT_RGBA32) : nullptr;
+		if(plain && plain->w == width_ && plain->h == height_ && (frame = av_frame_alloc()))
+		{
+			frame->format = AV_PIX_FMT_RGBA;
+			frame->width = width_;
+			frame->height = height_;
+			frame->color_range = AVCOL_RANGE_JPEG;
+			if(av_frame_get_buffer(frame, 0) < 0)
+				av_frame_free(&frame);
+			for(int y = 0; frame && y < height_; y++)
+				std::memcpy(frame->data[0] + y * frame->linesize[0], (const uint8_t *)plain->pixels + y * plain->pitch, (size_t)width_ * 4);
+		}
+		SDL_DestroySurface(plain);
+		SDL_DestroySurface(pixels);
+		SDL_SetRenderTarget(renderer_, before);
+	}
+	SDL_DestroyTexture(full);
+	return frame;
+}
+
+VideoRenderer::Match VideoRenderer::compare_with(const AVFrame *copy)
+{
+	std::vector<uint8_t> shown, expected;
+	const bool seen = thumbnail(shown);
+	if(!upload(copy) || !seen || !thumbnail(expected) || shown.size() != expected.size() || shown.empty())
+		return Match::Unclear;
+	long difference = 0;
+	int darkest = 255, brightest = 0;
+	for(size_t i = 0; i < shown.size(); i++)
+	{
+		difference += std::abs((int)shown[i] - (int)expected[i]);
+		darkest = std::min(darkest, (int)expected[i]);
+		brightest = std::max(brightest, (int)expected[i]);
+	}
+	const double average = (double)difference / (double)shown.size();
+	if(average > 10.0)
+		return Match::Different;
+	return brightest - darkest >= 40 ? Match::Same : Match::Unclear;
+}
+
 void VideoRenderer::layout(int video_w, int video_h, const SDL_FRect &area, AspectMode mode, SDL_FRect &src, SDL_FRect &dst)
 {
 	src = SDL_FRect{0, 0, (float)video_w, (float)video_h};
@@ -325,6 +432,11 @@ void VideoRenderer::draw(const SDL_FRect &area, AspectMode mode)
 		return;
 	SDL_FRect src;
 	layout(width_, height_, area, mode, src, dest_);
+	// What lies next to the picture in a larger texture must not get mixed in at its edge
+	if(texture_width_ > width_)
+		src.w = std::min(src.w, (float)width_ - 0.5f - src.x);
+	if(texture_height_ > height_)
+		src.h = std::min(src.h, (float)height_ - 0.5f - src.y);
 	const bool fresh = fresh_;
 	fresh_ = false;
 	if((enhance_.sharpen > 0 || enhance_.upscale) && enhancer_.draw(texture_, src, dest_, enhance_, fresh))

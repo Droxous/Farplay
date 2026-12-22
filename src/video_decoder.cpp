@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "video_decoder.h"
+#include "direct_video.h"
 #include "log.h"
 #include "stream_tuning.h"
 
@@ -323,6 +324,18 @@ bool VideoDecoder::open(bool hardware, std::string &error)
 		const char *mc_name = id == AV_CODEC_ID_HEVC ? "hevc_mediacodec" : "h264_mediacodec";
 		if(const AVCodec *mc = avcodec_find_decoder_by_name(mc_name))
 		{
+			if(direct_device_)
+			{
+				if(open_with_hw_type(mc, AV_HWDEVICE_TYPE_MEDIACODEC, direct_device_))
+				{
+					async_output_ = true;
+					publish_info_locked();
+					LOGI("Video decoder: %s", description_.c_str());
+					return true;
+				}
+				LOGW("The decoder couldn't draw for the renderer: decoding the usual way");
+				av_buffer_unref(&direct_device_);
+			}
 			if(open_software(mc, "mediacodec"))
 			{
 				hardware_active_ = true;
@@ -626,6 +639,13 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_n
 		return false;
 	if(!arrival_ns)
 		arrival_ns = SDL_GetTicksNS();
+	if(direct_active_ && !direct_output_ && !direct_video_readable(hw_device_))
+	{
+		LOGI("Direct video is off: opening the decoder anew, for pictures in memory");
+		reopen_locked(true);
+		if(!ctx_ || !is_keyframe(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
+			return false;
+	}
 	// The console sends the parameter sets on their own, once per stream profile
 	if(buf_size <= 4096 && starts_with_parameter_sets(buf, buf_size, config_.codec != CHIAKI_CODEC_H264))
 	{
@@ -659,21 +679,25 @@ bool VideoDecoder::push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_n
 		// With the renderer's device, the usual hardware decoder gets its turn first
 		const bool was_direct = direct_active_;
 		if(was_direct)
-		{
 			LOGW("Decoding with the renderer's device keeps failing, switching to the usual hardware decoding");
-			close_locked();
-			av_buffer_unref(&direct_device_);
-		}
 		else
 			LOGW("Hardware decoding keeps failing, switching to software decoding");
-		std::string error;
-		if(!open(was_direct, error))
-			LOGE("Software decoder could not be started: %s", error.c_str());
-		else if(header_size_ > 0)
-			decode_locked(header_.data(), header_size_, true);
-		consecutive_errors_ = 0;
+		reopen_locked(was_direct);
 	}
 	return false;
+}
+
+void VideoDecoder::reopen_locked(bool hardware)
+{
+	close_locked();
+	if(direct_device_)
+		av_buffer_unref(&direct_device_);
+	std::string error;
+	if(!open(hardware, error))
+		LOGE("The decoder could not be started again: %s", error.c_str());
+	else if(header_size_ > 0)
+		decode_locked(header_.data(), header_size_, true);
+	consecutive_errors_ = 0;
 }
 
 bool VideoDecoder::decode_locked(uint8_t *buf, size_t buf_size, bool header_only, uint64_t arrival_ns)
@@ -750,6 +774,9 @@ bool VideoDecoder::collect_locked(uint64_t start_ns)
 			return false;
 		newest = sw;
 	}
+
+	if(stays)
+		direct_video_decoded(newest, hw_device_);
 
 	Timing timing;
 	timing.decoded_ns = SDL_GetTicksNS();

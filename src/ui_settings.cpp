@@ -128,15 +128,29 @@ void App::draw_video_settings(const char *id, VideoSettings &video, bool &change
 		changed |= choice<int>("##fps", video.fps, {{30, "30 frames per second"}, {60, "60 frames per second"}});
 		row("Video format", "H.265 looks better at the same bitrate (PS5 only). HDR needs an HDR game and is shown tone-mapped.");
 		changed |= choice<ChiakiCodec>("##codec", video.codec, {{CHIAKI_CODEC_H264, "H.264"}, {CHIAKI_CODEC_H265, "H.265 (HEVC)"}, {CHIAKI_CODEC_H265_HDR, "H.265 with HDR"}});
-		char desc[128];
-		SDL_snprintf(desc, sizeof(desc), "Higher looks better but needs a faster connection. Automatic is %d Mbit/s for this resolution.",
-			video.default_bitrate() / 1000);
+		const bool home = &video == &settings.video_local;
+		int &learned = home ? settings.learned_bitrate_local : settings.learned_bitrate_remote;
+		const int automatic = video.automatic_bitrate(home, learned);
+		char desc[256];
+		SDL_snprintf(desc, sizeof(desc), learned > 0
+			? "Higher looks better but needs a faster connection. Automatic is %.3g Mbit/s right now, which is what earlier streams showed this connection to carry."
+			: "Higher looks better but needs a faster connection. Automatic starts at %.3g Mbit/s and then follows what each stream shows the connection to carry.",
+			automatic / 1000.0);
 		row("Bitrate", desc);
 		int mbit = video.bitrate / 1000;
 		if(ImGui::SliderInt("##bitrate", &mbit, 0, 50, mbit == 0 ? "Automatic" : "%d Mbit/s", ImGuiSliderFlags_AlwaysClamp))
 		{
 			video.bitrate = mbit * 1000;
 			changed = true;
+		}
+		if(video.bitrate == 0 && learned > 0)
+		{
+			row("Learned bitrate", "Worth doing after a change to the network, such as a new cable or router.");
+			if(ui::button("Start over", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+			{
+				learned = 0;
+				changed = true;
+			}
 		}
 		end_rows();
 	}
@@ -233,10 +247,14 @@ void App::draw_settings()
 			if(begin_rows("display"))
 			{
 				changed |= toggle_row("Hardware decoding", "Decodes video on the graphics chip. Turn off only if the picture is broken.", &settings.hardware_decoding);
-				if(SDL_strcmp(SDL_GetPlatform(), "Windows") == 0 || demo_mode_ == "settings-direct")
-					changed |= toggle_row("Direct video", "Experimental. Decoded pictures stay on the graphics card instead of being copied into memory and back, "
-						"which saves a few milliseconds for each one. Needs hardware decoding. "
-						"Turn it off again if the picture is black, green or flickers. Applies from the next connection.", &settings.direct_video);
+				{
+					std::string detail = Settings::direct_video_default() || demo_mode_ == "settings-direct" ? "" : "Experimental on this system. ";
+					detail += "Decoded pictures stay on the graphics chip instead of being copied into memory and back, which saves time and power for each one. "
+						"Needs hardware decoding. Farplay checks the picture and goes back to the usual way if it comes out wrong; "
+						"turn it off if you still see a black, green or flickering one. ";
+					detail += SDL_strcmp(SDL_GetPlatform(), "Linux") == 0 ? "Applies the next time Farplay starts." : "Applies from the next connection.";
+					changed |= toggle_row("Direct video", detail.c_str(), &settings.direct_video);
+				}
 				changed |= toggle_row("VSync", "Prevents tearing. Turning it off can lower the delay slightly.", &settings.vsync);
 				if(!is_mobile_platform())
 					changed |= toggle_row("Full screen while streaming", "F11 switches at any time.", &settings.fullscreen);

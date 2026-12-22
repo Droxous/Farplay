@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "stream_session.h"
+#include "direct_video.h"
 #include "log.h"
 #include "main_queue.h"
 #include "screenshot.h"
@@ -226,7 +227,7 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			// is also busy drawing is slower than the usual decoding, so that is used.
 			direct_why_ = "sharpening is on and can't be done on the graphics card: " + renderer_.why_not_on_card();
 		else if(direct_asked_)
-			direct_device = renderer_.direct_device(&direct_why_);
+			direct_device = renderer_.direct_device(profile.codec == CHIAKI_CODEC_H265_HDR, &direct_why_);
 		const bool direct_tried = direct_device != nullptr;
 		decoder_config.direct_device = direct_device;
 		bool decoder_ok = decoder_.init(decoder_config, error);
@@ -244,6 +245,8 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		direct_video_ = decoder_.direct();
 		if(direct_tried && !direct_video_)
 			direct_why_ = "the decoder couldn't work with the graphics device the app draws with";
+		direct_checks_left_ = direct_video_ ? kDirectChecks : 0;
+		direct_shown_ = 0;
 		if(direct_asked_)
 			LOGI("Direct video: %s", direct_text().c_str());
 		decoder_.set_direct_output(direct_video_ && !sharpens_in_memory());
@@ -736,14 +739,11 @@ bool StreamSession::update()
 		picture_.decode_ms = timing.decode_ms;
 		picture_.taken_ns = SDL_GetTicksNS();
 		new_picture = renderer_.upload(frame);
-		if(!new_picture && frame->hw_frames_ctx)
+		if(new_picture && direct_checks_left_ > 0 && direct_video_frame(frame))
+			check_direct_picture(frame);
+		if(!new_picture && direct_video_frame(frame))
 		{
-			// The picture couldn't be shown from the graphics card. From here on the
-			// decoder hands them out in memory, as it does without direct video.
-			LOGW("Direct video didn't work: pictures go through memory from here on");
-			report_.note("direct video didn't work: pictures go through memory", picture_.taken_ns);
-			direct_video_ = false;
-			decoder_.set_direct_output(false);
+			stop_direct_video("a picture couldn't be shown straight from the graphics card");
 			if(AVFrame *copy = VideoDecoder::download(frame))
 			{
 				av_frame_free(&frame);
@@ -785,6 +785,39 @@ bool StreamSession::update()
 	return new_picture;
 }
 
+void StreamSession::stop_direct_video(const char *why)
+{
+	// From here on the decoder hands the pictures out in memory, as without direct video
+	LOGW("Direct video is off for this stream: %s", why);
+	report_.note(std::string("direct video stopped: ") + why, SDL_GetTicksNS());
+	direct_stopped_ = why;
+	direct_video_ = false;
+	direct_checks_left_ = 0;
+	decoder_.set_direct_output(false);
+}
+
+void StreamSession::check_direct_picture(const AVFrame *frame)
+{
+	// The way over the graphics card depends on drivers, and one that gets it wrong shows
+	// black or green instead of saying so. So at the start of a stream a picture is looked at
+	// both ways, about once a second until there was one with enough in it to tell.
+	if(direct_shown_++ % 60 != 2)
+		return;
+	direct_checks_left_--;
+	AVFrame *copy = VideoDecoder::download(frame);
+	if(!copy)
+		return;
+	const VideoRenderer::Match match = renderer_.compare_with(copy);
+	av_frame_free(&copy);
+	if(match == VideoRenderer::Match::Different)
+		stop_direct_video("the picture came out wrong that way");
+	else if(match == VideoRenderer::Match::Same)
+	{
+		LOGI("Direct video: the picture is the same as through memory");
+		direct_checks_left_ = 0;
+	}
+}
+
 void StreamSession::picture_presented(double display_wait_ms)
 {
 	picture_held_ms_ = picture_work_ms_ = 0;
@@ -821,11 +854,11 @@ std::string StreamSession::direct_text()
 	if(!direct_why_.empty())
 		return "not used: " + direct_why_;
 	if(!direct_video_)
-		return "stopped: a picture couldn't be shown straight from the graphics card";
-	if(!decoder_.direct())
-		return "stopped: decoding with the graphics device the app draws with kept failing";
+		return "stopped: " + direct_stopped_;
 	if(sharpens_in_memory())
 		return "not used while sharpening is on, which can't be done on the graphics card: " + renderer_.why_not_on_card();
+	if(!decoder_.direct())
+		return "stopped: decoding with the graphics device the app draws with kept failing";
 	return "in use";
 }
 
@@ -916,7 +949,9 @@ AVFrame *StreamSession::screenshot_frame(std::string &error)
 		return nullptr;
 	}
 	// A picture on the graphics card is fetched; one in memory only gets another owner
-	AVFrame *frame = shown_frame_->hw_frames_ctx ? VideoDecoder::download(shown_frame_) : av_frame_clone(shown_frame_);
+	// (or, where the system has no way to fetch it, read back from what is drawn).
+	AVFrame *frame = shown_frame_->hw_frames_ctx ? VideoDecoder::download(shown_frame_)
+		: direct_video_frame(shown_frame_) ? renderer_.read_back() : av_frame_clone(shown_frame_);
 	if(!frame)
 		error = "the picture couldn't be read from the graphics card";
 	return frame;

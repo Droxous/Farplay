@@ -62,7 +62,8 @@ struct VideoSettings
 	int bitrate = 0;
 	ChiakiCodec codec = CHIAKI_CODEC_H265;
 
-	// What a stream over the internet starts with: 720p at 8 Mbit/s
+	// What a stream over the internet starts with: 720p, and 8 Mbit/s as long as nothing
+	// else was learned
 	static VideoSettings internet_default();
 	bool operator==(const VideoSettings &other) const
 	{
@@ -71,6 +72,9 @@ struct VideoSettings
 
 	ChiakiConnectVideoProfile to_profile(bool ps5) const;
 	int default_bitrate() const;
+	// What "automatic" (bitrate 0) stands for: what earlier streams showed the connection to
+	// carry (0 = nothing yet), within limits that make sense for the resolution
+	int automatic_bitrate(bool home, int learned) const;
 	// The same settings some steps of resolution lower (1080 > 720 > 540 > 360), with a
 	// bitrate that fits. 0 steps returns them unchanged.
 	VideoSettings stepped_down(int steps) const;
@@ -81,6 +85,10 @@ constexpr int kQualityStepMax = 3;
 // Where automatic quality goes after a stream: one step lower when a noticeable part of
 // it was unstable, one step back up after a long clean one, otherwise it stays.
 int next_quality_step(int step, double unstable_fraction, double stream_seconds);
+// The same for an automatic bitrate: what the next stream uses, after one with these
+// settings. peak_kbps: the most that really came in a second. A limit that was never
+// reached hasn't shown that more would work.
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps);
 
 // Actions a key can be bound to
 enum class PadInput
@@ -187,7 +195,9 @@ struct Settings
 	bool hardware_decoding = true;
 	// Windows: the graphics card decodes the pictures and they stay on it until they are
 	// shown, instead of being copied to memory and back. Experimental.
-	bool direct_video = false;
+	// Pictures stay on the graphics chip. On by default where it has been tried (Windows).
+	static bool direct_video_default();
+	bool direct_video = direct_video_default();
 	bool vsync = true;
 	bool fullscreen = false;
 	AspectMode aspect = AspectMode::Fit;
@@ -204,6 +214,9 @@ struct Settings
 	BadConnection bad_connection = BadConnection::Suggest;
 	int auto_step_local = 0;  // steps below video_local.resolution, 0..kQualityStepMax
 	int auto_step_remote = 0;
+	// What automatic bitrate has learned, in kbit/s. 0 = nothing yet.
+	int learned_bitrate_local = 0;
+	int learned_bitrate_remote = 0;
 
 	// --- Recording ---
 	// Seconds of the stream kept in memory so they can be saved afterwards (0 = off)
