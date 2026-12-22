@@ -42,6 +42,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Says on the start screen when there is a newer version
 - Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
+- Evens out the movement when the network delivers pictures in bunches, by keeping one or two back only while that is needed (Windows, iPhone and iPad; Settings > Video > Smoothness)
 - "Direct video" keeps decoded pictures on the graphics chip instead of copying them into memory and back. On by default on Windows; experimental, and off by default, on iPhone, iPad, Mac, Android and Linux (Settings > Video > Display)
 
 ## Getting the app
@@ -174,6 +175,8 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 **Crash reports.** Should Farplay stop by itself, it writes down where in the app that happened and the last lines of its log, and shows that at the next start with a button to copy it. Addresses, names of folders and long codes are taken out. Nothing is sent anywhere.
 
 **New versions.** Once a day Farplay asks GitHub for the latest published version and says so on the start screen if there is a newer one. Nothing is installed by itself, and nothing about you is sent. Settings > General > "Look for new versions" turns it off. This needs a version published on the Releases page of a public repository; until there is one, nothing is shown.
+
+**Smoothness.** Many networks, Wi-Fi above all, hold everything up for a few hundredths of a second now and then and deliver two or three pictures at once afterwards. "Quickest" always shows the newest, which has the least delay but makes the picture hop each time. "Automatic" keeps one or two pictures back and bridges the hold-ups with them, and gives that up again while the network is calm; each picture kept back is 17 ms of delay on a 60 Hz display. "Smoothest" keeps up to three. On Windows this needs VSync.
 
 **Sharpening, enlarging and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. On Windows, "Better enlarging" next to it draws edges cleaner when the picture is smaller than the window, such as 720p on a big screen. There the graphics card does both, so they work together with "Direct video". "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
 

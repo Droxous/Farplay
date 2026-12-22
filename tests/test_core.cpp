@@ -146,6 +146,7 @@ TEST(settings_round_trip)
 	s.vsync = false;
 	s.fullscreen = true;
 	s.aspect = AspectMode::Zoom;
+	s.smoothness = Smoothness::Smoothest;
 	s.show_stats = true;
 	s.volume = 40;
 	s.start_mic_unmuted = true;
@@ -212,6 +213,7 @@ TEST(settings_round_trip)
 	CHECK_EQ(r.vsync, false);
 	CHECK_EQ(r.fullscreen, true);
 	CHECK_EQ((int)r.aspect, (int)AspectMode::Zoom);
+	CHECK_EQ((int)r.smoothness, (int)Smoothness::Smoothest);
 	CHECK_EQ(r.show_stats, true);
 	CHECK_EQ(r.volume, 40);
 	CHECK_EQ(r.start_mic_unmuted, true);

@@ -916,6 +916,53 @@ TEST(decoder_thread_decodes_everything_in_order)
 	decoder.shutdown();
 }
 
+TEST(decoder_hands_out_the_reserve_in_order)
+{
+	const int count = 10;
+	auto stream = encode_stream(AV_CODEC_ID_H264, count, true);
+	if(stream.empty())
+	{
+		std::printf("    skipped: this FFmpeg has no software H.264 encoder\n");
+		return;
+	}
+	VideoDecoder decoder;
+	VideoDecoder::Config config;
+	config.codec = CHIAKI_CODEC_H264;
+	config.hardware = false;
+	config.width = kWidth;
+	config.height = kHeight;
+	std::string error;
+	CHECK(decoder.init(config, error));
+	decoder.set_reserve(3, 3, 60000);
+	for(auto &sample : stream)
+		CHECK(VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder));
+	const int decoded = (int)decoder.stats().frames_decoded;
+	CHECK(decoded >= 4);
+	CHECK_EQ(decoder.stats().frames_dropped, (uint64_t)decoded - 3);
+	uint64_t last_ns = 0;
+	int last_luma = 0;
+	for(int i = 0; i < 3; i++)
+	{
+		VideoDecoder::Timing timing;
+		AVFrame *frame = decoder.take_frame(&timing);
+		CHECK(frame != nullptr);
+		if(!frame)
+			continue;
+		const int luma = frame->data[0][frame->linesize[0] * (kHeight / 2) + kWidth / 2];
+		CHECK(luma > last_luma); // each picture of the stream is brighter than the last
+		CHECK(timing.decoded_ns > last_ns);
+		last_luma = luma;
+		last_ns = timing.decoded_ns;
+		av_frame_free(&frame);
+	}
+	CHECK(decoder.take_frame() == nullptr);
+	// Pictures left waiting go away with the decoder
+	for(auto &sample : stream)
+		VideoDecoder::sample_cb(sample.data(), sample.size(), 0, false, &decoder);
+	decoder.shutdown();
+	CHECK(decoder.take_frame() == nullptr);
+}
+
 TEST(decoder_intake_never_waits_and_lets_go_when_far_behind)
 {
 	typedef VideoDecoder::Intake Intake;

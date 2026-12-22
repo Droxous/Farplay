@@ -117,6 +117,8 @@ struct DisplaySim
 	double period_ms = 1000.0 / 60.0;
 	double queued_until = -1;
 	bool keeps_until_refresh = false;
+	// What is handed over this shortly before a refresh only goes out with the next one
+	double latch_ms = 0;
 
 	// Hands a picture to the display at time t. Returns when the call comes back;
 	// on_screen is when the picture becomes visible.
@@ -130,7 +132,7 @@ struct DisplaySim
 		double back = t;
 		if(queued_until > t)
 			back = queued_until; // the one before has to go out first
-		on_screen = (std::floor(back / period_ms + 1e-9) + 1.0) * period_ms;
+		on_screen = (std::floor((back + latch_ms) / period_ms + 1e-9) + 1.0) * period_ms;
 		queued_until = on_screen;
 		return back;
 	}
@@ -417,6 +419,143 @@ TEST(display_turn_waits_outside_of_the_driver)
 	const auto even = steady_arrivals(3000, 16.68, 3.0);
 	CHECK(run_turns(even, DisplaySim(), true).delay <= run_turns(even, DisplaySim(), false).delay + 1.2);
 	CHECK(run_turns(even, DisplaySim(), true).replaced <= 6);
+}
+
+// The whole way: pictures arrive and wait in the reserve, the app takes one per turn
+struct ReserveRun
+{
+	double delay = 0;      // from arrival to being visible, on average
+	double uneven = 0;     // refreshes a minute that didn't show the picture after the last one
+	double left_out = 0;   // of all pictures
+	int limit = 0;
+};
+
+ReserveRun run_reserve(const std::vector<double> &arrivals, int least, int most, uint64_t calm_ms)
+{
+	ReserveRun run;
+	PictureReserve reserve;
+	reserve.set(least, most, calm_ms);
+	DisplayTurn turn;
+	turn.set_refresh_rate(60);
+	DisplaySim display;
+	display.latch_ms = 3.0;
+	std::vector<size_t> waiting;
+	size_t next = 0, shown = 0;
+	double now = 0, last_on = 0;
+	size_t last_picture = 0;
+	int uneven = 0, left_out = 0;
+	auto let_go = [&](int count) {
+		left_out += count;
+		waiting.erase(waiting.begin(), waiting.begin() + count);
+	};
+	auto take_in = [&](double until) {
+		for(; next < arrivals.size() && arrivals[next] <= until; next++)
+		{
+			waiting.push_back(next);
+			let_go(reserve.arrived((int)waiting.size(), 1000 + (uint64_t)arrivals[next]));
+		}
+	};
+	while(next < arrivals.size() || !waiting.empty())
+	{
+		if(waiting.empty() && next < arrivals.size())
+			now = std::max(now, arrivals[next]);
+		now += turn.wait_ms(now);
+		take_in(now);
+		let_go(reserve.taking((int)waiting.size(), 1000 + (uint64_t)now));
+		const size_t picture = waiting.front();
+		waiting.erase(waiting.begin());
+		double on_screen = 0;
+		const double begin = now;
+		now = display.present(begin, on_screen) + 0.1;
+		turn.handed_over(begin, now);
+		run.delay += on_screen - arrivals[picture];
+		if(shown++ && (on_screen - last_on > display.period_ms * 1.5 || picture != last_picture + 1))
+			uneven++;
+		last_on = on_screen;
+		last_picture = picture;
+	}
+	run.delay /= (double)shown;
+	run.uneven = uneven / (now / 60000.0);
+	run.left_out = (double)left_out / (double)arrivals.size();
+	run.limit = reserve.limit();
+	return run;
+}
+
+// Pictures as they come over a network that holds everything up now and then
+std::vector<double> held_up_arrivals(int count, double fps, int hold_up_per_mille, double shortest, double longest)
+{
+	std::vector<double> out;
+	uint32_t seed = 12345;
+	auto roll = [&seed]() {
+		seed = seed * 1664525u + 1013904223u;
+		return (double)(seed >> 8) / (double)(1u << 24);
+	};
+	double last = 0, held_until = 0;
+	for(int i = 0; i < count; i++)
+	{
+		const double due = i * 1000.0 / fps;
+		if(due > held_until && roll() * 1000.0 < hold_up_per_mille)
+			held_until = due + shortest + roll() * (longest - shortest);
+		last = std::max(std::max(due + roll() * 3.0, held_until), last + 0.3);
+		out.push_back(last);
+	}
+	return out;
+}
+
+TEST(picture_reserve_evens_out_a_network_that_comes_in_bunches)
+{
+	const auto uneven = held_up_arrivals(9000, 58.9, 50, 22, 52);
+	const auto quiet = held_up_arrivals(9000, 59.94, 2, 15, 40);
+	auto line = [](const char *name, const ReserveRun &r) {
+		std::printf("    %-24s delay %5.1f ms, uneven %4.0f a minute, left out %4.1f %%, limit %d\n", name, r.delay, r.uneven, r.left_out * 100, r.limit);
+		return r;
+	};
+	const ReserveRun quickest = line("uneven, quickest", run_reserve(uneven, 1, 1, 1000));
+	const ReserveRun automatic = line("uneven, automatic", run_reserve(uneven, 2, 3, 1000));
+	const ReserveRun smoothest = line("uneven, smoothest", run_reserve(uneven, 4, 4, 5000));
+	CHECK(automatic.uneven < quickest.uneven * 0.5);
+	CHECK(automatic.left_out < quickest.left_out * 0.4);
+	CHECK(automatic.delay < quickest.delay + 28.0);
+	CHECK(smoothest.uneven <= automatic.uneven);
+	const ReserveRun quiet_quickest = line("quiet, quickest", run_reserve(quiet, 1, 1, 1000));
+	const ReserveRun quiet_automatic = line("quiet, automatic", run_reserve(quiet, 2, 3, 1000));
+	line("quiet, smoothest", run_reserve(quiet, 4, 4, 5000));
+	// On a good line the reserve isn't there, and neither is its delay
+	CHECK_EQ(quiet_automatic.limit, 2);
+	CHECK(quiet_automatic.delay < quiet_quickest.delay + 9.0);
+	CHECK(quiet_automatic.uneven <= quiet_quickest.uneven);
+}
+
+TEST(picture_reserve_grows_and_shrinks)
+{
+	PictureReserve reserve;
+	CHECK_EQ(reserve.arrived(1, 1000), 0);
+	CHECK_EQ(reserve.arrived(2, 1001), 1); // only the newest, unless told otherwise
+	reserve.set(2, 3, 1000);
+	uint64_t now = 5000;
+	// One long standstill is a single event
+	for(int i = 0; i < 25; i++)
+		CHECK_EQ(reserve.arrived(3, now + (uint64_t)i), 1);
+	CHECK_EQ(reserve.limit(), 2);
+	for(int i = 0; i < 4; i++)
+		reserve.arrived(3, now += 500);
+	CHECK_EQ(reserve.limit(), 3);
+	CHECK_EQ(reserve.arrived(3, now += 500), 0);
+	CHECK_EQ(reserve.arrived(1, now += 29000), 0);
+	CHECK_EQ(reserve.limit(), 3);
+	CHECK_EQ(reserve.arrived(1, now += 2000), 0);
+	CHECK_EQ(reserve.limit(), 2);
+	// What goes unused for long enough is left out, one at a time
+	CHECK_EQ(reserve.taking(1, now), 0);
+	CHECK_EQ(reserve.taking(2, now += 900), 0);
+	CHECK_EQ(reserve.taking(2, now += 200), 1);
+	CHECK_EQ(reserve.taking(2, now += 20), 0);
+	// Setting the same again changes nothing
+	reserve.set(2, 3, 1000);
+	CHECK_EQ(reserve.taking(2, now += 1100), 1);
+	CHECK_EQ(reserve.taking(0, now), 0);
+	reserve.set(1, 1, 1000);
+	CHECK_EQ(reserve.arrived(3, now), 2);
 }
 
 TEST(display_turn_leaves_other_displays_alone)

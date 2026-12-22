@@ -43,6 +43,8 @@ class StreamReport
 			std::string renderer;
 			double refresh_hz = 0;
 			bool vsync = true;
+			// "automatic", "quickest"...: how uneven arrival is evened out. Empty = it isn't.
+			std::string smoothness;
 		};
 
 		// One picture that made it to the display. Times on one steady clock, in nanoseconds.
@@ -84,6 +86,7 @@ class StreamReport
 				double typical = 0, p95 = 0, p99 = 0, worst = 0;
 			};
 			Spread gap;          // between one picture's arrival and the next
+			Spread shown_gap;    // between one picture shown and the next
 			Spread decode;       // decoding
 			Spread app_wait;     // decoded, waiting for the app to pick it up
 			Spread draw;         // putting it into the frame, with whatever else is drawn
@@ -174,7 +177,8 @@ class StreamReport
 		uint64_t last_sound_ns_ = 0;
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
-		Histogram gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;
+		uint64_t last_shown_ns_ = 0;
+		Histogram gap_, shown_gap_, decode_, app_wait_, draw_, display_wait_, in_app_, audio_queue_;
 		uint64_t arrived_ = 0, shown_ = 0, bytes_ = 0, missing_ = 0;
 		bool numbered_ = false; // missing_ is known
 		Reading last_reading_;

@@ -42,6 +42,8 @@ struct ManualHost
 	std::string mac_hex;
 };
 
+// How many pictures are kept back so that an uneven network doesn't show
+enum class Smoothness { Quickest = 0, Auto = 1, Smoothest = 2 };
 enum class AspectMode { Fit = 0, Zoom = 1, Stretch = 2 };
 // What to do during a stream whose connection stays bad
 enum class BadConnection { Nothing = 0, Suggest = 1, Lower = 2 };
@@ -210,6 +212,7 @@ struct Settings
 	bool direct_video = direct_video_default();
 	bool vsync = true;
 	bool fullscreen = false;
+	Smoothness smoothness = Smoothness::Auto;
 	AspectMode aspect = AspectMode::Fit;
 	bool show_stats = false;
 	int sharpen = 0; // percent, 0 = off

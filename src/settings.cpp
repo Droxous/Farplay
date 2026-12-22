@@ -777,6 +777,7 @@ std::string Settings::to_json() const
 		{"direct_video_choice", 2},
 		{"vsync", vsync},
 		{"fullscreen", fullscreen},
+		{"smoothness", (int)smoothness},
 		{"aspect", (int)aspect},
 		{"show_stats", show_stats},
 		{"sharpen", sharpen},
@@ -933,6 +934,7 @@ bool Settings::from_json(const std::string &text)
 		}
 		get(*it, "vsync", vsync);
 		get(*it, "fullscreen", fullscreen);
+		get_enum(*it, "smoothness", smoothness, 2);
 		get_enum(*it, "aspect", aspect, 2);
 		get(*it, "show_stats", show_stats);
 		get(*it, "sharpen", sharpen);

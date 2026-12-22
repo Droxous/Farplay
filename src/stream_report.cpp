@@ -109,7 +109,8 @@ void StreamReport::begin(const Setup &setup, uint64_t now_ns)
 	last_arrival_ns_ = 0;
 	rows_.clear();
 	notes_.clear();
-	gap_ = decode_ = app_wait_ = draw_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
+	last_shown_ns_ = 0;
+	gap_ = shown_gap_ = decode_ = app_wait_ = draw_ = display_wait_ = in_app_ = audio_queue_ = Histogram();
 	arrived_ = shown_ = bytes_ = missing_ = 0;
 	numbered_ = false;
 	last_reading_ = Reading();
@@ -193,6 +194,9 @@ void StreamReport::shown(const Picture &p)
 	// What is left of the time since the app took the picture, without the wait for the display
 	double draw = p.shown_ns > p.taken_ns ? (double)(p.shown_ns - p.taken_ns) / 1e6 - std::max(p.display_wait_ms, 0.0) : 0;
 	draw = std::max(draw, 0.0);
+	if(last_shown_ns_ && p.shown_ns > last_shown_ns_)
+		shown_gap_.add((double)(p.shown_ns - last_shown_ns_) / 1e6);
+	last_shown_ns_ = p.shown_ns;
 	decode_.add(p.decode_ms);
 	app_wait_.add(app_wait);
 	draw_.add(draw);
@@ -290,6 +294,7 @@ StreamReport::Summary StreamReport::summary_locked() const
 	s.decode_errors = last_reading_.decode_errors_total;
 	s.gap = gap_.spread();
 	s.decode = decode_.spread();
+	s.shown_gap = shown_gap_.spread();
 	s.app_wait = app_wait_.spread();
 	s.display_wait = display_wait_.spread();
 	s.in_app = in_app_.spread();
@@ -451,7 +456,11 @@ StreamReport::Summary StreamReport::summary_locked() const
 	else if(s.draw.worst > 6 * frame_ms)
 		s.findings.push_back(fmt("Now and then drawing a picture took long, %.0f ms at the worst. The second by second part shows when (draw_max).",
 			s.draw.worst));
-	if(s.app_wait.p95 > 0.5 * frame_ms && device_.vsync && s.display_wait.p95 > 0.5 * refresh_ms)
+	const bool reserve = !device_.smoothness.empty() && device_.smoothness != "quickest";
+	if(reserve && s.app_wait.p95 > 0.5 * frame_ms && s.app_wait.p95 < 5 * frame_ms)
+		s.findings.push_back(fmt("Pictures were kept back for %.0f ms typically, so that the movement stays even although they arrive unevenly. "
+			"Settings > Video > Smoothness decides how much of that there is.", s.app_wait.typical));
+	else if(s.app_wait.p95 > 0.5 * frame_ms && device_.vsync && s.display_wait.p95 > 0.5 * refresh_ms)
 		// The app wasn't busy, it was waiting itself
 		s.findings.push_back(fmt("Decoded pictures had to wait their turn, more than %.1f ms for one in twenty, while the picture before "
 			"them was being handed to the display. That comes with vertical sync.", s.app_wait.p95));
@@ -530,6 +539,8 @@ std::string StreamReport::text(size_t max_rows) const
 		out += fmt("Direct video: %s\n", device_.direct_video.c_str());
 	out += fmt("Display: %s, %.0f Hz, vertical sync %s\n", device_.renderer.empty() ? "unknown" : device_.renderer.c_str(),
 		device_.refresh_hz, device_.vsync ? "on" : "off");
+	if(!device_.smoothness.empty())
+		out += fmt("Smoothness: %s\n", device_.smoothness.c_str());
 	out += "Length: " + length_text(s.seconds) + "\n";
 
 	out += "\nWhat it says\n";
@@ -538,6 +549,7 @@ std::string StreamReport::text(size_t max_rows) const
 
 	out += "\nTimes in milliseconds: typical / 95 % are below / 99 % are below / worst\n";
 	out += spread_line("between pictures", s.gap);
+	out += spread_line("between those shown", s.shown_gap);
 	out += spread_line("decoding", s.decode);
 	out += spread_line("waiting for the app", s.app_wait);
 	out += spread_line("drawing", s.draw);

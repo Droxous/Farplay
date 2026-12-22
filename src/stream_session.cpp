@@ -905,6 +905,30 @@ void StreamSession::picture_presented(double display_wait_ms)
 	report_.shown(picture_);
 }
 
+void StreamSession::set_smoothness(Smoothness smoothness, bool on)
+{
+	const char *name = "";
+	if(!on || smoothness == Smoothness::Quickest)
+	{
+		decoder_.set_reserve(1, 1, 1000);
+		name = on ? "quickest" : "";
+	}
+	else if(smoothness == Smoothness::Auto)
+	{
+		decoder_.set_reserve(2, 3, 1000);
+		name = "automatic";
+	}
+	else
+	{
+		decoder_.set_reserve(4, 4, 5000);
+		name = "smoothest";
+	}
+	if(report_device_.smoothness == name)
+		return;
+	report_device_.smoothness = name;
+	report_.set_device(report_device_);
+}
+
 void StreamSession::set_display(const std::string &renderer, double refresh_hz, bool vsync)
 {
 	if(report_device_.renderer == renderer && report_device_.refresh_hz == refresh_hz && report_device_.vsync == vsync)

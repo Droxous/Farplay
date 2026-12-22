@@ -476,6 +476,28 @@ TEST(report_says_whether_direct_video_was_used)
 	CHECK(declined.text().find("\nDirect video: not used: the decoder") != std::string::npos);
 }
 
+TEST(report_tells_pictures_kept_back_from_a_busy_device)
+{
+	StreamReport report;
+	Scenario sc;
+	sc.app_wait_ms = 20;
+	run(report, sc);
+	StreamReport::Device device;
+	device.renderer = "direct3d11";
+	device.refresh_hz = 60;
+	device.smoothness = "automatic";
+	report.set_device(device);
+	StreamReport::Summary s = report.summary();
+	CHECK(!s.trouble);
+	CHECK(mentions(s, "kept back for 20 ms typically"));
+	CHECK(!mentions(s, "keeping this device busy"));
+	CHECK_NEAR(s.shown_gap.typical, 16.7, 0.5);
+	CHECK(report.text().find("Smoothness: automatic") != std::string::npos);
+	device.smoothness = "quickest";
+	report.set_device(device);
+	CHECK(mentions(report.summary(), "keeping this device busy"));
+}
+
 TEST(report_names_this_device)
 {
 	// Decoding needs 14 ms of the 16.7 there are, and pictures wait for the app

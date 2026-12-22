@@ -306,6 +306,11 @@ class App
 		DisplayTurn display_turn_;
 		// How long to leave the next picture with the decoder, in ms
 		double picture_wait_ms() const;
+		// Whether pictures can be kept in reserve: where the app shows one per refresh
+		bool keeps_reserve() const;
+	public:
+		static bool has_smoothness();
+	private:
 		Uint64 refresh_checked_ms_ = 0;
 		std::string settings_path_;
 		std::string screenshot_path_;

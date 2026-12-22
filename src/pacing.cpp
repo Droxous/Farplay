@@ -282,4 +282,61 @@ double DisplayTurn::wait_ms(double now_ms) const
 	return std::clamp(room_ms_ - now_ms, 0.0, period_ms_);
 }
 
+void PictureReserve::set(int least, int most, uint64_t calm_ms)
+{
+	least = std::max(least, 1);
+	most = std::max(most, least);
+	if(least == least_ && most == most_ && calm_ms == calm_ms_)
+		return;
+	*this = PictureReserve();
+	least_ = limit_ = least;
+	most_ = most;
+	calm_ms_ = calm_ms;
+}
+
+int PictureReserve::arrived(int waiting, uint64_t now_ms)
+{
+	if(now_ms - watch_since_ms_ > kWatchMs)
+	{
+		watch_since_ms_ = now_ms;
+		overflows_ = 0;
+	}
+	if(waiting >= limit_)
+		last_full_ms_ = now_ms;
+	if(waiting <= limit_)
+	{
+		// The room added earlier is no longer used
+		if(limit_ > least_ && now_ms - last_full_ms_ > kGiveBackMs)
+			limit_--;
+		return 0;
+	}
+	// Pictures that come at once are one hold-up, however many they are
+	if(!last_overflow_ms_ || now_ms - last_overflow_ms_ > 100)
+	{
+		if(++overflows_ >= kTooMany && limit_ < most_)
+		{
+			limit_++;
+			overflows_ = 0;
+			watch_since_ms_ = now_ms;
+		}
+	}
+	last_overflow_ms_ = now_ms;
+	return std::max(waiting - limit_, 0);
+}
+
+int PictureReserve::taking(int waiting, uint64_t now_ms)
+{
+	// Running low shows that the reserve is needed as it is
+	if(waiting <= 1 || !last_low_ms_)
+	{
+		if(waiting > 0)
+			last_low_ms_ = now_ms;
+		return 0;
+	}
+	if(now_ms - last_low_ms_ <= calm_ms_)
+		return 0;
+	last_low_ms_ = now_ms;
+	return 1;
+}
+
 } // namespace fp

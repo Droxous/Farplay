@@ -2308,6 +2308,7 @@ bool App::iterate()
 	if(session_ && !pending_session_delete_)
 	{
 		session_->set_input_blocked(!streaming_input());
+		session_->set_smoothness(settings.smoothness, keeps_reserve());
 		new_picture = session_->update(picture_wait_ms() <= 0);
 		// A picture that is left out is still a sign that pictures are flowing
 		if(session_->picture_arrived())
@@ -2595,14 +2596,33 @@ void App::render()
 	display_turn_.handed_over(before, after);
 }
 
+bool App::has_smoothness()
+{
+#if defined(_WIN32) || defined(SDL_PLATFORM_IOS)
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool App::keeps_reserve() const
+{
+#if defined(SDL_PLATFORM_IOS)
+	// The system calls the app once per refresh
+	return true;
+#elif defined(_WIN32)
+	// SDL sets Direct3D 11 up so that one picture waits for its turn
+	const char *name = settings.vsync && renderer_ ? SDL_GetRendererName(renderer_) : nullptr;
+	return name && SDL_strcmp(name, "direct3d11") == 0;
+#else
+	return false;
+#endif
+}
+
 double App::picture_wait_ms() const
 {
 #if defined(_WIN32)
-	// SDL sets Direct3D 11 up so that one picture waits for its turn
-	if(!settings.vsync || !session_ || screen_ != Screen::Stream || background_)
-		return 0;
-	const char *name = SDL_GetRendererName(renderer_);
-	if(!name || SDL_strcmp(name, "direct3d11") != 0)
+	if(!session_ || screen_ != Screen::Stream || background_ || !keeps_reserve())
 		return 0;
 	return display_turn_.wait_ms((double)SDL_GetTicksNS() / 1e6);
 #else
@@ -2627,6 +2647,9 @@ void App::pace_picture(Uint64 now)
 		display_turn_.set_refresh_rate(hz);
 		report_display();
 	}
+	// Pictures that wait in reserve do so on purpose, and the reserve sees to it itself
+	if(keeps_reserve() && settings.smoothness != Smoothness::Quickest)
+		return;
 	frame_pacer_.shown(session_->picture_held_ms(), session_->picture_work_ms(), last_present_wait_ms_, now);
 	if(frame_pacer_.take_skip())
 	{

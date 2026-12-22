@@ -135,6 +135,8 @@ class StreamSession
 		// the newest one stays with the decoder.
 		bool update(bool take_picture = true);
 		// Leaves the next picture out, once. See FramePacer.
+		// How uneven arrival is evened out; on = false: only ever the newest picture
+		void set_smoothness(Smoothness smoothness, bool on);
 		void skip_next_picture() { skip_next_picture_ = true; }
 		// Whether the last update() found a picture, shown or left out
 		bool picture_arrived() const { return picture_arrived_; }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "pacing.h"
+
 #include <chiaki/common.h>
 
 #include <atomic>
@@ -112,7 +114,13 @@ class VideoDecoder
 		// Decodes right here. arrival_ns: when the data arrived, 0 = now.
 		bool push_sample(uint8_t *buf, size_t buf_size, uint64_t arrival_ns = 0);
 
-		// Newest undisplayed picture or nullptr. The caller frees it with av_frame_free.
+		// How many pictures may wait to be shown, see PictureReserve. Only the newest one
+		// unless this is called.
+		void set_reserve(int least, int most, uint64_t calm_ms);
+		// The most that can be asked for; the decoder has to have that many pictures to spare
+		static constexpr int kReserveMost = 4;
+
+		// The next undisplayed picture or nullptr. The caller frees it with av_frame_free.
 		AVFrame *take_frame(Timing *timing = nullptr);
 		// Also ask the decoder for finished pictures whenever one is collected. Set by
 		// itself for decoders that need it.
@@ -191,9 +199,10 @@ class VideoDecoder
 		std::mutex info_mutex_; // statistics and what is reported about the decoder
 		Stats stats_;
 
-		std::mutex frame_mutex_; // the picture waiting to be shown
-		AVFrame *pending_ = nullptr;
-		Timing pending_timing_;
+		std::mutex frame_mutex_; // the pictures waiting to be shown, oldest first
+		std::deque<std::pair<AVFrame *, Timing>> pending_;
+		PictureReserve reserve_;
+		void drop_pending(int count); // with frame_mutex_ held
 
 		// The decoding thread and the samples waiting for it
 		struct Sample

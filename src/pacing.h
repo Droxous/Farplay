@@ -156,4 +156,38 @@ class DisplayTurn
 		int always_waits_ = 0;
 };
 
+// Decides how many decoded pictures may wait to be shown.
+//
+// A network that holds everything up for a moment delivers two or three pictures at once
+// afterwards. Showing only the newest of them keeps the delay as short as it can be, but the
+// picture hops each time. With a picture or two in reserve they are shown one after another,
+// and the next hold-up is bridged with them. That costs a refresh of delay for each, so a
+// reserve that wasn't needed for a while is given up again.
+class PictureReserve
+{
+	public:
+		// least/most: how many pictures may wait, counting the one that is shown next. It
+		// starts with the least and goes up while pictures keep being lost to it.
+		// calm_ms: how long the reserve must go unused before one is left out of it.
+		void set(int least, int most, uint64_t calm_ms);
+		int limit() const { return limit_; }
+		int most() const { return most_; }
+
+		// A picture was added; waiting counts it. Returns how many of the oldest to let go.
+		int arrived(int waiting, uint64_t now_ms);
+		// A picture is about to be taken. Returns how many of the oldest to leave out first.
+		int taking(int waiting, uint64_t now_ms);
+
+		static constexpr uint64_t kWatchMs = 10000; // over this long...
+		static constexpr int kTooMany = 5;          // ...this many overflows ask for more room
+		static constexpr uint64_t kGiveBackMs = 30000;
+
+	private:
+		int least_ = 1, most_ = 1, limit_ = 1;
+		uint64_t calm_ms_ = 1000;
+		uint64_t last_low_ms_ = 0; // when the last one waiting was taken
+		uint64_t watch_since_ms_ = 0, last_overflow_ms_ = 0, last_full_ms_ = 0;
+		int overflows_ = 0;
+};
+
 } // namespace fp

@@ -106,8 +106,22 @@ void VideoDecoder::shutdown()
 		direct_output_ = true;
 	}
 	std::lock_guard<std::mutex> lock(frame_mutex_);
-	if(pending_)
-		av_frame_free(&pending_);
+	drop_pending((int)pending_.size());
+}
+
+void VideoDecoder::drop_pending(int count)
+{
+	for(; count > 0 && !pending_.empty(); count--)
+	{
+		av_frame_free(&pending_.front().first);
+		pending_.pop_front();
+	}
+}
+
+void VideoDecoder::set_reserve(int least, int most, uint64_t calm_ms)
+{
+	std::lock_guard<std::mutex> lock(frame_mutex_);
+	reserve_.set(std::min(least, kReserveMost), std::min(most, kReserveMost), calm_ms);
 }
 
 void VideoDecoder::start_thread()
@@ -257,9 +271,9 @@ bool VideoDecoder::open_with_hw_type(const AVCodec *codec, AVHWDeviceType type, 
 	ctx->flags2 |= AV_CODEC_FLAG2_FAST;
 	ctx->thread_count = 1;
 	// Pictures that stay on the graphics card are held on to for longer: one waiting to
-	// be shown, the one on screen, one being handed over
+	// be shown and those in reserve, the one on screen, one being handed over
 	if(shared)
-		ctx->extra_hw_frames = 4;
+		ctx->extra_hw_frames = 3 + kReserveMost;
 	ctx->width = config_.width;
 	ctx->height = config_.height;
 	ctx->framerate = AVRational{config_.fps, 1};
@@ -807,21 +821,17 @@ bool VideoDecoder::collect_locked(uint64_t start_ns)
 
 void VideoDecoder::deliver(AVFrame *frame, const Timing &timing)
 {
-	bool replaced = false;
+	int replaced = 0;
 	{
 		std::lock_guard<std::mutex> lock(frame_mutex_);
-		if(pending_)
-		{
-			av_frame_free(&pending_);
-			replaced = true;
-		}
-		pending_ = frame;
-		pending_timing_ = timing;
+		pending_.emplace_back(frame, timing);
+		replaced = reserve_.arrived((int)pending_.size(), SDL_GetTicks());
+		drop_pending(replaced);
 	}
 	if(replaced)
 	{
 		std::lock_guard<std::mutex> info(info_mutex_);
-		stats_.frames_dropped++;
+		stats_.frames_dropped += (uint64_t)replaced;
 	}
 	if(frame_cb_)
 		frame_cb_();
@@ -838,11 +848,25 @@ AVFrame *VideoDecoder::take_frame(Timing *timing)
 		if(lock.owns_lock() && ctx_)
 			collect_locked(0);
 	}
-	std::lock_guard<std::mutex> lock(frame_mutex_);
-	AVFrame *frame = pending_;
-	pending_ = nullptr;
-	if(frame && timing)
-		*timing = pending_timing_;
+	AVFrame *frame = nullptr;
+	int left_out = 0;
+	{
+		std::lock_guard<std::mutex> lock(frame_mutex_);
+		left_out = reserve_.taking((int)pending_.size(), SDL_GetTicks());
+		drop_pending(left_out);
+		if(!pending_.empty())
+		{
+			frame = pending_.front().first;
+			if(timing)
+				*timing = pending_.front().second;
+			pending_.pop_front();
+		}
+	}
+	if(left_out)
+	{
+		std::lock_guard<std::mutex> info(info_mutex_);
+		stats_.frames_dropped += (uint64_t)left_out;
+	}
 	return frame;
 }
 
