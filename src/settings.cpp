@@ -786,6 +786,7 @@ std::string Settings::to_json() const
 		{"aspect", (int)aspect},
 		{"show_stats", show_stats},
 		{"sharpen", sharpen},
+		{"glow", glow},
 		{"upscale", upscale},
 		{"hdr_output", hdr_output},
 		{"auto_quality", auto_quality},
@@ -797,6 +798,7 @@ std::string Settings::to_json() const
 	};
 	j["audio"] = {
 		{"volume", volume},
+		{"night_sound", night_sound},
 		{"start_mic_unmuted", start_mic_unmuted},
 		{"mic_noise_reduction", mic_noise_reduction},
 		{"fast_input", fast_input},
@@ -948,6 +950,8 @@ bool Settings::from_json(const std::string &text)
 		get_enum(*it, "aspect", aspect, 2);
 		get(*it, "show_stats", show_stats);
 		get(*it, "sharpen", sharpen);
+		get(*it, "glow", glow);
+		glow = std::clamp(glow, 0, 100);
 		get(*it, "upscale", upscale);
 		sharpen = std::clamp(sharpen, 0, 100);
 		get(*it, "hdr_output", hdr_output);
@@ -968,6 +972,7 @@ bool Settings::from_json(const std::string &text)
 	if(auto it = j.find("audio"); it != j.end() && it->is_object())
 	{
 		get(*it, "volume", volume);
+		get(*it, "night_sound", night_sound);
 		volume = std::clamp(volume, 0, 200);
 		get(*it, "start_mic_unmuted", start_mic_unmuted);
 		get(*it, "mic_noise_reduction", mic_noise_reduction);

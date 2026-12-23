@@ -77,14 +77,22 @@ bool load_newest_report(const std::string &folder, std::string &text, std::strin
 	std::vector<std::string> names = report_names(folder);
 	if(names.empty())
 		return false;
-	std::string file = folder + names.back();
+	if(!load_report(folder, names.back(), text))
+		return false;
+	path = folder + names.back();
+	return true;
+}
+
+bool load_report(const std::string &folder, const std::string &file, std::string &text)
+{
+	if(folder.empty() || file.empty())
+		return false;
 	size_t size = 0;
-	void *data = SDL_LoadFile(file.c_str(), &size);
+	void *data = SDL_LoadFile((folder + file).c_str(), &size);
 	if(!data)
 		return false;
 	text.assign((const char *)data, size);
 	SDL_free(data);
-	path = file;
 	return !text.empty();
 }
 

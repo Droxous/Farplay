@@ -175,7 +175,19 @@ void AudioOutput::push(const int16_t *samples, size_t frames)
 	}
 	if(step.ratio != ratio_ && SDL_SetAudioStreamFrequencyRatio(stream_, step.ratio))
 		ratio_ = step.ratio;
+	if(night_.busy())
+	{
+		evened_.assign(samples, samples + frames * (size_t)channels_);
+		night_.process(evened_.data(), frames, channels_, rate_);
+		samples = evened_.data();
+	}
 	SDL_PutAudioStreamData(stream_, samples, (int)(frames * (size_t)channels_ * sizeof(int16_t)));
+}
+
+void AudioOutput::set_night(bool on)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	night_.set_on(on);
 }
 
 void AudioOutput::set_volume(float gain)

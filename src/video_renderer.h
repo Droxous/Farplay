@@ -2,6 +2,7 @@
 #pragma once
 
 #include "enhance.h"
+#include "glow.h"
 #include "settings.h"
 
 #include <SDL3/SDL.h>
@@ -46,6 +47,8 @@ class VideoRenderer
 		// The last uploaded picture in memory, read back from the renderer. For pictures that
 		// can't be had any other way. nullptr if that fails; the caller frees it.
 		AVFrame *read_back();
+		// To be called before the window is cleared for the next frame, with what draw() will get
+		void prepare(const SDL_FRect &area, AspectMode mode);
 		// Draws the last uploaded picture into the given area of the window
 		void draw(const SDL_FRect &area, AspectMode mode);
 		void reset();
@@ -56,6 +59,9 @@ class VideoRenderer
 		void set_sharpen(int strength) { enhance_.sharpen = strength; }
 		// Edges stay thin and smooth when the picture is enlarged. Only on the graphics card.
 		void set_upscale(bool on) { enhance_.upscale = on; }
+		// Soft light where the picture leaves bars, 0 (off) to 100
+		void set_glow(int strength) { glow_strength_ = strength; }
+		PictureGlow &glow() { return glow_; }
 		// Whether sharpening leaves the picture where it is, on the graphics card. If not, it
 		// needs the picture in memory, and why_not_on_card() says what stands in the way.
 		bool sharpens_on_card() { return enhancer_.available(); }
@@ -100,6 +106,8 @@ class VideoRenderer
 		std::vector<uint8_t> scratch_;
 		PictureEnhancer enhancer_;
 		PictureEnhancer::Options enhance_;
+		PictureGlow glow_;
+		int glow_strength_ = 0;
 		bool fresh_ = false; // something was uploaded since the last draw
 		std::vector<uint8_t> sharp_;
 		SwsContext *sws_ = nullptr;

@@ -109,6 +109,8 @@ void StreamReport::begin(const Setup &setup, uint64_t now_ns)
 	last_arrival_ns_ = 0;
 	rows_.clear();
 	notes_.clear();
+	moments_.assign(256, Moment());
+	newest_moment_ = now_ns / kMomentNs;
 	last_shown_ns_ = 0;
 	router_ = Histogram();
 	router_asked_ = 0;
@@ -145,6 +147,50 @@ StreamReport::Row &StreamReport::row_at(uint64_t now_ns)
 	return rows_[index];
 }
 
+void StreamReport::remember_moment(uint64_t now_ns, float gap_ms, int missing)
+{
+	const uint64_t index = now_ns / kMomentNs, size = moments_.size();
+	if(!size || index + size <= newest_moment_)
+		return;
+	for(uint64_t i = std::max(newest_moment_ + 1, index >= size ? index - size + 1 : 0); i <= index; i++)
+		moments_[i % size] = Moment{0, 0};
+	newest_moment_ = std::max(newest_moment_, index);
+	// A long wait belongs to all the moments it went on for
+	const uint64_t first = std::max(last_arrival_ns_ ? last_arrival_ns_ / kMomentNs + 1 : index, index >= size ? index - size + 1 : 0);
+	for(uint64_t i = std::min(first, index); i <= index; i++)
+		moments_[i % size].gap_ms = std::max(moments_[i % size].gap_ms, gap_ms);
+	if(missing > 0)
+		moments_[index % size].missing += (uint32_t)missing;
+}
+
+std::vector<StreamReport::Moment> StreamReport::recent(size_t count, uint64_t now_ns) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	std::vector<Moment> out(std::min(count, moments_.size()));
+	const uint64_t newest = now_ns / kMomentNs, began = begin_ns_ / kMomentNs, size = moments_.size();
+	const float waiting = last_arrival_ns_ && now_ns > last_arrival_ns_ ? (float)((double)(now_ns - last_arrival_ns_) / 1e6) : 0;
+	for(size_t i = 0; i < out.size(); i++)
+	{
+		const uint64_t back = out.size() - 1 - i;
+		if(!started_ || newest < back || newest - back < began)
+			continue;
+		const uint64_t index = newest - back;
+		if(index <= newest_moment_ && index + size > newest_moment_)
+			out[i] = moments_[index % size];
+		out[i].gap_ms = std::max(out[i].gap_ms, 0.0f);
+		// Still waiting for the next one
+		if(last_arrival_ns_ && index > last_arrival_ns_ / kMomentNs)
+			out[i].gap_ms = std::max(out[i].gap_ms, waiting);
+	}
+	return out;
+}
+
+StreamReport::Setup StreamReport::setup() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return setup_;
+}
+
 void StreamReport::arrived(uint64_t now_ns, size_t bytes, int missing)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -161,7 +207,9 @@ void StreamReport::arrived(uint64_t now_ns, size_t bytes, int missing)
 		missing_ += (uint64_t)missing;
 		row.missing += (uint32_t)missing;
 	}
-	if(last_arrival_ns_ && now_ns >= last_arrival_ns_)
+	const bool follows = last_arrival_ns_ && now_ns >= last_arrival_ns_;
+	remember_moment(now_ns, follows ? (float)((double)(now_ns - last_arrival_ns_) / 1e6) : 0.0f, missing);
+	if(follows)
 	{
 		double gap = (double)(now_ns - last_arrival_ns_) / 1e6;
 		gap_.add(gap);

@@ -268,6 +268,7 @@ add_library(farplay_core STATIC
 	src/video_renderer.cpp
 	src/sharpen.cpp
 	src/enhance.cpp
+	src/glow.cpp
 	src/input_assist.cpp
 	src/mkv_writer.cpp
 	src/recorder.cpp
@@ -275,12 +276,14 @@ add_library(farplay_core STATIC
 	src/screenshot.cpp
 	src/audio.cpp
 	src/noise_reducer.cpp
+	src/night_sound.cpp
 	src/pacing.cpp
 	src/link_probe.cpp
 	src/direct_video.cpp
 	src/direct_video_android.cpp
 	src/direct_video_linux.cpp
 	src/report_files.cpp
+	src/stream_history.cpp
 	src/stream_report.cpp
 	src/stream_tuning.cpp
 	src/gamepads.cpp
@@ -291,6 +294,7 @@ add_library(farplay_core STATIC
 	src/ui_theme.cpp
 	src/ui_widgets.cpp
 	src/ui_home.cpp
+	src/ui_history.cpp
 	src/ui_dialogs.cpp
 	src/ui_settings.cpp
 	src/ui_stream.cpp

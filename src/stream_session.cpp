@@ -141,6 +141,7 @@ void StreamSession::apply_settings()
 {
 	audio_.set_device(settings_.audio_out_device);
 	audio_.set_volume((float)settings_.volume / 100.0f);
+	audio_.set_night(settings_.night_sound);
 	keyboard_.set_key_map(settings_.key_map);
 	keyboard_.set_mouse_mode(settings_.mouse_mode);
 	keyboard_.set_mouse_sensitivity(settings_.mouse_sensitivity);
@@ -1262,6 +1263,7 @@ void StreamSession::audio_settings_cb(uint32_t channels, uint32_t rate, void *us
 		{
 			self->audio_.open(self->settings_.audio_out_device, (int)channels, (int)rate);
 			self->audio_.set_volume((float)self->settings_.volume / 100.0f);
+			self->audio_.set_night(self->settings_.night_sound);
 		}
 		bool first = !self->audio_ready_;
 		self->audio_ready_ = true;

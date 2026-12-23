@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+#include "night_sound.h"
 #include "pacing.h"
 
 #include <SDL3/SDL.h>
@@ -33,6 +34,8 @@ class AudioOutput
 		void devices_changed();
 		void push(const int16_t *samples, size_t frames);
 		void set_volume(float gain);
+		// Quiet sounds louder, loud ones softer
+		void set_night(bool on);
 		// How much sound is waiting to be played
 		int queued_ms();
 		// Times the sound ran dry, over all devices that were in use
@@ -58,6 +61,8 @@ class AudioOutput
 		uint64_t earlier_underruns_ = 0, earlier_clears_ = 0; // with the devices before this one
 		float ratio_ = 1.0f;
 		std::vector<int16_t> silence_;
+		NightSound night_;
+		std::vector<int16_t> evened_;
 		std::mutex mutex_;
 };
 

@@ -569,6 +569,9 @@ bool App::init(int argc, char **argv)
 	video_ = std::make_unique<VideoRenderer>(renderer_);
 	video_->set_sharpen(settings.sharpen);
 	video_->set_upscale(settings.upscale);
+	video_->set_glow(settings.glow);
+	if(!demo_mode_.empty())
+		video_->glow().allow_software();
 
 	std::weak_ptr<bool> alive = alive_;
 	discovery_ = std::make_unique<Discovery>([this, alive] {
@@ -699,6 +702,7 @@ void App::apply_settings()
 	{
 		video_->set_sharpen(settings.sharpen);
 		video_->set_upscale(settings.upscale);
+		video_->set_glow(settings.glow);
 	}
 	if(session_)
 		session_->apply_settings();
@@ -1442,6 +1446,7 @@ void App::keep_stream_report()
 		if(report_path_.empty())
 			LOGW("The stream report couldn't be saved");
 	}
+	remember_stream(report, summary);
 	if(summary.trouble)
 		toast("This stream had hiccups. Settings > General > Last stream says where.");
 }
@@ -2575,6 +2580,11 @@ void App::render()
 
 	// The picture also lies behind the on-screen controls while they are being arranged
 	bool stream = screen_ == Screen::Stream || (screen_ == Screen::TouchEditor && session_);
+	int out_w = 0, out_h = 0;
+	SDL_GetCurrentRenderOutputSize(renderer_, &out_w, &out_h);
+	const SDL_FRect area{0, 0, (float)out_w, (float)out_h};
+	if(stream && video_)
+		video_->prepare(area, settings.aspect);
 	if(stream)
 		SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
 	else
@@ -2583,9 +2593,6 @@ void App::render()
 
 	if(stream && video_ && video_->has_frame())
 	{
-		int out_w = 0, out_h = 0;
-		SDL_GetCurrentRenderOutputSize(renderer_, &out_w, &out_h);
-		SDL_FRect area{0, 0, (float)out_w, (float)out_h};
 		video_->draw(area, settings.aspect);
 		if(session_)
 		{
@@ -3398,6 +3405,31 @@ void App::setup_demo()
 		report.end(20ull * 60 * 1000 * ms);
 		report_text_ = report.text();
 		open_stream_report();
+	}
+	else if(demo_mode_ == "history")
+	{
+		history_loaded_ = true;
+		const struct { const char *when; bool home; const char *link; int minutes; double mbit, smooth, lost, delay, ping; } streams[] = {
+			{"2026-03-08 21:10", false, "Wi-Fi", 14, 7.6, 0.58, 0.0021, 22, 31}, {"2026-03-09 20:41", false, "Wi-Fi", 35, 7.9, 0.66, 0.0008, 27, 29},
+			{"2026-03-12 19:05", true, "Wi-Fi", 92, 14.2, 0.94, 0.0002, 11, 4}, {"2026-03-13 22:20", false, "Wi-Fi", 48, 8.0, 0.71, 0.0, 34, 28},
+			{"2026-03-14 20:15", true, "cable", 126, 14.8, 0.99, 0.0, 8, 2}, {"2026-03-15 18:30", false, "cable", 21, 9.8, 0.91, 0.0, 28, 26}};
+		for(const auto &s : streams)
+		{
+			StreamRecord r;
+			r.when = s.when;
+			r.home = s.home;
+			r.link = s.link;
+			r.seconds = s.minutes * 60;
+			r.height = s.home ? 1080 : 720;
+			r.fps = 60;
+			r.mbit = s.mbit;
+			r.smooth = s.smooth;
+			r.lost = s.lost;
+			r.delay_ms = s.delay;
+			r.ping_ms = s.ping;
+			history_.add(r);
+		}
+		open_history();
 	}
 	else if(demo_mode_ == "controller-only" || demo_mode_ == "controller-only-touch")
 	{

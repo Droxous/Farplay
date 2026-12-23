@@ -143,6 +143,16 @@ class StreamReport
 
 		bool started() const;
 		Summary summary() const;
+		// The last moments of a running stream, the newest last, a quarter of a second each: the
+		// longest time without a new picture in them, and pictures that never got here.
+		struct Moment
+		{
+			float gap_ms = -1; // -1 = before the stream
+			uint32_t missing = 0;
+		};
+		static constexpr uint64_t kMomentNs = 250000000ull;
+		std::vector<Moment> recent(size_t count, uint64_t now_ns) const;
+		Setup setup() const;
 		// The whole report. max_rows: how many of the per-second lines to include, the
 		// latest ones; 0 = all of them.
 		std::string text(size_t max_rows = 0) const;
@@ -176,6 +186,7 @@ class StreamReport
 		};
 
 		Row &row_at(uint64_t now_ns);
+		void remember_moment(uint64_t now_ns, float gap_ms, int missing);
 		Summary summary_locked() const;
 
 		mutable std::mutex mutex_;
@@ -189,6 +200,8 @@ class StreamReport
 		uint64_t last_sound_ns_ = 0;
 		std::vector<Row> rows_;
 		std::vector<std::pair<size_t, std::string>> notes_;
+		std::vector<Moment> moments_; // a ring, by time
+		uint64_t newest_moment_ = 0;
 		uint64_t last_shown_ns_ = 0;
 		Histogram router_;
 		uint64_t router_asked_ = 0;

@@ -141,7 +141,13 @@ void App::draw_dialogs()
 			draw_licences_dialog();
 			break;
 		case Dialog::StreamReport:
-			draw_stream_report_dialog();
+			draw_stream_report_dialog(report_lines_, report_text_, report_path_);
+			break;
+		case Dialog::PastReport:
+			draw_stream_report_dialog(past_report_lines_, past_report_text_, past_report_path_);
+			break;
+		case Dialog::History:
+			draw_history_dialog();
 			break;
 		case Dialog::CrashReport:
 			draw_crash_report_dialog();
@@ -806,24 +812,25 @@ void App::draw_log_dialog()
 	end_dialog(Dialog::Log);
 }
 
-void App::draw_stream_report_dialog()
+void App::draw_stream_report_dialog(const std::vector<std::string> &report_lines, const std::string &report_text, const std::string &report_path)
 {
-	if(!begin_dialog("Last stream", 980))
+	const bool past = dialog_ == Dialog::PastReport;
+	if(!begin_dialog(past ? ("Stream of " + past_report_when_ + "###past").c_str() : "Last stream", 980))
 		return;
 	float height = std::min(dp(440), ImGui::GetMainViewport()->WorkSize.y - dp(220));
 	ImGui::PushStyleColor(ImGuiCol_ChildBg, col::bg);
 	ImGui::BeginChild("lines", ImVec2(-FLT_MIN, std::max(height, dp(120))), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
 	// The first part is sentences, to be read; the rest is a table
-	size_t table = report_lines_.size();
-	for(size_t i = 0; i < report_lines_.size(); i++)
-		if(report_lines_[i].rfind("Times in milliseconds", 0) == 0)
+	size_t table = report_lines.size();
+	for(size_t i = 0; i < report_lines.size(); i++)
+		if(report_lines[i].rfind("Times in milliseconds", 0) == 0)
 		{
 			table = i;
 			break;
 		}
 	for(size_t i = 1; i < table; i++) // the first line repeats the dialog's title
 	{
-		const std::string &line = report_lines_[i];
+		const std::string &line = report_lines[i];
 		if(line.empty())
 			ImGui::Dummy(ImVec2(0, dp(4)));
 		else if(line.rfind("- ", 0) == 0)
@@ -839,30 +846,35 @@ void App::draw_stream_report_dialog()
 	}
 	ImGui::PushFont(font_mono_, ImGui::GetStyle().FontSizeBase * 0.8f);
 	ImGuiListClipper clipper;
-	clipper.Begin((int)(report_lines_.size() - table));
+	clipper.Begin((int)(report_lines.size() - table));
 	while(clipper.Step())
 		for(int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
-			ImGui::TextUnformatted(report_lines_[table + (size_t)i].c_str());
+			ImGui::TextUnformatted(report_lines[table + (size_t)i].c_str());
 	ImGui::PopFont();
 	touch_scroll();
 	ImGui::EndChild();
 	ImGui::PopStyleColor();
-	if(!report_path_.empty())
+	if(!report_path.empty())
 	{
 		ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.86f);
-		text_dim_wrapped(("Saved as " + report_path_).c_str());
+		text_dim_wrapped(("Saved as " + report_path).c_str());
 		ImGui::PopFont();
 	}
-	int pressed = dialog_buttons("Close", "Copy to clipboard");
+	int pressed = dialog_buttons(past ? "Back" : "Close", "Copy to clipboard");
 	if(pressed == 2)
 	{
 		// The whole of a long stream is in the file; this is the part worth passing on
-		SDL_SetClipboardText(shorten_report(report_text_, 300).c_str());
+		SDL_SetClipboardText(shorten_report(report_text, 300).c_str());
 		toast("Report copied");
 	}
 	else if(pressed == 1 || dialog_cancel_pressed())
-		close_dialog();
-	end_dialog(Dialog::StreamReport);
+	{
+		if(past)
+			open_history();
+		else
+			close_dialog();
+	}
+	end_dialog(past ? Dialog::PastReport : Dialog::StreamReport);
 }
 
 void App::draw_crash_report_dialog()

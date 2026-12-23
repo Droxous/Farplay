@@ -15,6 +15,9 @@ std::string save_report(const std::string &folder, const std::string &text, int 
 // The newest report in the folder. False if there is none.
 bool load_newest_report(const std::string &folder, std::string &text, std::string &path);
 
+// The report of this name in the folder. False if it is gone.
+bool load_report(const std::string &folder, const std::string &file, std::string &text);
+
 // A report cut down for passing on: everything up to the second by second part, and of
 // that part only the last `rows` lines.
 std::string shorten_report(const std::string &text, size_t rows);

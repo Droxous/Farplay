@@ -3,6 +3,7 @@ add_executable(farplay_tests
 	test_core.cpp
 	test_crash.cpp
 	test_enhance.cpp
+	test_extras.cpp
 	test_features.cpp
 	test_links.cpp
 	test_recording.cpp

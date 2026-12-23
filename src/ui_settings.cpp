@@ -272,7 +272,9 @@ void App::draw_settings()
 					changed |= toggle_row("Full screen while streaming", "F11 switches at any time.", &settings.fullscreen);
 				row("Picture size", "Fit shows everything; Zoom fills the screen and crops; Stretch fills it and distorts.");
 				changed |= choice<AspectMode>("##aspect", settings.aspect, {{AspectMode::Fit, "Fit"}, {AspectMode::Zoom, "Zoom"}, {AspectMode::Stretch, "Stretch"}});
-				changed |= toggle_row("Show statistics", "Bitrate, frame rate and losses in a corner of the stream.", &settings.show_stats);
+				row("Glow around the picture", "Soft light from the picture where it doesn't fill the screen, instead of black bars.");
+				changed |= ImGui::SliderInt("##glow", &settings.glow, 0, 100, settings.glow == 0 ? "Off" : "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				changed |= toggle_row("Show statistics", "Bitrate, frame rate and losses in a corner of the stream, and how evenly the last minute arrived.", &settings.show_stats);
 				const bool on_card = demo_mode_ == "settings-direct" || (video_ && video_->sharpens_on_card());
 				row("Sharpening", on_card ? "Makes a soft picture crisper, most visibly below 1080p. Done on the graphics card."
 					: "Makes a soft picture crisper, most visibly below 1080p. Uses some processor time for every picture.");
@@ -341,6 +343,7 @@ void App::draw_settings()
 			{
 				row("Volume");
 				changed |= ImGui::SliderInt("##volume", &settings.volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+				changed |= toggle_row("Night mode", "Makes voices and quiet sounds louder and explosions softer, for playing late or with the volume down.", &settings.night_sound);
 				row("Output device", "If it is unplugged, the sound moves to the system's default until it is back.");
 				changed |= device_combo("##out", settings.audio_out_device, audio_playback_device_names());
 				row("Microphone", "Applies the next time the microphone is turned on.");
@@ -614,6 +617,9 @@ void App::draw_settings()
 				row("Last stream", "Where the time went, and what stood out.");
 				if(ui::button("Show report", ImVec2(-FLT_MIN, 0)))
 					open_stream_report();
+				row("Past streams", "How smooth each one was, at home and away, to compare: with a cable and without, say.");
+				if(ui::button("Show the list", ImVec2(-FLT_MIN, 0)))
+					open_history();
 				row("Last crash", "If Farplay ever stopped by itself: what happened, to pass on. Kept on this device only.");
 				if(ui::button("Show crash report", ImVec2(-FLT_MIN, 0)))
 					open_crash_report(false);

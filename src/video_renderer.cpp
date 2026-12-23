@@ -35,7 +35,7 @@ SDL_Colorspace frame_colorspace(const AVFrame *frame)
 
 } // namespace
 
-VideoRenderer::VideoRenderer(SDL_Renderer *renderer) : renderer_(renderer), enhancer_(renderer)
+VideoRenderer::VideoRenderer(SDL_Renderer *renderer) : renderer_(renderer), enhancer_(renderer), glow_(renderer)
 {
 	const SDL_PixelFormat *formats = (const SDL_PixelFormat *)SDL_GetPointerProperty(
 		SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, nullptr);
@@ -57,6 +57,7 @@ VideoRenderer::~VideoRenderer()
 
 void VideoRenderer::reset()
 {
+	glow_.reset();
 	drop_texture();
 	for(AVFrame *&frame : kept_)
 		av_frame_free(&frame);
@@ -435,6 +436,16 @@ void VideoRenderer::layout(int video_w, int video_h, const SDL_FRect &area, Aspe
 	}
 }
 
+void VideoRenderer::prepare(const SDL_FRect &area, AspectMode mode)
+{
+	SDL_FRect src, at, bars[2];
+	if(!has_frame() || glow_strength_ <= 0)
+		return;
+	layout(width_, height_, area, mode, src, at);
+	if((fresh_ || glow_.empty()) && PictureGlow::bars(at, area, bars) > 0)
+		glow_.prepare(texture_, src);
+}
+
 void VideoRenderer::draw(const SDL_FRect &area, AspectMode mode)
 {
 	if(!has_frame())
@@ -448,6 +459,7 @@ void VideoRenderer::draw(const SDL_FRect &area, AspectMode mode)
 		src.h = std::min(src.h, (float)height_ - 0.5f - src.y);
 	const bool fresh = fresh_;
 	fresh_ = false;
+	glow_.draw(dest_, area, glow_strength_);
 	if((enhance_.sharpen > 0 || enhance_.upscale) && enhancer_.draw(texture_, src, dest_, enhance_, fresh))
 		return;
 	SDL_RenderTexture(renderer_, texture_, &src, &dest_);

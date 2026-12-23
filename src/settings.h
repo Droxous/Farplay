@@ -221,6 +221,7 @@ struct Settings
 	Smoothness smoothness_remote = Smoothness::Auto;
 	AspectMode aspect = AspectMode::Fit;
 	bool show_stats = false;
+	int glow = 50; // soft light where the picture leaves bars, percent
 	int sharpen = 0; // percent, 0 = off
 	// Enlarges the picture with care for edges (Windows, on the graphics card)
 	bool upscale = false;
@@ -243,6 +244,7 @@ struct Settings
 
 	// --- Audio ---
 	int volume = 100; // percent
+	bool night_sound = false; // quiet sounds louder, loud ones softer
 	bool start_mic_unmuted = false;
 	bool mic_noise_reduction = true;
 	std::string audio_out_device; // "" = system default

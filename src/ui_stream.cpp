@@ -233,6 +233,9 @@ void App::draw_stats_overlay()
 	ImVec2 ts = ImGui::CalcTextSize(text);
 	ImVec2 pos(safe_min_.x + dp(12), safe_min_.y + dp(12));
 	ImVec2 pad(dp(10), dp(8));
+	// The numbers say how it is right now, the graph below them how the last minute was
+	const float graph_h = dp(40), graph_room = dp(8) + graph_h + dp(3) + ImGui::GetTextLineHeight();
+	ts.x = std::max(ts.x, (float)(int)dp(1) * 240);
 	const TouchControls *touch = session_ ? &session_->touch() : demo_touch_.get();
 	if(touch && touch->visible())
 	{
@@ -240,8 +243,13 @@ void App::draw_stats_overlay()
 		pos.x = ImGui::GetIO().DisplaySize.x * 0.5f - ts.x * 0.5f - pad.x;
 		pos.y = safe_min_.y + dp(64);
 	}
-	dl->AddRectFilled(pos, ImVec2(pos.x + ts.x + pad.x * 2, pos.y + ts.y + pad.y * 2), IM_COL32(0, 0, 0, 170), dp(8));
+	// Not where it would cover most of the picture
+	const bool graph = pos.y + ts.y + pad.y * 2 + graph_room < ImGui::GetIO().DisplaySize.y * 0.6f;
+	const float h = ts.y + pad.y * 2 + (graph ? graph_room : 0);
+	dl->AddRectFilled(pos, ImVec2(pos.x + ts.x + pad.x * 2, pos.y + h), IM_COL32(0, 0, 0, 170), dp(8));
 	dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), IM_COL32(235, 238, 242, 255), text);
+	if(graph)
+		draw_arrivals(dl, ImVec2(pos.x + pad.x, pos.y + pad.y + ts.y + dp(8)), ts.x, graph_h);
 	ImGui::PopFont();
 }
 

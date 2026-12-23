@@ -4,7 +4,7 @@ A free Remote Play client for PlayStation 5 and PlayStation 4: play your console
 
 Farplay is one code base for all of these. The streaming protocol comes from the open-source [chiaki-ng](https://github.com/streetpea/chiaki-ng) library; the app around it (interface, input, video, audio) is written in C++ with SDL3, Dear ImGui and FFmpeg.
 
-> **Status: early.** The app builds and its interface, settings, discovery and input code are covered by automated tests, but streaming has to be proven on real consoles. Expect rough edges and please report them.
+> **Status: early.** Farplay has been used for streaming from a PS5 to a Windows PC, also over the internet. On the other systems it builds and passes its automated tests, but streaming with it still has to be proven on real devices. Expect rough edges and please report them.
 
 This project is not affiliated with or endorsed by Sony Interactive Entertainment.
 
@@ -34,6 +34,10 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
 - Stays smooth by itself: sound keeps in step with the picture after a hiccup in the network (it catches up instead of cutting out), the picture doesn't fall a screen refresh behind, and on Windows the Wi-Fi adapter doesn't search for other networks while you play
 - A report after every stream that says where the time went and what stood out: the network (lost or late pictures), this device (decoding, waiting) or the display. Settings > General > Last stream; it stays on the device and names neither you nor your console
+- A list of past streams that shows how smooth each one was, at home and away, and whether the last one was better than those before: for finding out what a network cable or another place for the router brings
+- A graph of the last minute while you play (with the statistics), which shows every hold-up on the way from the console
+- Glow around the picture: soft light from the picture's edges where it doesn't fill the screen, instead of black bars
+- Night mode for the sound: voices and quiet sounds get louder, explosions softer
 - Sharpening for a crisper picture at lower resolutions, and on Windows a better way of enlarging it to a big screen, both done by the graphics card
 - Help when the connection stays bad: offers to go on with a lower resolution during the stream, or does it by itself if you allow that
 - Buttons are sent the moment they are pressed, without waiting for a picture being drawn (Windows, Linux)
@@ -177,6 +181,12 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 **New versions.** Once a day Farplay asks GitHub for the latest published version and says so on the start screen if there is a newer one. Nothing is installed by itself, and nothing about you is sent. Settings > General > "Look for new versions" turns it off. This needs a version published on the Releases page of a public repository; until there is one, nothing is shown.
 
 **Smoothness.** Many networks, Wi-Fi above all, hold everything up for a few hundredths of a second now and then and deliver two or three pictures at once afterwards. "Quickest" always shows the newest, which has the least delay but makes the picture hop each time. "Automatic" keeps one or two pictures back and bridges the hold-ups with them, and gives that up again while the network is calm; each picture kept back is 17 ms of delay on a 60 Hz display. "Smoothest" keeps up to three. There is one setting for home and one for away. On displays faster than the stream the pictures are spaced evenly as well. It needs VSync; on Android it does not work together with "Direct video". Tried on a real device so far: Windows at 60 Hz only.
+
+**Past streams.** Settings > General > "Past streams" lists every stream of more than a minute (the last 200) with its length, picture, losses and delays. "Smooth" is the share of seconds in which no picture was held up for longer than about 60 ms on its way; Farplay hides much of that by keeping pictures back, so a stream can feel better than its number. When there is enough to go by, a sentence says how the last stream compares with up to five before it from the same place. Choosing a stream opens its report, as long as that is among the last 20. The list is made with the stream reports, stays on the device, and can be cleared.
+
+**The last minute at a glance.** With the statistics on (Ctrl+S or the stream menu), a graph shows the longest wait for a new picture in each quarter of a second. Grey is normal, yellow uneven; red, above the line, is a hold-up you may notice.
+
+**Glow and night mode.** Settings > Video > "Glow around the picture" sets how bright the light next to the picture is, down to off. It is made on the graphics card from a tiny copy of the picture and isn't available with HDR output. Settings > Audio > "Night mode" brings loud and quiet closer together without adding any delay; recordings keep the original sound.
 
 **Sharpening, enlarging and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. On Windows, "Better enlarging" next to it draws edges cleaner when the picture is smaller than the window, such as 720p on a big screen. There the graphics card does both, so they work together with "Direct video". "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
 

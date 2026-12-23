@@ -10,6 +10,7 @@
 #include "psn.h"
 #include "registration.h"
 #include "settings.h"
+#include "stream_history.h"
 #include "stream_session.h"
 #include "video_renderer.h"
 
@@ -84,7 +85,7 @@ class App
 
 		// --- used by the screens ---
 		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport, CrashReport };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport, PastReport, History, CrashReport };
 
 		Settings settings;
 		void save_settings();
@@ -168,6 +169,13 @@ class App
 		void keep_stream_report();
 		// Shows the report of the last stream, also one from before the app was started
 		void open_stream_report();
+		// The list of past streams, and the report of one of them
+		StreamHistory &history();
+		void open_history();
+		void remember_stream(const StreamReport &report, const StreamReport::Summary &summary);
+		void open_past_report(const StreamRecord &record);
+		void draw_history_dialog();
+		void draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height);
 		// fresh: the app has just been started again after a crash
 		void open_crash_report(bool fresh);
 		// Tells the session what its pictures are shown with
@@ -220,7 +228,7 @@ class App
 		void draw_message_dialog();
 		void draw_confirm_dialog();
 		void draw_log_dialog();
-		void draw_stream_report_dialog();
+		void draw_stream_report_dialog(const std::vector<std::string> &report_lines, const std::string &report_text, const std::string &report_path);
 		void draw_crash_report_dialog();
 		void draw_about_dialog();
 		void draw_licences_dialog();
@@ -377,6 +385,11 @@ class App
 		std::vector<std::string> crash_lines_;
 		bool crash_fresh_ = false;
 		std::string report_path_;
+		StreamHistory history_;
+		bool history_loaded_ = false;
+		bool history_clear_asked_ = false;
+		std::string past_report_when_, past_report_text_, past_report_path_;
+		std::vector<std::string> past_report_lines_;
 
 		// Message / confirm dialogs
 		std::string message_title_, message_text_;

@@ -5,13 +5,20 @@
 
 #include "enhance.h"
 #include "sharpen.h"
+#include "video_renderer.h"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
+#include <utility>
 #include <vector>
+
+extern "C" {
+#include <libavutil/frame.h>
+}
 
 using namespace fp;
 
@@ -273,4 +280,79 @@ TEST(enhancer_on_the_graphics_card)
 	}
 	enhancer.reset();
 	CHECK(enhancer.available());
+}
+
+// The same light as in test_extras.cpp, by way of a real graphics driver and a video picture
+TEST(glow_on_the_graphics_card)
+{
+	constexpr int w = 1000, h = 450;
+	SDL_Window *window = nullptr;
+	SDL_Renderer *renderer = nullptr;
+	{
+		CardWindow card(w, h);
+		std::swap(window, card.window);
+		std::swap(renderer, card.renderer);
+		SDL_InitSubSystem(SDL_INIT_VIDEO); // the one it is about to give back
+	}
+	if(!renderer)
+	{
+		SDL_DestroyWindow(window);
+		window = SDL_CreateWindow("Farplay test", w, h, SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL);
+		renderer = window ? SDL_CreateRenderer(window, "opengl") : nullptr;
+	}
+	if(renderer)
+	{
+		std::printf("    with %s\n", SDL_GetRendererName(renderer));
+		AVFrame *frame = av_frame_alloc();
+		frame->format = AV_PIX_FMT_NV12;
+		frame->width = 1280;
+		frame->height = 720;
+		CHECK(av_frame_get_buffer(frame, 0) == 0);
+		for(int y = 0; y < 720; y++)
+			std::fill_n(frame->data[0] + y * frame->linesize[0], 1280, (uint8_t)180);
+		for(int y = 0; y < 360; y++)
+			std::fill_n(frame->data[1] + y * frame->linesize[1], 1280, (uint8_t)128);
+		VideoRenderer video(renderer);
+		const SDL_FRect area{0, 0, w, h};
+		auto grey_at = [&](std::initializer_list<int> columns) {
+			video.upload(frame);
+			video.prepare(area, AspectMode::Fit);
+			CHECK(SDL_GetRenderTarget(renderer) == nullptr);
+			SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+			SDL_RenderClear(renderer);
+			video.draw(area, AspectMode::Fit);
+			std::vector<int> out;
+			SDL_Surface *shown = SDL_RenderReadPixels(renderer, nullptr);
+			for(int x : columns)
+			{
+				Uint8 r = 0, g = 0, b = 0, a = 0;
+				SDL_ReadSurfacePixel(shown, x, 200, &r, &g, &b, &a);
+				CHECK(std::abs(r - g) < 4 && std::abs(g - b) < 4);
+				out.push_back(g);
+			}
+			SDL_DestroySurface(shown);
+			SDL_RenderPresent(renderer);
+			return out;
+		};
+		const std::vector<int> without = grey_at({5, 95, 500, 905, 995});
+		CHECK(without[0] == 0 && without[1] == 0 && without[3] == 0 && without[4] == 0);
+		video.set_glow(100);
+		grey_at({0});
+		const std::vector<int> with = grey_at({5, 95, 500, 905, 995});
+		// The picture is what it was; the light is dimmer than it and fades out evenly on both sides
+		CHECK_EQ(with[2], without[2]);
+		CHECK(with[1] < with[2] && with[1] > with[2] / 2);
+		CHECK(with[0] > 5 && with[0] < with[1] / 2);
+		CHECK(std::abs(with[1] - with[3]) < 4 && std::abs(with[0] - with[4]) < 4);
+		// A device that lost everything starts anew
+		video.graphics_reset();
+		const std::vector<int> again = grey_at({95, 500});
+		CHECK(std::abs(again[0] - with[1]) < 4);
+		av_frame_free(&frame);
+	}
+	else
+		std::printf("    skipped: no graphics driver here (%s)\n", SDL_GetError());
+	SDL_DestroyRenderer(renderer);
+	SDL_DestroyWindow(window);
+	SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
