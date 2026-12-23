@@ -89,15 +89,6 @@ double StreamReport::Histogram::percentile(double share) const
 	return worst;
 }
 
-double StreamReport::Histogram::share_over(double ms) const
-{
-	uint64_t over = 0;
-	for(int i = 0; count && i < kBins; i++)
-		if((i + 0.5) * kBinMs > ms)
-			over += bins[(size_t)i];
-	return count ? (double)over / (double)count : 0;
-}
-
 StreamReport::Summary::Spread StreamReport::Histogram::spread() const
 {
 	Summary::Spread s;
@@ -272,6 +263,7 @@ void StreamReport::router_answered(const std::vector<float> &ms, bool wifi, uint
 		router_asked_++;
 		router_.add(counted);
 		row.router_max = std::max(row.router_max, counted);
+		row.router_slowest = std::max(row.router_slowest, took);
 	}
 }
 
@@ -325,7 +317,15 @@ StreamReport::Summary StreamReport::summary_locked() const
 	s.shown_gap = shown_gap_.spread();
 	s.router = router_.spread();
 	s.router_asked = router_asked_;
-	s.router_late = router_.share_over(s.router.typical + 12.0);
+	for(const Row &row : rows_)
+	{
+		// Three pictures' time is a hold-up; far more than that is a pause
+		if(row.router_slowest < 0 || row.gap_max < 3000.0 / std::max(setup_.fps, 1) || row.gap_max > 250)
+			continue;
+		s.held_up_seconds++;
+		if(row.router_slowest > s.router.typical + 12.0)
+			s.held_up_with_router++;
+	}
 	s.app_wait = app_wait_.spread();
 	s.display_wait = display_wait_.spread();
 	s.in_app = in_app_.spread();
@@ -532,17 +532,21 @@ StreamReport::Summary StreamReport::summary_locked() const
 	}
 	if(!weak_link_.empty() && (network_named || s.dropouts))
 		s.findings.push_back(weak_link_);
-	// Hold-ups are far too short for the weak link finder, but they show in how evenly the
-	// router answers. A hundred answers are the least to go by.
-	else if(s.gap.p99 > 2.5 * frame_ms && s.router_asked >= 100)
+	// Hold-ups are far too short for the weak link finder, but they show in how quickly the
+	// router answers. Asked four times a second, it meets a few hold-ups of 40 ms with about
+	// one question in three seconds, if they are on this side of it.
+	else if(s.gap.p99 > 2.5 * frame_ms && s.held_up_seconds >= 20)
 	{
-		if(s.router_late >= 0.05)
-			s.findings.push_back(fmt("The router here answered unevenly too: usually within %.0f ms, but %.0f %% of its answers took far longer. So hold-ups "
-				"happen between this device and its router%s", s.router.typical, s.router_late * 100.0,
+		const double both = (double)s.held_up_with_router / (double)s.held_up_seconds;
+		if(both >= 0.25)
+			s.findings.push_back(fmt("In %.0f %% of the seconds with a hold-up the router here was slow to answer as well. So they mostly "
+				"happen between this device and its router%s", both * 100.0,
 				wifi_ ? ", on its Wi-Fi. A cable, the 5 GHz band or being closer to the router should help." : ". That connection is worth a look first."));
-		else if(s.router_late <= 0.015)
-			s.findings.push_back(fmt("The router here answered evenly all along (99 %% of its answers within %.0f ms). So the hold-ups are not on this "
-				"device's own connection, but further away: the internet connection here or at home, or how the console is connected.", s.router.p99));
+		else if(both <= 0.12)
+			s.findings.push_back(fmt("In %.0f %% of the seconds with a hold-up the router here still answered quickly. So most of them are not on this "
+				"device's own connection, but %s", (1.0 - both) * 100.0,
+				setup_.home_network ? "between the router and the console. A network cable for the console is what helps against that."
+					: "further away: the internet connection here or at home, or the console's own. If the console is on Wi-Fi, a cable for it is the first thing to try."));
 	}
 	// More than now and then: more than once a minute
 	if((double)s.audio_dry > std::max(3.0, minutes))

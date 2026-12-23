@@ -94,7 +94,9 @@ class StreamReport
 			Spread in_app;       // from arrival to handed to the display
 			Spread router;       // answers of the router here
 			uint64_t router_asked = 0;
-			double router_late = 0; // the share that took far longer than usual, or never came
+			// Seconds in which pictures were held up, and in how many of those the router was slow
+			// to answer as well. (No answer at all counts as neither: routers skip some.)
+			uint64_t held_up_seconds = 0, held_up_with_router = 0;
 			double ping_avg = 0, ping_worst = 0;
 			double loss_avg = 0, loss_worst = 0; // 0..1
 			// Video data as it arrived: over the whole stream, and in its busiest second
@@ -154,7 +156,6 @@ class StreamReport
 			double worst = 0;
 			void add(double ms);
 			double percentile(double share) const;
-			double share_over(double ms) const;
 			Summary::Spread spread() const;
 		};
 
@@ -164,7 +165,8 @@ class StreamReport
 			uint32_t lost = 0, missing = 0, replaced = 0, skipped = 0, errors = 0;
 			float gap_max = 0, sound_gap_max = 0, decode_sum = 0, decode_max = 0, app_wait_max = 0, draw_max = 0, display_wait_max = 0, in_app_sum = 0, in_app_max = 0;
 			float ping = 0, loss = 0;
-			float router_max = -1; // -1 = not asked
+			float router_max = -1;      // -1 = not asked
+			float router_slowest = -1;  // of the answers that did come
 			int audio_ms = -1;
 			float audio_speed = 1.0f;
 			uint32_t audio_dry = 0, audio_dropped = 0;

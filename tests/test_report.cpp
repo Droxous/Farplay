@@ -504,28 +504,35 @@ TEST(report_tells_pictures_kept_back_from_a_busy_device)
 
 TEST(report_says_which_side_of_the_router_the_hold_ups_are_on)
 {
-	auto report_with = [](int late_every, bool wifi, int asked) {
+	// slow_every: in every so many seconds one answer takes long. silent_every: or never comes.
+	auto report_with = [](int slow_every, int silent_every, bool wifi, int seconds) {
 		auto report = std::make_unique<StreamReport>();
 		Scenario sc;
 		sc.late_every = 20;
 		sc.late_ms = 45;
 		run(*report, sc, [&](StreamReport &r, uint64_t now_ns, int second) {
-			std::vector<float> ms;
-			for(int i = 0; i < 4 && second * 4 + i < asked; i++)
-				ms.push_back(late_every && (second * 4 + i) % late_every == 0 ? (i % 2 ? 40.0f : -1.0f) : 2.0f);
+			if(second > seconds)
+				return;
+			std::vector<float> ms(4, 5.0f);
+			if(slow_every && second % slow_every == 0)
+				ms[1] = 35;
+			if(silent_every && second % silent_every == 0)
+				ms[2] = -1;
 			r.router_answered(ms, wifi, now_ns);
 		});
 		return report;
 	};
-	auto here = report_with(9, true, 1000);
+	auto here = report_with(3, 0, true, 60);
 	CHECK(mentions(here->summary(), "between this device and its router, on its Wi-Fi"));
-	CHECK_NEAR(here->summary().router_late, 0.11, 0.02);
-	CHECK(here->text().find("The router here: answered in 2.") != std::string::npos);
-	CHECK(mentions(report_with(9, false, 1000)->summary(), "worth a look first"));
-	CHECK(mentions(report_with(0, true, 1000)->summary(), "not on this device's own connection"));
+	CHECK(here->text().find("The router here: answered in 5.") != std::string::npos);
+	CHECK(mentions(report_with(3, 0, false, 60)->summary(), "worth a look first"));
+	// Quick all along, or nearly, and now and then no answer, which says nothing
+	auto beyond = report_with(20, 9, true, 60);
+	CHECK(mentions(beyond->summary(), "not on this device's own connection"));
+	CHECK(mentions(beyond->summary(), "A network cable for the console"));
 	// Too little to go by, and somewhere in between: nothing is said
-	CHECK(!mentions(report_with(9, true, 40)->summary(), "The router here"));
-	CHECK(!mentions(report_with(33, true, 1000)->summary(), "The router here"));
+	CHECK(!mentions(report_with(3, 0, true, 10)->summary(), "router here"));
+	CHECK(!mentions(report_with(6, 0, true, 60)->summary(), "router here"));
 	// Nor when there was nothing to explain
 	StreamReport even;
 	run(even, Scenario());
