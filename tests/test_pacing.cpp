@@ -526,6 +526,166 @@ TEST(picture_reserve_evens_out_a_network_that_comes_in_bunches)
 	CHECK(quiet_automatic.uneven <= quiet_quickest.uneven);
 }
 
+// The same with other displays and drivers: faster ones, and drivers that take several
+// pictures at once and keep them for their turn.
+struct DriverSim
+{
+	double period_ms = 1000.0 / 60.0;
+	size_t depth = 1; // pictures it takes before it makes the app wait
+	bool keeps_until_refresh = false;
+	std::vector<double> out; // when those it has go on the screen
+
+	double present(double t, double &on_screen)
+	{
+		auto next_refresh = [this](double from) { return (std::floor(from / period_ms + 1e-9) + 1.0) * period_ms; };
+		while(!out.empty() && out.front() <= t)
+			out.erase(out.begin());
+		double back = t;
+		if(out.size() >= depth)
+			back = out[out.size() - depth];
+		on_screen = next_refresh(back);
+		if(!out.empty())
+			on_screen = std::max(on_screen, out.back() + period_ms);
+		out.push_back(on_screen);
+		return keeps_until_refresh ? on_screen : back;
+	}
+};
+
+struct Way
+{
+	int least = 1, most = 1;
+	uint64_t calm_ms = 1000;
+	bool turn = false, pace = false, pacer = false;
+};
+
+ReserveRun run_driver(const std::vector<double> &arrivals, DriverSim display, double hz, const Way &way, double fps = 60)
+{
+	ReserveRun run;
+	display.period_ms = 1000.0 / hz;
+	PictureReserve reserve;
+	reserve.set(way.least, way.most, way.calm_ms);
+	DisplayTurn turn;
+	turn.set_refresh_rate(hz);
+	PicturePace pace;
+	pace.set(way.pace ? fps : 0);
+	FramePacer pacer;
+	pacer.set_refresh_rate(hz);
+	std::vector<size_t> waiting;
+	size_t next = 0, shown = 0, last_picture = 0;
+	double now = 0, last_on = 0;
+	int uneven = 0, left_out = 0;
+	auto let_go = [&](int count) {
+		left_out += count;
+		waiting.erase(waiting.begin(), waiting.begin() + count);
+	};
+	while(next < arrivals.size() || !waiting.empty())
+	{
+		if(waiting.empty() && next < arrivals.size())
+			now = std::max(now, arrivals[next]);
+		now += std::max(way.turn ? turn.wait_ms(now) : 0.0, pace.wait_ms(now)) + (double)(shown % 3) * 0.05;
+		for(; next < arrivals.size() && arrivals[next] <= now; next++)
+		{
+			waiting.push_back(next);
+			let_go(reserve.arrived((int)waiting.size(), 1000 + (uint64_t)arrivals[next]));
+		}
+		let_go(reserve.taking((int)waiting.size(), 1000 + (uint64_t)now));
+		const size_t picture = waiting.front();
+		waiting.erase(waiting.begin());
+		pace.taken(now);
+		if(way.pacer && pacer.take_skip())
+		{
+			left_out++;
+			continue;
+		}
+		double on_screen = 0;
+		const double begin = now;
+		now = display.present(begin, on_screen) + 0.1;
+		turn.handed_over(begin, now);
+		pacer.shown(way.most > 1 ? 0.0 : begin - arrivals[picture], 0.0, now - begin, 1000 + (uint64_t)now);
+		run.delay += on_screen - arrivals[picture];
+		// Uneven: a picture was left out, or the last one stayed for half a picture's time too
+		// long or too short
+		if(shown++ && (picture != last_picture + 1 || std::fabs(on_screen - last_on - 1000.0 / fps) > 500.0 / fps + 0.1))
+			uneven++;
+		last_on = on_screen;
+		last_picture = picture;
+	}
+	run.delay /= (double)shown;
+	run.uneven = uneven / (now / 60000.0);
+	run.left_out = (double)left_out / (double)arrivals.size();
+	run.limit = reserve.limit();
+	return run;
+}
+
+TEST(picture_pace_evens_out_fast_displays)
+{
+	const auto uneven = held_up_arrivals(9000, 58.9, 50, 22, 52);
+	const auto quiet = held_up_arrivals(9000, 59.94, 2, 15, 40);
+	const Way quickest{1, 1, 1000, true, false, true}, unpaced{2, 3, 1000, true, false, false}, paced{2, 3, 1000, true, true, false};
+	for(double hz : {90.0, 120.0, 144.0, 240.0})
+	{
+		const ReserveRun before = run_driver(uneven, DriverSim(), hz, unpaced), after = run_driver(uneven, DriverSim(), hz, paced);
+		std::printf("    %3.0f Hz: uneven %4.0f -> %3.0f a minute, delay %4.1f -> %4.1f ms\n", hz, before.uneven, after.uneven, before.delay, after.delay);
+		CHECK(after.uneven < before.uneven * 0.5);
+		CHECK(after.left_out < 0.01);
+		// Where there is nothing to even out it hardly costs anything
+		const ReserveRun calm = run_driver(quiet, DriverSim(), hz, paced);
+		CHECK(calm.delay < run_driver(quiet, DriverSim(), hz, quickest).delay + 6.0);
+		CHECK(calm.uneven < 20);
+	}
+	// 30 pictures a second on an ordinary display are the same thing
+	const auto half = held_up_arrivals(4500, 29.97, 50, 22, 60);
+	CHECK(run_driver(half, DriverSim(), 60, paced, 30).uneven < run_driver(half, DriverSim(), 60, unpaced, 30).uneven * 0.6);
+}
+
+TEST(picture_pace_works_with_any_driver)
+{
+	// Drivers that keep the app until the refresh, and ones that take one, two or three
+	// pictures first. The pacer looks after what they pile up.
+	const auto uneven = held_up_arrivals(9000, 58.9, 50, 22, 52);
+	const auto quiet = held_up_arrivals(9000, 59.94, 2, 15, 40);
+	const Way today{1, 1, 1000, false, false, true}, paced{2, 3, 1000, false, true, true};
+	for(int kind = 0; kind < 4; kind++)
+		for(double hz : {59.94, 60.0, 120.0})
+		{
+			DriverSim driver;
+			driver.depth = (size_t)std::max(kind, 1);
+			driver.keeps_until_refresh = kind == 0;
+			const ReserveRun before = run_driver(uneven, driver, hz, today), after = run_driver(uneven, driver, hz, paced);
+			const ReserveRun calm_before = run_driver(quiet, driver, hz, today), calm = run_driver(quiet, driver, hz, paced);
+			CHECK(after.uneven < 80);
+			CHECK(after.uneven < before.uneven + 15);
+			CHECK(after.left_out < 0.01);
+			CHECK(after.delay < 42);
+			CHECK(calm.uneven < 20);
+			CHECK(calm.delay < calm_before.delay + 9.0);
+		}
+}
+
+TEST(picture_pace_keeps_time)
+{
+	PicturePace pace;
+	pace.taken(100);
+	CHECK_NEAR(pace.wait_ms(100), 0.0, 1e-9); // off
+	pace.set(50);
+	CHECK_NEAR(pace.wait_ms(100), 0.0, 1e-9); // nothing shown yet
+	pace.taken(1000);
+	CHECK_NEAR(pace.wait_ms(1005), 15.0, 0.1);
+	CHECK_NEAR(pace.wait_ms(1030), 0.0, 1e-9);
+	// A little late: the next one is due as if it hadn't been
+	pace.taken(1022);
+	CHECK_NEAR(pace.wait_ms(1022), 18.0, 0.2);
+	// Much too late: the clock starts anew
+	pace.taken(1100);
+	CHECK_NEAR(pace.wait_ms(1100), 20.0, 0.1);
+	// Setting the same again changes nothing, and it never waits longer than for one picture
+	pace.set(50);
+	CHECK_NEAR(pace.wait_ms(1100), 20.0, 0.1);
+	CHECK(pace.wait_ms(0) <= 20.0);
+	pace.set(0);
+	CHECK_NEAR(pace.wait_ms(1100), 0.0, 1e-9);
+}
+
 TEST(picture_reserve_grows_and_shrinks)
 {
 	PictureReserve reserve;

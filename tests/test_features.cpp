@@ -551,6 +551,19 @@ TEST(automatic_bitrate_follows_the_connection)
 	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 200, 14000), 15000);  // not long enough
 	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 5000), 15000);   // the limit wasn't reached
 	CHECK_EQ(next_automatic_bitrate(v, true, 0.02, 600, 14000), 15000); // neither good nor bad
+	// Hold-ups keep it from going up, and take back what was added, but not more than that
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 14000, 0.05), 18000);
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 14000, 0.2), 15000);
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 14000, 0.5), 15000);
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.2, 600, 14000, 0.5), 11300);
+	v.bitrate = 21000;
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 20000, 0.5), 16800);
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 30, 20000, 0.5), 21000);
+	v.bitrate = 17000;
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 16000, 0.5), 15000);
+	v.bitrate = 9000;
+	CHECK_EQ(next_automatic_bitrate(v, true, 0.0, 600, 8000, 0.5), 9000);
+	v.bitrate = 15000;
 	// It settles at the ends instead of running away
 	for(int i = 0; i < 20; i++)
 		v.bitrate = next_automatic_bitrate(v, true, 0.0, 600, 99000);

@@ -1251,6 +1251,7 @@ void App::start_session(const StreamSession::Params &params)
 		report_display();
 		frame_pacer_.reset();
 		display_turn_.reset();
+		picture_pace_ = PicturePace();
 		last_picture_ms_ = 0;
 		if(discovery_)
 			discovery_->set_active(false);
@@ -2308,8 +2309,21 @@ bool App::iterate()
 	if(session_ && !pending_session_delete_)
 	{
 		session_->set_input_blocked(!streaming_input());
-		session_->set_smoothness(settings.smoothness, keeps_reserve());
+		const bool reserve = keeps_reserve();
+		session_->set_smoothness(smoothness(), reserve || smoothness() == Smoothness::Quickest);
+		// A display that shows one picture per refresh spaces them by itself, unless it is
+		// faster than the stream. With other drivers that isn't known.
+#if defined(SDL_PLATFORM_IOS)
+		const bool by_refresh = true;
+#else
+		const bool by_refresh = one_picture_waits();
+#endif
+		const int fps = std::max(session_->params().video.fps, 1);
+		picture_pace_.set(reserve && (!by_refresh || display_hz_ > 1.3 * fps) ? fps : 0);
+		const double taken_ms = (double)SDL_GetTicksNS() / 1e6;
 		new_picture = session_->update(picture_wait_ms() <= 0);
+		if(session_->picture_arrived())
+			picture_pace_.taken(taken_ms);
 		// A picture that is left out is still a sign that pictures are flowing
 		if(session_->picture_arrived())
 		{
@@ -2462,7 +2476,11 @@ bool App::iterate()
 		int timeout = background_ ? 250 : session_ ? 4 : animating ? 8 : 100;
 		const double turn = picture_wait_ms();
 		if(turn > 0 && turn < 2.0)
+#if defined(_WIN32)
 			SDL_DelayPrecise((Uint64)(turn * 1e6)); // the system's own waiting isn't exact enough
+#else
+			SDL_DelayNS((Uint64)(turn * 1e6));
+#endif
 		else
 			SDL_WaitEventTimeout(nullptr, turn > 0 ? std::min(timeout, (int)(turn - 1.0)) : timeout);
 #endif
@@ -2596,22 +2614,10 @@ void App::render()
 	display_turn_.handed_over(before, after);
 }
 
-bool App::has_smoothness()
+bool App::one_picture_waits() const
 {
-#if defined(_WIN32) || defined(SDL_PLATFORM_IOS)
-	return true;
-#else
-	return false;
-#endif
-}
-
-bool App::keeps_reserve() const
-{
-#if defined(SDL_PLATFORM_IOS)
-	// The system calls the app once per refresh
-	return true;
-#elif defined(_WIN32)
-	// SDL sets Direct3D 11 up so that one picture waits for its turn
+#if defined(_WIN32)
+	// SDL sets Direct3D 11 up that way
 	const char *name = settings.vsync && renderer_ ? SDL_GetRendererName(renderer_) : nullptr;
 	return name && SDL_strcmp(name, "direct3d11") == 0;
 #else
@@ -2619,38 +2625,60 @@ bool App::keeps_reserve() const
 #endif
 }
 
+bool App::keeps_reserve() const
+{
+	if(smoothness() == Smoothness::Quickest)
+		return false;
+#if defined(SDL_PLATFORM_IOS)
+	return true;
+#else
+#if defined(__ANDROID__)
+	// The pictures belong to the decoder there, which stops when too many are kept from it
+	if(session_ && session_->direct_video())
+		return false;
+#endif
+	return settings.vsync;
+#endif
+}
+
 double App::picture_wait_ms() const
 {
-#if defined(_WIN32)
-	if(!session_ || screen_ != Screen::Stream || background_ || !keeps_reserve())
+	if(!session_ || screen_ != Screen::Stream || background_)
 		return 0;
-	return display_turn_.wait_ms((double)SDL_GetTicksNS() / 1e6);
+	const double now = (double)SDL_GetTicksNS() / 1e6;
+	double wait = picture_pace_.wait_ms(now);
+#if defined(SDL_PLATFORM_IOS)
+	// The system calls the app once per refresh: the call nearest to the right time is it
+	return wait <= 500.0 / display_hz_ ? 0 : wait;
 #else
-	return 0;
+	if(one_picture_waits())
+		wait = std::max(wait, display_turn_.wait_ms(now));
+	return wait;
 #endif
 }
 
 void App::pace_picture(Uint64 now)
 {
-#if defined(SDL_PLATFORM_IOS)
-	// The system calls the app once per screen refresh there, so nothing can queue up
-	(void)now;
-#else
-	if(!settings.vsync || !session_ || screen_ != Screen::Stream)
+	if(!session_ || screen_ != Screen::Stream)
 		return;
 	if(!refresh_checked_ms_ || now - refresh_checked_ms_ > 2000)
 	{
 		refresh_checked_ms_ = now;
 		const SDL_DisplayMode *mode = window_ ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_)) : nullptr;
-		const double hz = mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0;
-		frame_pacer_.set_refresh_rate(hz);
-		display_turn_.set_refresh_rate(hz);
+		display_hz_ = mode && mode->refresh_rate > 0 ? (double)mode->refresh_rate : 60.0;
+		frame_pacer_.set_refresh_rate(display_hz_);
+		display_turn_.set_refresh_rate(display_hz_);
 		report_display();
 	}
-	// Pictures that wait in reserve do so on purpose, and the reserve sees to it itself
-	if(keeps_reserve() && settings.smoothness != Smoothness::Quickest)
+#if !defined(SDL_PLATFORM_IOS)
+	// On iOS the system calls the app once per screen refresh, so nothing can queue up
+	if(!settings.vsync)
 		return;
-	frame_pacer_.shown(session_->picture_held_ms(), session_->picture_work_ms(), last_present_wait_ms_, now);
+	const bool reserve = keeps_reserve();
+	if(reserve && one_picture_waits())
+		return;
+	// Pictures that wait in reserve do so on purpose, and the reserve sees to it itself
+	frame_pacer_.shown(reserve ? 0.0 : session_->picture_held_ms(), session_->picture_work_ms(), last_present_wait_ms_, now);
 	if(frame_pacer_.take_skip())
 	{
 		LOGI("Pictures were waiting behind one another: leaving one out to get rid of the delay");
@@ -2799,7 +2827,11 @@ void App::settle_auto_quality()
 	const VideoSettings &chosen = stream_is_local_ ? settings.video_local : settings.video_remote;
 	int &step = stream_is_local_ ? settings.auto_step_local : settings.auto_step_remote;
 	const double share = (double)unstable / (double)seconds;
+	const StreamReport::Summary report = session_ ? session_->report().summary() : StreamReport::Summary();
 	int next = settings.auto_quality ? next_quality_step(step, share, (double)seconds) : step;
+	// Pictures that keep coming late in bunches are no reason for more of them
+	if(report.held_up_share > kOftenHeldUp)
+		next = std::max(next, step);
 	if(chosen.bitrate <= 0 && session_)
 	{
 		// The bitrate comes down first. Once it is at half of what is usual and that didn't
@@ -2807,7 +2839,7 @@ void App::settle_auto_quality()
 		const VideoSettings &used = session_->params().video;
 		const bool resolution_first = settings.auto_quality && (share > 0.05 ? used.bitrate <= used.default_bitrate() / 2 : next < step);
 		const int learned = next_automatic_bitrate(used, stream_is_local_, share, (double)seconds,
-			session_->report().summary().mbit_peak * 1000.0);
+			report.mbit_peak * 1000.0, report.held_up_share);
 		if(!resolution_first)
 		{
 			next = step;
@@ -2815,7 +2847,8 @@ void App::settle_auto_quality()
 			{
 				(stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote).of(used.resolution) = learned;
 				mark_settings_dirty();
-				LOGI("Automatic bitrate: %d of %d seconds were unstable at %d kbit/s, the next stream uses %d", unstable, seconds, used.bitrate, learned);
+				LOGI("Automatic bitrate: %d of %d seconds were unstable and %.0f %% had hold-ups at %d kbit/s, the next stream uses %d",
+					unstable, seconds, report.held_up_share * 100.0, used.bitrate, learned);
 				char text[128];
 				SDL_snprintf(text, sizeof(text), learned < used.bitrate ? "The connection struggled, so the next stream starts at %.0f Mbit/s"
 					: "The connection was steady, so the next stream may use %.0f Mbit/s", learned / 1000.0);

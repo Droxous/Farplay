@@ -317,6 +317,20 @@ StreamReport::Summary StreamReport::summary_locked() const
 	s.shown_gap = shown_gap_.spread();
 	s.router = router_.spread();
 	s.router_asked = router_asked_;
+	{
+		// Far more than a hold-up is a pause: the console changing screens, say
+		const float shows = std::max(60.0f, 2500.0f / (float)std::max(setup_.fps, 1));
+		int flowing = 0, held = 0;
+		for(const Row &row : rows_)
+		{
+			if((int)row.arrived < setup_.fps / 3 || row.gap_max > 250)
+				continue;
+			flowing++;
+			if(row.gap_max > shows)
+				held++;
+		}
+		s.held_up_share = flowing ? (double)held / flowing : 0;
+	}
 	for(const Row &row : rows_)
 	{
 		// Three pictures' time is a hold-up; far more than that is a pause

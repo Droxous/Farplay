@@ -153,6 +153,11 @@ void App::draw_video_settings(const char *id, VideoSettings &video, bool &change
 				changed = true;
 			}
 		}
+		row("Smoothness", home ? "What to do when the network delivers pictures unevenly. Automatic keeps one or two back while that evens out the movement; "
+				"Quickest always shows the newest one. Needs VSync."
+			: "Smoothest keeps up to three pictures back, for the evenest movement over the internet. Each one is about 17 ms of delay. Needs VSync.");
+		changed |= choice<Smoothness>("##smoothness", home ? settings.smoothness_local : settings.smoothness_remote,
+			{{Smoothness::Quickest, "Quickest"}, {Smoothness::Auto, "Automatic"}, {Smoothness::Smoothest, "Smoothest"}});
 		end_rows();
 	}
 	ImGui::PopID();
@@ -263,12 +268,6 @@ void App::draw_settings()
 					changed |= toggle_row("Direct video", detail.c_str(), &settings.direct_video);
 				}
 				changed |= toggle_row("VSync", "Prevents tearing. Turning it off can lower the delay slightly.", &settings.vsync);
-				if(App::has_smoothness() || demo_mode_ == "settings-direct")
-				{
-					row("Smoothness", "What to do when the network delivers pictures unevenly. Automatic keeps one or two back when that evens "
-						"out the movement; Quickest always shows the newest; Smoothest keeps up to three back, for up to 50 ms more delay. Applies right away.");
-					changed |= choice<Smoothness>("##smoothness", settings.smoothness, {{Smoothness::Quickest, "Quickest"}, {Smoothness::Auto, "Automatic"}, {Smoothness::Smoothest, "Smoothest"}});
-				}
 				if(!is_mobile_platform())
 					changed |= toggle_row("Full screen while streaming", "F11 switches at any time.", &settings.fullscreen);
 				row("Picture size", "Fit shows everything; Zoom fills the screen and crops; Stretch fills it and distorts.");

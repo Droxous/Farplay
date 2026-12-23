@@ -100,7 +100,11 @@ int next_quality_step(int step, double unstable_fraction, double stream_seconds)
 // The same for an automatic bitrate: what the next stream uses, after one with these
 // settings. peak_kbps: the most that really came in a second. A limit that was never
 // reached hasn't shown that more would work.
-int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps);
+// held_up_fraction: the part of the stream in which pictures came late in bunches, although
+// none were lost (see StreamReport::Summary::held_up_share).
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction = 0);
+// From here on hold-ups are frequent
+constexpr double kOftenHeldUp = 0.3;
 
 // Actions a key can be bound to
 enum class PadInput
@@ -212,7 +216,9 @@ struct Settings
 	bool direct_video = direct_video_default();
 	bool vsync = true;
 	bool fullscreen = false;
-	Smoothness smoothness = Smoothness::Auto;
+	// At home, where the least delay counts, and over the internet
+	Smoothness smoothness_local = Smoothness::Auto;
+	Smoothness smoothness_remote = Smoothness::Auto;
 	AspectMode aspect = AspectMode::Fit;
 	bool show_stats = false;
 	int sharpen = 0; // percent, 0 = off

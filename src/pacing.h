@@ -190,4 +190,29 @@ class PictureReserve
 		int overflows_ = 0;
 };
 
+// Spreads the pictures of the reserve over time, one for each that the stream has a second.
+//
+// Where the display shows one picture per refresh and the refresh is as long as a picture, the
+// display does that by itself. A faster one, or a driver that takes several pictures at once,
+// would empty the reserve in no time and then stand still.
+class PicturePace
+{
+	public:
+		// fps: pictures a second in the stream, 0 = no pacing
+		void set(double fps);
+		// A picture was taken from the reserve
+		void taken(double now_ms);
+		// How long to wait before taking the next one
+		double wait_ms(double now_ms) const;
+
+		// A little faster than the stream, so that a delay that built up goes away again
+		static constexpr double kFaster = 0.997;
+		// A picture this much too late, as a share of its time, doesn't move the ones after it
+		static constexpr double kTolerance = 0.25;
+
+	private:
+		double fps_ = 0, interval_ms_ = 0;
+		double due_ms_ = 0; // when the next one has its turn
+};
+
 } // namespace fp

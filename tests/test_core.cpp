@@ -146,7 +146,8 @@ TEST(settings_round_trip)
 	s.vsync = false;
 	s.fullscreen = true;
 	s.aspect = AspectMode::Zoom;
-	s.smoothness = Smoothness::Smoothest;
+	s.smoothness_local = Smoothness::Quickest;
+	s.smoothness_remote = Smoothness::Smoothest;
 	s.show_stats = true;
 	s.volume = 40;
 	s.start_mic_unmuted = true;
@@ -213,7 +214,8 @@ TEST(settings_round_trip)
 	CHECK_EQ(r.vsync, false);
 	CHECK_EQ(r.fullscreen, true);
 	CHECK_EQ((int)r.aspect, (int)AspectMode::Zoom);
-	CHECK_EQ((int)r.smoothness, (int)Smoothness::Smoothest);
+	CHECK_EQ((int)r.smoothness_local, (int)Smoothness::Quickest);
+	CHECK_EQ((int)r.smoothness_remote, (int)Smoothness::Smoothest);
 	CHECK_EQ(r.show_stats, true);
 	CHECK_EQ(r.volume, 40);
 	CHECK_EQ(r.start_mic_unmuted, true);
@@ -315,6 +317,29 @@ TEST(settings_registered_hosts)
 	s.remove_registered(h.mac.data());
 	CHECK(s.registered_hosts.empty());
 	CHECK_EQ(sample_host().mac_string(), std::string("00:1f:a7:01:02:03"));
+}
+
+TEST(settings_take_over_the_one_smoothness_there_was)
+{
+	auto with = [](const char *key, int value) {
+		std::string text = Settings().to_json();
+		const size_t at = text.find("\"smoothness_away\"");
+		CHECK(at != std::string::npos);
+		const size_t end = text.find_first_of(",}", at);
+		text.replace(at, end - at, "\"" + std::string(key) + "\": " + std::to_string(value));
+		const size_t home = text.find("\"smoothness_home\"");
+		text.erase(home, text.find(',', home) + 1 - home);
+		Settings s;
+		CHECK(s.from_json(text));
+		return s;
+	};
+	const Settings smoothest = with("smoothness", 2);
+	CHECK_EQ((int)smoothest.smoothness_local, (int)Smoothness::Auto);
+	CHECK_EQ((int)smoothest.smoothness_remote, (int)Smoothness::Smoothest);
+	const Settings quickest = with("smoothness", 0);
+	CHECK_EQ((int)quickest.smoothness_local, (int)Smoothness::Quickest);
+	CHECK_EQ((int)quickest.smoothness_remote, (int)Smoothness::Quickest);
+	CHECK_EQ((int)with("smoothness", 77).smoothness_remote, (int)Smoothness::Auto);
 }
 
 TEST(settings_file_round_trip)

@@ -97,6 +97,8 @@ class StreamReport
 			// Seconds in which pictures were held up, and in how many of those the router was slow
 			// to answer as well. (No answer at all counts as neither: routers skip some.)
 			uint64_t held_up_seconds = 0, held_up_with_router = 0;
+			// The share of all seconds with a hold-up long enough to show even with a reserve
+			double held_up_share = 0;
 			double ping_avg = 0, ping_worst = 0;
 			double loss_avg = 0, loss_worst = 0; // 0..1
 			// Video data as it arrived: over the whole stream, and in its busiest second

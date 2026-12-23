@@ -136,6 +136,8 @@ class StreamSession
 		bool update(bool take_picture = true);
 		// Leaves the next picture out, once. See FramePacer.
 		// How uneven arrival is evened out; on = false: only ever the newest picture
+		// Whether pictures stay on the graphics chip right now
+		bool direct_video() const { return direct_video_; }
 		void set_smoothness(Smoothness smoothness, bool on);
 		void skip_next_picture() { skip_next_picture_ = true; }
 		// Whether the last update() found a picture, shown or left out

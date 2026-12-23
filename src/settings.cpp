@@ -55,13 +55,17 @@ int VideoSettings::automatic_bitrate(bool home, int learned) const
 	return std::clamp(learned, usual / 3, home ? usual * 2 : usual * 4 / 3);
 }
 
-int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps)
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction)
 {
 	const int now = used.bitrate > 0 ? used.bitrate : used.automatic_bitrate(home, 0);
 	double next = now;
 	if(stream_seconds >= 60 && unstable_fraction > 0.05)
 		next = now * 0.75;
-	else if(stream_seconds >= 300 && unstable_fraction < 0.005 && peak_kbps >= now * 0.7)
+	else if(stream_seconds >= 60 && held_up_fraction > kOftenHeldUp)
+		// Nothing was lost, so it isn't sure that less data helps, and it does cost quality.
+		// Only what was added on top of the usual is taken back.
+		next = std::max(now * 0.8, (double)std::min(now, used.automatic_bitrate(home, 0)));
+	else if(stream_seconds >= 300 && unstable_fraction < 0.005 && held_up_fraction < 0.1 && peak_kbps >= now * 0.7)
 		next = now * 1.2;
 	else
 		return now;
@@ -777,7 +781,8 @@ std::string Settings::to_json() const
 		{"direct_video_choice", 2},
 		{"vsync", vsync},
 		{"fullscreen", fullscreen},
-		{"smoothness", (int)smoothness},
+		{"smoothness_home", (int)smoothness_local},
+		{"smoothness_away", (int)smoothness_remote},
 		{"aspect", (int)aspect},
 		{"show_stats", show_stats},
 		{"sharpen", sharpen},
@@ -934,7 +939,12 @@ bool Settings::from_json(const std::string &text)
 		}
 		get(*it, "vsync", vsync);
 		get(*it, "fullscreen", fullscreen);
-		get_enum(*it, "smoothness", smoothness, 2);
+		// There was one setting for both at first. "Smoothest" was made for the internet.
+		get_enum(*it, "smoothness", smoothness_remote, 2);
+		if(smoothness_remote == Smoothness::Quickest)
+			smoothness_local = smoothness_remote;
+		get_enum(*it, "smoothness_home", smoothness_local, 2);
+		get_enum(*it, "smoothness_away", smoothness_remote, 2);
 		get_enum(*it, "aspect", aspect, 2);
 		get(*it, "show_stats", show_stats);
 		get(*it, "sharpen", sharpen);

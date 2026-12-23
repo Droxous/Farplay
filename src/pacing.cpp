@@ -339,4 +339,29 @@ int PictureReserve::taking(int waiting, uint64_t now_ms)
 	return 1;
 }
 
+void PicturePace::set(double fps)
+{
+	if(fps == fps_)
+		return;
+	fps_ = fps;
+	interval_ms_ = fps > 0 ? 1000.0 / fps * kFaster : 0;
+	due_ms_ = 0;
+}
+
+void PicturePace::taken(double now_ms)
+{
+	// Late pictures start the clock anew. The small lateness of the app itself doesn't, or
+	// the pictures would get slower than the stream.
+	if(due_ms_ <= 0 || now_ms > due_ms_ + interval_ms_ * kTolerance || now_ms < due_ms_ - interval_ms_)
+		due_ms_ = now_ms;
+	due_ms_ += interval_ms_;
+}
+
+double PicturePace::wait_ms(double now_ms) const
+{
+	if(interval_ms_ <= 0 || due_ms_ <= 0)
+		return 0;
+	return std::clamp(due_ms_ - now_ms, 0.0, interval_ms_);
+}
+
 } // namespace fp

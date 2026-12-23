@@ -304,13 +304,16 @@ class App
 		double last_present_wait_ms_ = 0;
 		FramePacer frame_pacer_;
 		DisplayTurn display_turn_;
+		PicturePace picture_pace_;
+		double display_hz_ = 60.0;
+		// Whether the renderer lets exactly one picture wait for its turn, so that DisplayTurn
+		// can tell when that is
+		bool one_picture_waits() const;
 		// How long to leave the next picture with the decoder, in ms
 		double picture_wait_ms() const;
-		// Whether pictures can be kept in reserve: where the app shows one per refresh
+		// Whether pictures are kept in reserve right now
 		bool keeps_reserve() const;
-	public:
-		static bool has_smoothness();
-	private:
+		Smoothness smoothness() const { return stream_is_local_ ? settings.smoothness_local : settings.smoothness_remote; }
 		Uint64 refresh_checked_ms_ = 0;
 		std::string settings_path_;
 		std::string screenshot_path_;

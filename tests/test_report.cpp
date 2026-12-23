@@ -539,6 +539,24 @@ TEST(report_says_which_side_of_the_router_the_hold_ups_are_on)
 	CHECK(!mentions(even.summary(), "router here"));
 }
 
+TEST(report_counts_the_seconds_with_hold_ups)
+{
+	StreamReport even, uneven, pauses;
+	run(even, Scenario());
+	CHECK_NEAR(even.summary().held_up_share, 0.0, 1e-9);
+	Scenario sc;
+	sc.late_every = 120; // every other second
+	sc.late_ms = 55;
+	run(uneven, sc);
+	CHECK_NEAR(uneven.summary().held_up_share, 0.5, 0.05);
+	// The console changing screens is none
+	Scenario pause;
+	pause.pause_at_s = 20;
+	pause.pause_ms = 400;
+	run(pauses, pause);
+	CHECK_NEAR(pauses.summary().held_up_share, 0.0, 1e-9);
+}
+
 TEST(report_names_this_device)
 {
 	// Decoding needs 14 ms of the 16.7 there are, and pictures wait for the app
