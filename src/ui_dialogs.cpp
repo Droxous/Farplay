@@ -273,7 +273,9 @@ void App::draw_pair_dialog()
 		ImGui::Separator();
 	}
 
-	if(pair_.console.ps5)
+	if(beside && !pair_.error.empty())
+		error_text(pair_.error); // further down it would be out of sight
+	else if(pair_.console.ps5)
 		text_dim_wrapped("On the PS5, open Settings > System > Remote Play > Link Device and enter the 8 digits shown there.");
 	else
 		text_dim_wrapped("On the PS4, open Settings > Remote Play Connection Settings > Add Device and enter the 8 digits shown there.");
@@ -301,7 +303,8 @@ void App::draw_pair_dialog()
 		ImGui::SameLine();
 		text_dim("Pairing...");
 	}
-	error_text(pair_.error);
+	if(!beside)
+		error_text(pair_.error);
 	if(beside)
 		ImGui::EndChild();
 

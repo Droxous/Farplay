@@ -100,7 +100,10 @@ AudioPacer::Step AudioPacer::push(int queued_ms, int block_ms, int late_ms)
 		}
 		// Nothing is playing: a moment of quiet first, so the blocks that follow have a
 		// cushion behind them instead of each one being played the instant it arrives. What was
-		// due while this one was late comes right behind it, and is a part of that cushion.
+		// due while this one was late comes right behind it, and is a part of that cushion. Not
+		// after a long pause: then nothing was due, or so much comes that it is dropped anyway.
+		if(late_ms > cushion_ms_ + kDropAboveMs)
+			late_ms = 0;
 		primed_ = true;
 		step.silence_ms = std::max(cushion_ms_ - std::max(late_ms, 0), kCushionMinMs);
 		ratio_ = 1.0f;

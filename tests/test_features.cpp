@@ -594,9 +594,10 @@ TEST(automatic_bitrate_goes_back_when_less_data_didnt_help)
 {
 	VideoSettings v = VideoSettings::internet_default(); // 720p
 	LearnedBitrates learned;
+	double carries = 99999; // kbit/s
 	auto stream = [&](double unstable, double seconds = 1200) {
 		v.bitrate = v.automatic_bitrate(false, learned);
-		learned.of(720) = next_automatic_bitrate(v, false, unstable, seconds, v.bitrate * 0.9, 0, &learned.fall(720));
+		learned.of(720) = next_automatic_bitrate(v, false, unstable, seconds, std::min(v.bitrate * 0.9, carries), 0, &learned.fall(720));
 		return learned.of(720);
 	};
 	// A Wi-Fi that drops out now and then does so at any bitrate
@@ -624,6 +625,30 @@ TEST(automatic_bitrate_goes_back_when_less_data_didnt_help)
 	CHECK_EQ(stream(0.16), 3400);
 	CHECK_EQ(stream(0.17), 3333);
 	CHECK_EQ(stream(0.17), 3333);
+	// Also when a game that is rarely busy makes the trouble look the same at every step
+	learned = LearnedBitrates();
+	carries = 3500;
+	CHECK_EQ(stream(0.15), 6000);
+	CHECK_EQ(stream(0.15), 4500);
+	CHECK_EQ(stream(0.15), 3400);
+	CHECK_EQ(stream(0.02), 3400);
+	carries = 99999;
+
+	// Taken down by a version that didn't remember where it began: tried once more from there
+	Settings old;
+	CHECK(old.from_json(R"({"version":2,"video":{"learned_bitrate_local":[0,0,0,20000],"learned_bitrate_remote":[0,0,3333,0]}})"));
+	CHECK_EQ(old.learned_bitrate_local.fall(1080).from, 0); // it had gone up there
+	learned = old.learned_bitrate_remote;
+	CHECK_EQ(stream(0.02), 3333); // all is well as it is
+	learned = old.learned_bitrate_remote;
+	CHECK_EQ(stream(0.09), 8000);
+	CHECK(loaded.from_json(old.to_json()));
+	CHECK_EQ(loaded.learned_bitrate_remote.fall(720).from, 8000);
+	learned = LearnedBitrates();
+	learned.of(720) = 3333;
+	old.learned_bitrate_remote = learned;
+	CHECK(loaded.from_json(old.to_json())); // from now on it is written down that there is nothing to it
+	CHECK_EQ(loaded.learned_bitrate_remote.fall(720).from, 0);
 
 	CHECK(loaded.from_json(R"({"version":2,"video":{"bitrate_fall_local":[1,[1,2],[1,2,"x"],[8000,-5,1]],"bitrate_fall_remote":7}})"));
 	CHECK_EQ(loaded.learned_bitrate_local.fall(1080).from, 8000);

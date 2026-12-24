@@ -157,7 +157,6 @@ TEST(the_core_still_says_it_in_these_words)
 	const std::string source = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/streamconnection.c");
 	CHECK(source.find("CHIAKI_LOGE(stream_connection->log, \"StreamConnection failed to send heartbeat\")") != std::string::npos);
 	const std::string stun = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/remote/stun.h");
-	CHECK(stun.find("CHIAKI_LOGV(log, \"Got response from STUN server %s:%d\"") != std::string::npos);
 	CHECK(stun.find("Failed to receive STUN response, error was ") != std::string::npos);
 	CHECK(stun.find("CHIAKI_LOGE(log, \"Failed to get external address from any STUN server.\")") != std::string::npos);
 	const std::string pairing = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/regist.c");
@@ -169,31 +168,34 @@ TEST(the_core_still_says_it_in_these_words)
 
 TEST(a_network_that_blocks_the_way_is_told_from_missing_names)
 {
+	using Sign = StunWatch::Sign;
 	const char *no_answer = "remote/stun.h: Failed to receive STUN response, error was 11 (Resource temporarily unavailable)";
+	const char *nobody = "Failed to get external address from any STUN server.";
 	{
-		// Names that aren't known fail at once, and in the end one of them answers
+		// Names that aren't known, and in the end nobody was asked: there is no network at all
 		StunWatch watch;
 		for(int i = 0; i < 20; i++)
-			CHECK(!watch.heard("Failed to get external address from stun.example.org:3478, retrying with another STUN server...", 1000));
-		CHECK(!watch.heard("Got response from STUN server stun.example.net:3478", 1100));
-		for(int i = 0; i < 20; i++)
-			CHECK(!watch.heard(no_answer, 2000 + 5000 * (uint64_t)i)); // the ones after it are about something else
+			CHECK(watch.heard("Failed to get external address from stun.example.org:3478, retrying with another STUN server...", 1000) == Sign::None);
+		CHECK(watch.heard(nobody, 1100) == Sign::None);
 	}
 	{
 		// Nobody answers, five seconds each
 		StunWatch watch;
-		CHECK(!watch.heard(no_answer, 5000));
-		CHECK(!watch.heard(no_answer, 10000));
-		CHECK(!watch.heard(no_answer, 15000));
-		CHECK(watch.heard(no_answer, 20000));
-		CHECK(!watch.heard(no_answer, 25000)); // said once
+		CHECK(watch.heard(no_answer, 5000) == Sign::None);
+		CHECK(watch.heard(no_answer, 10000) == Sign::None);
+		CHECK(watch.heard(no_answer, 15000) == Sign::None);
+		CHECK(watch.heard(no_answer, 20000) == Sign::Quiet);
+		CHECK(watch.heard(no_answer, 25000) == Sign::None); // said once
+		// The last ones may answer on another port, so it isn't over before all were asked
+		CHECK(watch.heard(nobody, 60000) == Sign::Blocked);
+		CHECK(watch.heard(nobody, 60001) == Sign::None);
 	}
 	{
 		// Several at the same time say no more than one
 		StunWatch watch;
 		for(int i = 0; i < 10; i++)
-			CHECK(!watch.heard(no_answer, 5000));
-		CHECK(watch.heard("Failed to get external address from any STUN server.", 5001));
+			CHECK(watch.heard(no_answer, 5000) == Sign::None);
+		CHECK(watch.heard(nobody, 5001) == Sign::Blocked);
 	}
 }
 

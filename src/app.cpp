@@ -92,8 +92,8 @@ const Uint64 kPatienceInternetMs = 60000;
 const int kReachedAtMost = 3;
 // A console that hasn't answered for so long isn't on this network any more
 const Uint64 kGoneFromHomeMs = 8000;
-// A silence no broken connection explains: this device was asleep
-const Uint64 kSleptMs = 5 * 60 * 1000;
+// The loop never stands still for so long: this device was asleep
+const int64_t kSleptS = 5 * 60;
 // Pictures of a running stream are never further apart than this (30 a second is 33 ms)
 const Uint64 kPictureFlowMs = 50;
 
@@ -1207,7 +1207,7 @@ void App::wake_console(const ConsoleEntry &console)
 	Discovery::wakeup(console.address, reg->regist_key.data(), reg->is_ps5());
 }
 
-void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only, bool patient)
+void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only, bool patient, bool went_psn)
 {
 	if(session_ || flow_.phase != ConnectPhase::Idle)
 		return;
@@ -1219,7 +1219,8 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		// starts as soon as that has ended
 		pending_connect_.active = true;
 		pending_connect_.console = console;
-		pending_connect_.psn = force_psn;
+		pending_connect_.psn = force_psn || went_psn;
+		pending_connect_.psn_forced = force_psn;
 		pending_connect_.controller_only = controller_only;
 		pending_connect_.patient = patient;
 		flow_ = ConnectFlow();
@@ -1231,7 +1232,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 	}
 	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
 	bool psn_ready = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
-	bool can_local = !console.address.empty() && !force_psn;
+	bool can_local = !console.address.empty() && !force_psn && (!went_psn || (console.discovered && reg));
 	// The address of a console that doesn't answer there is of no use when the account can
 	// reach it. It gets a moment to answer after the start, though.
 	if(can_local && console.remote_only() && !console.duid.empty() && psn_ready && (console.ps5 || reg)
@@ -1245,6 +1246,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		flow_.console = console;
 		flow_.controller_only = controller_only;
 		flow_.patient = patient;
+		flow_.went_psn = went_psn;
 		flow_.phase = ConnectPhase::Looking;
 		flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
 		flow_.status = "Looking for " + console.name + " on this network...";
@@ -1276,6 +1278,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 	flow_.console = console;
 	flow_.psn = !can_local;
 	flow_.psn_forced = force_psn;
+	flow_.seen_ms = console.discovered ? SDL_GetTicks() : 0;
 	flow_.controller_only = controller_only;
 	flow_.patient = patient;
 	flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
@@ -1467,11 +1470,11 @@ void App::retry_after_failure(bool harder)
 {
 	try_harder_ = try_harder_ || harder;
 	const ConsoleEntry console = flow_.console;
-	const bool psn = flow_.psn, controller_only = flow_.controller_only;
+	const bool psn = flow_.psn, forced = flow_.psn_forced, controller_only = flow_.controller_only;
 	failure_ = ConnectFailure();
 	// Whatever connect_to decides, a dialog perhaps, it starts from here
 	screen_ = Screen::Home;
-	connect_to(as_known_now(console), psn, controller_only);
+	connect_to(as_known_now(console), forced, controller_only, false, psn);
 	request_redraw();
 }
 
@@ -1853,6 +1856,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 {
 	bool was_connected = session_connected_once_;
 	bool psn = flow_.psn;
+	const bool forced = flow_.psn_forced;
 	bool controller_only = flow_.controller_only;
 	const StreamSession::Stage stage = session_ ? session_->stage() : StreamSession::Stage::Stream;
 	if(was_connected && !controller_only)
@@ -1909,7 +1913,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	const bool unreached = !psn && !was_connected && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN && session_ && !session_->reached_console();
 	const bool patient = flow_.patient && stream_connected_ms_;
 	const bool network_blocks = session_ && session_->network_blocks();
-	const bool slept = was_connected && session_ && session_->take_silence_ms() > kSleptMs;
+	const bool slept = was_connected && slept_until_ms_ > stream_connected_ms_ && now - slept_until_ms_ < 60000;
 	const Screen seen = screen_;
 	end_session();
 	if(quit_after_stream_)
@@ -1954,6 +1958,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		pending_connect_.active = true;
 		pending_connect_.console = console;
 		pending_connect_.psn = psn;
+		pending_connect_.psn_forced = forced;
 		pending_connect_.controller_only = controller_only;
 		pending_connect_.patient = true;
 		flow_ = ConnectFlow();
@@ -1990,8 +1995,8 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	}
 	else
 		// Not in the middle of changing a setting
-		show_confirm(title, text, "Reconnect", [this, console, psn, controller_only] {
-			connect_to(as_known_now(console), psn, controller_only);
+		show_confirm(title, text, "Reconnect", [this, console, psn, forced, controller_only] {
+			connect_to(as_known_now(console), forced, controller_only, false, psn);
 		});
 }
 
@@ -2058,6 +2063,9 @@ void App::update_connect_flow()
 		return;
 	}
 	note_connect_step();
+	const ConsoleEntry *at_home = find_console(flow_.console.key());
+	if(at_home && at_home->discovered)
+		flow_.seen_ms = now;
 	switch(flow_.phase)
 	{
 		case ConnectPhase::Looking:
@@ -2067,10 +2075,10 @@ void App::update_connect_flow()
 			if(!found && now - discovery_started_ms_ < kLookFirstMs)
 				break;
 			const ConsoleEntry console = current ? *current : flow_.console;
-			const bool controller_only = flow_.controller_only, patient = flow_.patient;
+			const bool controller_only = flow_.controller_only, patient = flow_.patient, went_psn = flow_.went_psn;
 			flow_.phase = ConnectPhase::Idle;
 			screen_ = Screen::Home; // connect_to may have something to ask
-			connect_to(console, false, controller_only, patient);
+			connect_to(console, false, controller_only, patient, went_psn);
 			break;
 		}
 		case ConnectPhase::WaitingAfterWake:
@@ -2109,16 +2117,17 @@ void App::update_connect_flow()
 				// It is in the same house after all: the network was only slower than this app
 				const bool home = flow_.psn && !flow_.psn_forced && current && current->discovered && current->registered;
 				// Or the other way round: this device is on another network now
-				const bool away = !flow_.psn && current && current->remote_only() && current->address.empty() && !current->duid.empty()
+				const bool away = !flow_.psn && !flow_.went_over && current && current->remote_only() && current->address.empty() && !current->duid.empty()
 					&& (current->ps5 || current->registered) && settings.psn_signed_in() && !settings.psn_refresh_token.empty()
-					&& now - discovery_started_ms_ > kGoneFromHomeMs;
+					&& now - std::max(discovery_started_ms_, flow_.seen_ms) > kGoneFromHomeMs;
 				if(home || away)
 				{
 					const ConsoleEntry console = *current;
-					const bool controller_only = flow_.controller_only, patient = flow_.patient;
+					const bool controller_only = flow_.controller_only, patient = flow_.patient, went_over = flow_.went_over || away;
 					flow_.phase = ConnectPhase::Idle;
 					screen_ = Screen::Home;
 					connect_to(console, false, controller_only, patient);
+					flow_.went_over = went_over;
 					break;
 				}
 				if(current && !current->address.empty())
@@ -2422,17 +2431,20 @@ void App::start_pairing()
 				return;
 			if(result != Registration::Result::Success)
 			{
-				const std::string who = settings.psn_online_id.empty() ? "the account signed in here" : "the account " + settings.psn_online_id;
+				const bool typed = settings.psn_account_id.empty();
+				const std::string who = typed ? "the account whose ID is entered here" : settings.psn_online_id.empty() ? "the account signed in here"
+					: "the account " + settings.psn_online_id;
 				if(result == Registration::Result::NoPage)
 					pair_.error = "The console isn't showing the page with the code, or can't be reached. Open the page again and enter the code it shows then.";
 				else if(result == Registration::Result::WrongCode)
 					pair_.error = "The console didn't accept the code. Enter the one it shows now: it changes each time the page is opened. "
 						"The page has to be opened with " + who + ".";
 				else if(result == Registration::Result::WrongAccount)
-					pair_.error = "The console doesn't know " + who + ". Open the page there with that account, or sign in here with the one that is used there.";
+					pair_.error = "The console doesn't know " + who
+						+ (typed ? ". Check the ID, or sign in to have it filled in." : ". Open the page there with that account, or sign in here with the one that is used there.");
 				else
 					pair_.error = "Pairing failed. Check the code, and that the console is still showing the Link Device screen. "
-						"The account signed in here must be the one on the console.";
+						"The page has to be opened with " + who + ".";
 				pair_.pin[0] = 0;
 				return;
 			}
@@ -2524,6 +2536,7 @@ void App::handle_event(const SDL_Event &event)
 				resume_offer_ = true;
 				resume_console_ = flow_.console;
 				resume_psn_ = flow_.psn;
+				resume_psn_forced_ = flow_.psn_forced;
 				resume_controller_only_ = flow_.controller_only;
 			}
 			if(session_ && !pending_session_delete_)
@@ -2767,6 +2780,10 @@ bool App::iterate()
 {
 	if(!initialized_)
 		return false;
+	const int64_t time_s = unix_time();
+	if(last_turn_s_ && time_s - last_turn_s_ > kSleptS)
+		slept_until_ms_ = SDL_GetTicks();
+	last_turn_s_ = time_s;
 	run_main_queue();
 
 	if(pending_session_delete_)
@@ -2786,8 +2803,8 @@ bool App::iterate()
 	{
 		resume_offer_ = false;
 		show_confirm("The stream has ended", "Apps in the background can't keep a stream open, so it was ended when Farplay was left.", "Reconnect",
-			[this, console = resume_console_, psn = resume_psn_, controller_only = resume_controller_only_] {
-				connect_to(as_known_now(console), psn, controller_only, true);
+			[this, console = resume_console_, psn = resume_psn_, forced = resume_psn_forced_, controller_only = resume_controller_only_] {
+				connect_to(as_known_now(console), forced, controller_only, true, psn);
 			});
 	}
 	if(pending_connect_.active && !session_ && !session_ending() && flow_.phase == ConnectPhase::Idle)
@@ -2798,7 +2815,7 @@ bool App::iterate()
 		screen_ = Screen::Home;
 		ConsoleEntry *current = find_console(pending.console.key());
 		// The search for consoles rests during a stream, so the list may have lost the address
-		connect_to(current && (pending.psn || !current->address.empty()) ? ConsoleEntry(*current) : pending.console, pending.psn, pending.controller_only, pending.patient);
+		connect_to(current && (pending.psn || !current->address.empty()) ? ConsoleEntry(*current) : pending.console, pending.psn_forced, pending.controller_only, pending.patient, pending.psn);
 		if(flow_.phase == ConnectPhase::Idle)
 			continue_recording_ = false;
 		request_redraw();
@@ -3447,6 +3464,7 @@ void App::reconnect_stream()
 	pending_connect_.active = true;
 	pending_connect_.console = flow_.console;
 	pending_connect_.psn = flow_.psn;
+	pending_connect_.psn_forced = flow_.psn_forced;
 	pending_connect_.controller_only = flow_.controller_only;
 	pending_connect_.patient = true;
 	flow_cancelled_ = true;

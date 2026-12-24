@@ -197,7 +197,8 @@ class App
 
 		// Connection flow
 		// patient: keep trying for a while instead of giving up at the first failure
-		void connect_to(const ConsoleEntry &console, bool force_psn = false, bool controller_only = false, bool patient = false);
+		// went_psn: it had to go over the internet last time. At home only if the console answers there now.
+		void connect_to(const ConsoleEntry &console, bool force_psn = false, bool controller_only = false, bool patient = false, bool went_psn = false);
 		// The console can't be reached from here: says why, and what helps
 		void explain_unreachable(const ConsoleEntry &console, bool controller_only);
 		void begin_local_session();
@@ -334,7 +335,7 @@ class App
 		// The stream that ended because the app went to the background
 		bool resume_offer_ = false;
 		ConsoleEntry resume_console_;
-		bool resume_psn_ = false, resume_controller_only_ = false;
+		bool resume_psn_ = false, resume_psn_forced_ = false, resume_controller_only_ = false;
 		// The last input came from a controller: show where it is on the screen
 		bool pad_navigation_ = false;
 		bool key_navigation_ = false;
@@ -477,6 +478,9 @@ class App
 			ConsoleEntry console;
 			bool psn = false;
 			bool psn_forced = false; // asked for, although it may be right here
+			bool went_psn = false;   // while it is looked for: see connect_to
+			bool went_over = false;  // from home to the internet, once in one attempt
+			Uint64 seen_ms = 0;      // when it last answered on this network
 			Uint64 started_ms = 0;
 			Uint64 phase_started_ms = 0;
 			Uint64 last_wake_ms = 0;
@@ -517,7 +521,7 @@ class App
 		{
 			bool active = false;
 			ConsoleEntry console;
-			bool psn = false;
+			bool psn = false, psn_forced = false;
 			bool controller_only = false;
 			bool patient = false;
 		};
@@ -550,6 +554,9 @@ class App
 		// The pointer is held by the stream (mouse as camera)
 		bool mouse_captured_ = false;
 		Uint64 last_auto_reconnect_ms_ = 0;
+		// By the time of day, as the other clocks stand still while a Mac or a Linux device sleeps
+		int64_t last_turn_s_ = 0;
+		Uint64 slept_until_ms_ = 0;
 		// Once a second while streaming: is the connection struggling, is the controller running low
 		Uint64 health_checked_ms_ = 0;
 		int health_frames_lost_ = 0;

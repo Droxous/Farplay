@@ -786,6 +786,7 @@ TEST(report_is_shortened_for_passing_on)
 
 TEST(report_tells_lost_pictures_from_a_pause_of_the_console)
 {
+	for(double a_second : {60.0, 30.0}) // a game that makes fewer than were asked for
 	for(bool lost : {true, false})
 	{
 		StreamReport report;
@@ -797,7 +798,7 @@ TEST(report_tells_lost_pictures_from_a_pause_of_the_console)
 		for(double t = 0; t < 120000; t += 10)
 		{
 			report.sound_arrived(ns(t)); // goes on all the time
-			for(; next <= t; next += 1000 / 60.0)
+			for(; next <= t; next += 1000 / a_second)
 			{
 				if(next >= 60000 && next < 61200)
 				{
@@ -813,7 +814,8 @@ TEST(report_tells_lost_pictures_from_a_pause_of_the_console)
 		CHECK_EQ(s.pauses, (uint64_t)1);
 		CHECK_EQ(s.pauses_lost, (uint64_t)(lost ? 1 : 0));
 		CHECK_EQ(s.pauses_with_sound, (uint64_t)(lost ? 0 : 1));
-		CHECK_EQ(s.trouble, lost);
+		if(a_second > 59) // fewer than asked for are worth a word of their own
+			CHECK_EQ(s.trouble, lost);
 	}
 }
 

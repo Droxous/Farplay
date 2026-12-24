@@ -225,7 +225,11 @@ TEST(audio_pacer_counts_what_comes_right_behind_a_late_block)
 		// Held up for a tenth of a second: the blocks of that time are there in a moment
 		CHECK_EQ(pacer.push(0, 10, 100).silence_ms, AudioPacer::kCushionMinMs);
 		pacer.push(pacer.cushion_ms(), 10);
-		const int full = pacer.push(0, 10, 0).silence_ms;
+		int full = pacer.push(0, 10, 0).silence_ms;
+		CHECK_EQ(full, pacer.cushion_ms());
+		// The console paused for a second: nothing comes behind this one
+		pacer.push(pacer.cushion_ms(), 10);
+		full = pacer.push(0, 10, 1000).silence_ms;
 		CHECK_EQ(full, pacer.cushion_ms());
 	}
 }

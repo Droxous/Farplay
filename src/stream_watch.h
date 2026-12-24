@@ -102,28 +102,38 @@ class FailedHeartbeats
 };
 
 // Listens to the core while it asks one STUN server after another how this network looks from
-// outside. Behind a network that lets nothing of the kind through, it goes on for two minutes.
+// outside. Behind a network that lets nothing of the kind through, that takes up to two minutes.
+// Some networks only block the usual port, and the servers with another one come last.
 class StunWatch
 {
 	public:
-		// With every line of its log. True once, when the network is what is in the way.
-		bool heard(const char *text, uint64_t now_ms)
+		enum class Sign
+		{
+			None,
+			Quiet,   // several said nothing: it looks as if the network were in the way
+			Blocked, // all of them were asked, and it is
+		};
+
+		// With every line of its log. Each sign comes once.
+		Sign heard(const char *text, uint64_t now_ms)
 		{
 			if(over_)
-				return false;
-			if(strstr(text, "Got response from STUN server"))
-				over_ = true;
-			else if(strstr(text, "Failed to get external address from any STUN server"))
-				return over_ = true;
-			// A server whose name isn't known says nothing about the network
-			else if(strstr(text, "Failed to receive STUN response"))
+				return Sign::None;
+			if(strstr(text, "Failed to get external address from any STUN server"))
 			{
-				if(silent_++ == 0)
-					first_ms_ = now_ms;
-				if(silent_ >= kSilent && now_ms - first_ms_ >= kSilentMs)
-					return over_ = true;
+				over_ = true;
+				// Without any network nobody was even asked
+				return silent_ ? Sign::Blocked : Sign::None;
 			}
-			return false;
+			// A server whose name isn't known says nothing about the network
+			if(!strstr(text, "Failed to receive STUN response"))
+				return Sign::None;
+			if(silent_++ == 0)
+				first_ms_ = now_ms;
+			if(quiet_ || silent_ < kSilent || now_ms - first_ms_ < kSilentMs)
+				return Sign::None;
+			quiet_ = true;
+			return Sign::Quiet;
 		}
 
 		static constexpr int kSilent = 4;
@@ -131,8 +141,10 @@ class StunWatch
 
 	private:
 		std::atomic<bool> over_{false};
-		int silent_ = 0; // the thread that asks, as the next one
+		// Of the thread that asks
+		int silent_ = 0;
 		uint64_t first_ms_ = 0;
+		bool quiet_ = false;
 };
 
 // Keeps the streaming core's count of sound packets right.

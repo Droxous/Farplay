@@ -71,7 +71,9 @@ int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable
 		else if(fall->useless && unstable < 2 * fall->unstable)
 			return now;
 		else if(fall->useless || !fall->from)
-			*fall = BitrateFall{now, unstable, false};
+			// Where not even that much came in, the limit may be more than the connection carries,
+			// and then this says nothing about the use of less data
+			*fall = peak_kbps >= now * 0.7 ? BitrateFall{now, unstable, false} : BitrateFall();
 		else if(stream_seconds >= 300 && now <= fall->from * 0.6 && unstable < 300 && unstable > fall->unstable * 0.7)
 		{
 			fall->useless = true;
@@ -974,6 +976,17 @@ bool Settings::from_json(const std::string &text)
 			for(size_t i = 0; i < learned->kbps.size() && i < list->size(); i++)
 				if((*list)[i].is_number_integer())
 					learned->kbps[i] = (int)std::clamp<int64_t>((*list)[i].get<int64_t>(), 0, 99999);
+			// Files from before don't say where it began. Where there still is trouble, the usual
+			// is tried once more to find out whether less data was of any use.
+			const bool home = learned == &learned_bitrate_local;
+			for(int resolution : {360, 540, 720, 1080})
+			{
+				VideoSettings v;
+				v.resolution = resolution;
+				const int start = v.automatic_bitrate(home, 0), now = learned->of(resolution);
+				if(now > 0 && now < start && !it->contains(home ? "bitrate_fall_local" : "bitrate_fall_remote"))
+					learned->fall(resolution) = BitrateFall{start, 0, false};
+			}
 		}
 		falls_from_json(*it, "bitrate_fall_local", learned_bitrate_local);
 		falls_from_json(*it, "bitrate_fall_remote", learned_bitrate_remote);

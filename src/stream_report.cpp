@@ -419,8 +419,9 @@ StreamReport::Summary StreamReport::summary_locked() const
 		bool dry = false;
 		for(size_t k = from; k <= to; k++)
 			dry = dry || rows_[k].audio_dry > 0 || rows_[k].sound_gap_max > kPauseMs / 2;
-		// Sound is small and gets through where pictures don't. Their numbers tell.
-		if(!dry && (double)row.missing >= 0.5 * row.gap_max / 1000.0 * std::max(setup_.fps, 1))
+		// Sound is small and gets through where pictures don't. Their numbers tell. A stream set
+		// to 60 a second may only carry 30 or fewer.
+		if(!dry && (double)row.missing >= 0.25 * row.gap_max / 1000.0 * std::max(setup_.fps, 1))
 		{
 			s.pauses_lost++;
 			s.longest_lost_ms = std::max(s.longest_lost_ms, (double)row.gap_max);

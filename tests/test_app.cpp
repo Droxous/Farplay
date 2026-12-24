@@ -34,6 +34,7 @@ typedef socklen_t test_socklen;
 #endif
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -91,8 +92,6 @@ struct StreamSessionTestAccess
 	static bool gave_up(StreamSession &session) { return session.lost_; }
 	// As if the network never got through to the console
 	static void unreached(StreamSession &session) { session.session_.connect_info.host_addrinfo_selected = nullptr; }
-	// As if nothing had come for so long
-	static void silent_for(StreamSession &session, uint64_t ms) { session.longest_gap_ms_ = ms; }
 	// As if it were still looking for a way through PlayStation Network, and the core said this
 	static void path_says(StreamSession &session, const char *text)
 	{
@@ -220,6 +219,31 @@ struct AppTestAccess
 		app.flow_.retry_wait_ms = 0;
 	}
 	static void through_psn(App &app) { app.flow_.psn = true; }
+	static bool forced(App &app) { return app.flow_.psn_forced; }
+	static void ask_for_the_internet(App &app, const ConsoleEntry &console) { app.connect_to(ConsoleEntry(console), true); }
+	// The time for trying again is over, and the last try failed for want of a token
+	static void fail_over_the_internet(App &app)
+	{
+		app.flow_.started_ms -= 70000;
+		token_answer(app, false);
+	}
+	static void token_answer(App &app, bool ok)
+	{
+		auto waiters = std::move(app.psn_token_waiters_);
+		app.psn_token_waiters_.clear();
+		app.psn_token_waiters_.push_back([](bool) {}); // nothing is ever asked of PlayStation Network
+		for(auto &waiter : waiters)
+			waiter(ok);
+	}
+	static Uint64 searching_for(App &app) { return SDL_GetTicks() - app.discovery_started_ms_; }
+	static bool answers_at_home(App &app, const std::string &name)
+	{
+		for(const ConsoleEntry &c : app.consoles_)
+			if(c.name == name)
+				return c.discovered;
+		return false;
+	}
+	static void type_account(App &app, const char *id) { SDL_strlcpy(app.pair_.account_id, id, sizeof(app.pair_.account_id)); }
 	static void connect_patiently(App &app, const ConsoleEntry &console) { app.connect_to(console, false, false, true); }
 	static void pair(App &app, const ConsoleEntry &console) { app.begin_pairing(console); }
 	static void enter_code(App &app, const char *code)
@@ -239,6 +263,8 @@ struct AppTestAccess
 		app.on_session_quit(CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN, "Server shutting down", false);
 	}
 	static void toast(App &app, const std::string &text) { app.toast(text); }
+	// As if the device had slept since the last turn of the loop
+	static void sleep_for(App &app, int seconds) { app.last_turn_s_ -= seconds; }
 	static bool shows(App &app, const char *start)
 	{
 		for(const auto &t : app.toasts_)
@@ -373,7 +399,7 @@ class ConsoleStub
 					struct sockaddr_in from = {};
 					test_socklen from_len = sizeof(from);
 					int n = (int)recvfrom(sock_, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &from_len);
-					if(n < 4 || std::strncmp(buf, "SRCH", 4) != 0)
+					if(n < 4 || muted_ || std::strncmp(buf, "SRCH", 4) != 0)
 						continue;
 					static const char reply[] = "HTTP/1.1 200 Ok\nhost-id:001FA7010203\nhost-type:PS5\nhost-name:Test PS5\n"
 						"host-request-port:997\ndevice-discovery-protocol-version:00030010\nsystem-version:09600004\n";
@@ -390,10 +416,12 @@ class ConsoleStub
 				TEST_CLOSE(sock_);
 		}
 		bool ok() const { return sock_ != TEST_BAD_SOCKET; }
+		// As if it were off, or out of reach
+		void mute(bool on) { muted_ = on; }
 
 	private:
 		test_socket sock_ = TEST_BAD_SOCKET;
-		std::atomic<bool> stop_{false};
+		std::atomic<bool> stop_{false}, muted_{false};
 		std::thread thread_;
 };
 
@@ -2234,16 +2262,24 @@ class PairingStub
 					client_ = accept(asked_, nullptr, nullptr);
 				if(client_ == TEST_BAD_SOCKET || !ready(client_))
 					continue;
-				size_t had = 0; // all of the request first
-				while(ready(client_))
+				// All of the request first: it comes in two parts, and closing before the second
+				// one is here can take the answer back
+				std::string request;
+				size_t all = std::string::npos;
+				for(const Uint64 start = SDL_GetTicks(); request.size() < all && SDL_GetTicks() - start < 5000;)
 				{
+					if(!ready(client_))
+						continue;
 					const int n = (int)recv(client_, buf, sizeof(buf), 0);
 					if(n <= 0)
 						break;
-					had += (size_t)n;
+					request.append(buf, (size_t)n);
+					const size_t end = request.find("\r\n\r\n"), length = request.find("Content-Length: ");
+					if(end != std::string::npos && length < end)
+						all = end + 4 + strtoul(request.c_str() + length + 16, nullptr, 10);
 				}
 				const std::string reply = std::string("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nRP-Application-Reason: ") + reason_ + "\r\n\r\n";
-				if(had)
+				if(!request.empty())
 					send(client_, reply.c_str(), (int)reply.size(), 0);
 				TEST_CLOSE(client_);
 				client_ = TEST_BAD_SOCKET;
@@ -2270,11 +2306,14 @@ TEST(app_says_why_pairing_failed)
 	console.name = "New PS5";
 	console.ps5 = true;
 	console.address = PairingStub::kAddress;
+	const char *typed = nullptr;
 	auto says = [&](const char *reason) {
 		std::unique_ptr<PairingStub> stub = reason ? std::make_unique<PairingStub>(reason) : nullptr;
 		if(stub && !stub->ok())
 			return std::string("no stub");
 		AppTestAccess::pair(app, console);
+		if(typed)
+			AppTestAccess::type_account(app, typed);
 		AppTestAccess::enter_code(app, "12345678");
 		CHECK(run_until(app, 15000, [&] { return !AppTestAccess::pairing(app); }));
 		CHECK_EQ(AppTestAccess::pin(app), std::string());
@@ -2293,6 +2332,16 @@ TEST(app_says_why_pairing_failed)
 	CHECK(code.find("Player_One") != std::string::npos);
 	CHECK(says("80108b02").find("doesn't know the account Player_One") != std::string::npos);
 	CHECK(says("80108bff").find("Pairing failed") != std::string::npos);
+	// Nobody is signed in: then it isn't the fault of an account that is
+	app.settings.psn_account_id.clear();
+	app.settings.psn_online_id.clear();
+	typed = "AAAAAAAAAAA=";
+	for(const char *reason : {"80108b09", "80108b02", "80108bff"})
+	{
+		const std::string text = says(reason);
+		CHECK(text.find("whose ID is entered") != std::string::npos);
+		CHECK(text.find("signed in here") == std::string::npos);
+	}
 }
 
 TEST(app_says_when_the_account_couldnt_be_asked)
@@ -2331,6 +2380,7 @@ TEST(app_says_that_this_network_is_in_the_way)
 	StreamSessionTestAccess::on_its_own(*session);
 	AppTestAccess::through_psn(app);
 	StreamSessionTestAccess::path_says(*session, "Failed to get external address from stun.example.org:3478, retrying with another STUN server...");
+	StreamSessionTestAccess::path_says(*session, "remote/stun.h: Failed to receive STUN response, error was 11 (Resource temporarily unavailable)");
 	CHECK(!AppTestAccess::failed(app));
 	StreamSessionTestAccess::path_says(*session, "Failed to get external address from any STUN server.");
 	CHECK(AppTestAccess::failed(app));
@@ -2408,12 +2458,14 @@ TEST(app_doesnt_bring_a_stream_back_after_a_sleep)
 	App &app = *run.app;
 	for(bool asleep : {true, false})
 	{
-		AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
-		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
-		if(!AppTestAccess::session(app))
+		// The search for consoles rested during the stream
+		CHECK(run_until(app, 15000, [&] { return AppTestAccess::console(app, "Test PS5") != nullptr; }));
+		StreamSession *session = run.stream();
+		CHECK(session != nullptr);
+		if(!session)
 			return;
-		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
-		StreamSessionTestAccess::silent_for(*AppTestAccess::session(app), asleep ? 9ull * 3600 * 1000 : 60000);
+		AppTestAccess::sleep_for(app, asleep ? 9 * 3600 : 60);
+		run_until(app, 1200, [] { return false; }); // it takes a while until the silence is noticed
 		AppTestAccess::drop_stream(app);
 		CHECK_EQ(AppTestAccess::pending(app), !asleep);
 		CHECK_EQ(AppTestAccess::failed(app), asleep);
@@ -2426,6 +2478,95 @@ TEST(app_doesnt_bring_a_stream_back_after_a_sleep)
 			AppTestAccess::cancel(app);
 		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
 	}
+}
+
+// Signed in, but nothing is ever asked of PlayStation Network: somebody waits for the token already
+static void sign_in(App &app)
+{
+	AppTestAccess::set_psn(app, [](bool) {});
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	app.settings.psn_refresh_token = "x";
+	app.settings.psn_token_expiry = 0;
+	AppTestAccess::forget_consoles(app);
+}
+
+TEST(app_comes_home_again_when_it_is_tried_again)
+{
+	AppRun run([](Settings &s) {
+		s.auto_reconnect = true;
+		s.registered_hosts[0].duid = std::string(64, 'a');
+	});
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	sign_in(app);
+	run.step(300);
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	if(!AppTestAccess::session(app))
+		return;
+	// The router starts again: nothing answers any more, and it goes on over the internet
+	AppTestAccess::drop_stream(app);
+	run.stub.mute(true);
+	CHECK(run_until(app, 40000, [&] { return AppTestAccess::psn(app); }));
+	CHECK(!AppTestAccess::forced(app));
+	AppTestAccess::fail_over_the_internet(app);
+	CHECK(AppTestAccess::failed(app));
+	// Tried again too early
+	AppTestAccess::retry(app);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::psn(app); }));
+	CHECK(!AppTestAccess::forced(app));
+	AppTestAccess::token_answer(app, false);
+	CHECK(AppTestAccess::failed(app));
+	// The network is back, and the console is in the next room as before
+	run.stub.mute(false);
+	CHECK(run_until(app, 10000, [&] { return AppTestAccess::answers_at_home(app, "Test PS5"); }));
+	AppTestAccess::retry(app);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	CHECK(!AppTestAccess::psn(app));
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home && !AppTestAccess::session(app); }));
+
+	// Asked for by hand it stays with the internet
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::console(app, "Test PS5") != nullptr; }));
+	AppTestAccess::ask_for_the_internet(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(AppTestAccess::psn(app));
+	AppTestAccess::token_answer(app, false);
+	CHECK(AppTestAccess::failed(app));
+	AppTestAccess::retry(app);
+	run.step(300);
+	CHECK(AppTestAccess::psn(app));
+	CHECK(AppTestAccess::forced(app));
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
+}
+
+TEST(app_stays_at_home_when_the_console_misses_a_moment)
+{
+	AppRun run([](Settings &s) {
+		s.auto_reconnect = true;
+		s.registered_hosts[0].duid = std::string(64, 'a');
+	});
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	sign_in(app);
+	run.step(300);
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	if(!AppTestAccess::session(app))
+		return;
+	AppTestAccess::drop_stream(app);
+	// Long after the search began the console is quiet just when the next try is due
+	CHECK(run_until(app, 40000, [&] { return AppTestAccess::retrying(app) && AppTestAccess::searching_for(app) > 8200; }));
+	run.stub.mute(true);
+	run_until(app, 20000, [&] { return !AppTestAccess::retrying(app); });
+	run.stub.mute(false);
+	CHECK(!AppTestAccess::psn(app));
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
 }
 
 TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
@@ -2443,12 +2584,7 @@ TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
 	if(!run.ok)
 		return;
 	App &app = *run.app;
-	// Somebody waits for the token already, so nothing is asked of PlayStation Network here
-	AppTestAccess::set_psn(app, [](bool) {});
-	app.settings.psn_account_id = "AAAAAAAAAAA=";
-	app.settings.psn_refresh_token = "x";
-	app.settings.psn_token_expiry = 0;
-	AppTestAccess::forget_consoles(app);
+	sign_in(app);
 	run.step(300);
 	// As it was found at home when the stream started
 	ConsoleEntry home;

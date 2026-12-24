@@ -302,8 +302,8 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			return false;
 		}
 		memcpy(info.psn_account_id, account_id.data(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
-		// An answer is only mentioned among the details, which the log itself leaves out
-		chiaki_log_init(&path_log_, app_log()->level_mask | CHIAKI_LOG_ERROR | CHIAKI_LOG_VERBOSE, path_log_cb, this);
+		// Never with the details: there the core takes messages from outside for a format
+		chiaki_log_init(&path_log_, app_log()->level_mask | CHIAKI_LOG_ERROR, path_log_cb, this);
 		holepunch = chiaki_holepunch_session_init(params_.psn_token.c_str(), &path_log_);
 		if(!holepunch)
 		{
@@ -921,8 +921,14 @@ void StreamSession::core_log_cb(ChiakiLogLevel level, const char *text, void *us
 void StreamSession::path_log_cb(ChiakiLogLevel level, const char *text, void *user)
 {
 	StreamSession *self = (StreamSession *)user;
-	if(self->stun_watch_.heard(text, SDL_GetTicks()))
+	const StunWatch::Sign sign = self->stun_watch_.heard(text, SDL_GetTicks());
+	if(sign == StunWatch::Sign::Blocked)
 		self->post([self] { self->network_blocked(); });
+	else if(sign == StunWatch::Sign::Quiet)
+		self->post([self] {
+			if(!self->quit_received_ && !self->stop_requested_ && !self->session_started_)
+				self->status_ = "This network seems to block the connection. Still trying...";
+		});
 	chiaki_log(app_log(), level, "%s", text);
 }
 
