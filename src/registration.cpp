@@ -59,7 +59,9 @@ bool Registration::start(const Params &params, Callback cb, std::string &error)
 		info.psn_online_id = nullptr;
 	}
 
-	ChiakiErrorCode err = chiaki_regist_start(&regist_, app_log(), &info, regist_cb, this);
+	why_ = Result::Failed;
+	chiaki_log_init(&log_, app_log()->level_mask | CHIAKI_LOG_ERROR, log_cb, this);
+	ChiakiErrorCode err = chiaki_regist_start(&regist_, &log_, &info, regist_cb, this);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		error = std::string("Could not start pairing: ") + chiaki_error_string(err);
@@ -75,11 +77,24 @@ void Registration::cancel()
 		chiaki_regist_stop(&regist_);
 }
 
+// What went wrong, the core only says in its log
+void Registration::log_cb(ChiakiLogLevel level, const char *text, void *user)
+{
+	Registration *self = (Registration *)user;
+	if(strstr(text, "Regist search failed"))
+		self->why_ = Result::NoPage;
+	else if(strstr(text, "Reported Application Reason: 0x80108b09"))
+		self->why_ = Result::WrongCode;
+	else if(strstr(text, "Reported Application Reason: 0x80108b02"))
+		self->why_ = Result::WrongAccount;
+	chiaki_log(app_log(), level, "%s", text);
+}
+
 void Registration::regist_cb(ChiakiRegistEvent *event, void *user)
 {
 	Registration *self = (Registration *)user;
 	RegisteredHost host;
-	Result result = Result::Failed;
+	Result result = self->why_;
 	switch(event->type)
 	{
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS:

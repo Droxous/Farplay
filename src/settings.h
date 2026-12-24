@@ -55,13 +55,26 @@ enum class MouseMode { Touchpad = 0, Camera = 1, Off = 2 };
 // Turning the controller (or the phone) moves the camera: never, always, or while L2 is held
 enum class GyroAim { Off = 0, Always = 1, WhileL2 = 2 };
 
+// What taking an automatic bitrate down has brought. A Wi-Fi that drops out now and then does so
+// at any bitrate, and would have every stream take off another quarter.
+struct BitrateFall
+{
+	int from = 0;         // kbit/s where it began, 0 = it isn't on its way down
+	int unstable = 0;     // how much of the stream was unstable there, in thousandths
+	bool useless = false; // much less data didn't help: it is something else
+	bool operator==(const BitrateFall &o) const { return from == o.from && unstable == o.unstable && useless == o.useless; }
+};
+
 // What automatic bitrate has learned at one place (home or away): for each resolution by
 // itself, as what is carried at 360p says little about 1080p. In kbit/s, 0 = nothing yet.
 struct LearnedBitrates
 {
 	std::array<int, 4> kbps{}; // 360p, 540p, 720p, 1080p
-	int &of(int resolution) { return kbps[resolution <= 360 ? 0 : resolution <= 540 ? 1 : resolution <= 720 ? 2 : 3]; }
-	int of(int resolution) const { return const_cast<LearnedBitrates *>(this)->of(resolution); }
+	std::array<BitrateFall, 4> falls{};
+	static size_t index(int resolution) { return resolution <= 360 ? 0 : resolution <= 540 ? 1 : resolution <= 720 ? 2 : 3; }
+	int &of(int resolution) { return kbps[index(resolution)]; }
+	int of(int resolution) const { return kbps[index(resolution)]; }
+	BitrateFall &fall(int resolution) { return falls[index(resolution)]; }
 };
 
 struct VideoSettings
@@ -102,7 +115,9 @@ int next_quality_step(int step, double unstable_fraction, double stream_seconds)
 // reached hasn't shown that more would work.
 // held_up_fraction: the part of the stream in which pictures came late in bunches, although
 // none were lost (see StreamReport::Summary::held_up_share).
-int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction = 0);
+// fall: remembers from one stream to the next whether going down helped. When two steps down
+// left things as they were, it goes back to where it began.
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction = 0, BitrateFall *fall = nullptr);
 // From here on hold-ups are frequent
 constexpr double kOftenHeldUp = 0.3;
 

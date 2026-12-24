@@ -27,7 +27,8 @@ class AudioPacer
 
 		// Called for every block of sound before it is queued.
 		// queued_ms: sound waiting to be played right now. block_ms: length of the new block.
-		Step push(int queued_ms, int block_ms);
+		// late_ms: how much later than expected it came. As much sound again comes right behind it.
+		Step push(int queued_ms, int block_ms, int late_ms = 0);
 		void reset();
 
 		// The least amount of queued sound the pacer currently aims to keep

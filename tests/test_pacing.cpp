@@ -207,6 +207,29 @@ TEST(audio_pacer_starts_with_a_cushion)
 	CHECK(!second.clear);
 }
 
+TEST(audio_pacer_counts_what_comes_right_behind_a_late_block)
+{
+	for(bool grown : {false, true})
+	{
+		AudioPacer pacer;
+		pacer.push(0, 10);
+		// Sound that keeps running dry gets the largest cushion
+		for(int i = 0; grown && i < 20; i++)
+		{
+			pacer.push(40, 10);
+			pacer.push(0, 10);
+		}
+		const int cushion = pacer.cushion_ms();
+		CHECK_EQ(cushion, grown ? AudioPacer::kCushionMaxMs : AudioPacer::kCushionMinMs);
+		pacer.push(cushion, 10);
+		// Held up for a tenth of a second: the blocks of that time are there in a moment
+		CHECK_EQ(pacer.push(0, 10, 100).silence_ms, AudioPacer::kCushionMinMs);
+		pacer.push(pacer.cushion_ms(), 10);
+		const int full = pacer.push(0, 10, 0).silence_ms;
+		CHECK_EQ(full, pacer.cushion_ms());
+	}
+}
+
 TEST(audio_pacer_is_quiet_on_a_steady_stream)
 {
 	AudioSim sim;

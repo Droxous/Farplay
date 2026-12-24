@@ -90,6 +90,10 @@ const Uint64 kPatienceHomeMs = 45000;
 const Uint64 kPatienceInternetMs = 60000;
 // Each of these wakes the console and looks for a route again
 const int kReachedAtMost = 3;
+// A console that hasn't answered for so long isn't on this network any more
+const Uint64 kGoneFromHomeMs = 8000;
+// A silence no broken connection explains: this device was asleep
+const Uint64 kSleptMs = 5 * 60 * 1000;
 // Pictures of a running stream are never further apart than this (30 a second is 33 ms)
 const Uint64 kPictureFlowMs = 50;
 
@@ -439,7 +443,7 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
 	// What closing the window means is decided here (see close_requested)
 	SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
-	// The display stays on during a stream, and only then
+	// The display stays on during a stream and while one is being set up, and only then (see iterate)
 	SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
 
 	if(!wake_target_.empty())
@@ -884,6 +888,17 @@ ConsoleEntry *App::find_console(const std::string &key)
 	return nullptr;
 }
 
+// The console as the list has it now. An address it was reached at before is kept as a last
+// resort: the list only has one while the console answers.
+ConsoleEntry App::as_known_now(const ConsoleEntry &before)
+{
+	const ConsoleEntry *current = find_console(before.key());
+	ConsoleEntry console = current ? *current : before;
+	if(console.address.empty())
+		console.address = before.address;
+	return console;
+}
+
 void App::refresh_consoles()
 {
 	consoles_dirty_ = false;
@@ -1134,7 +1149,8 @@ void App::set_mini(bool mini)
 
 void App::toast(const std::string &text)
 {
-	toasts_.push_back({text, SDL_GetTicks() + 3500});
+	// Long enough to read it, even with a path or the way through the settings in it
+	toasts_.push_back({text, SDL_GetTicks() + std::clamp<Uint64>(2000 + 60 * (Uint64)text.size(), 3500, 12000)});
 	if(toasts_.size() > 3)
 		toasts_.erase(toasts_.begin());
 	request_redraw();
@@ -1300,7 +1316,11 @@ void App::explain_unreachable(const ConsoleEntry &console, bool controller_only)
 	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
 	const bool signed_in = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
 	const std::string here = console.name + " isn't answering on this network. If you are at home, check that it is on or in rest mode and "
-		"connected to the same network. If it is switched off completely, it has to be turned on with its power button.";
+		"connected to the same network. If it is switched off completely, it has to be turned on with its power button."
+#if defined(SDL_PLATFORM_IOS)
+		" Farplay also has to be allowed to use the local network (Settings > Privacy & Security > Local Network)."
+#endif
+		;
 	const std::string address = "If the console is on another network segment or behind a VPN, add its address with the + button.";
 	if(!signed_in && (console.psn || !console.duid.empty() || (reg && console.ps5)))
 	{
@@ -1323,6 +1343,9 @@ void App::explain_unreachable(const ConsoleEntry &console, bool controller_only)
 	}
 	if(!console.ps5)
 		show_message(console.name + " wasn't found", here + " A PS4 can only be played on its own network.\n\n" + address);
+	else if(signed_in && !psn_listed_ && !psn_devices_error_.empty())
+		show_message(console.name + " wasn't found", here + "\n\nWhether it can be reached over the internet isn't known either: your account couldn't be asked. "
+			"Check the internet connection.");
 	else if(signed_in)
 		show_message(console.name + " wasn't found", here + "\n\nIt isn't among the consoles your account can reach over the internet either. "
 			"Pair with it on your home network once, and check that Remote Play is enabled on it.\n\n" + address);
@@ -1448,8 +1471,7 @@ void App::retry_after_failure(bool harder)
 	failure_ = ConnectFailure();
 	// Whatever connect_to decides, a dialog perhaps, it starts from here
 	screen_ = Screen::Home;
-	ConsoleEntry *current = find_console(console.key());
-	connect_to(current && (psn || !current->address.empty()) ? ConsoleEntry(*current) : console, psn, controller_only);
+	connect_to(as_known_now(console), psn, controller_only);
 	request_redraw();
 }
 
@@ -1574,7 +1596,6 @@ void App::start_session(const StreamSession::Params &params)
 		connection_watch_.reset();
 		quality_offer_ = 0;
 		quality_offer_until_ms_ = 0;
-		SDL_DisableScreenSaver();
 		stream_tuning_begin();
 		report_display();
 		frame_pacer_.reset();
@@ -1731,7 +1752,6 @@ void App::end_session()
 		close_dialog();
 	if(screen_ == Screen::Stream || screen_ == Screen::Connecting)
 		screen_ = Screen::Home;
-	SDL_EnableScreenSaver();
 	stream_tuning_end();
 	if(window_ && !is_mobile_platform())
 	{
@@ -1888,6 +1908,8 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	// The core has one name for a console that wasn't there and for one that said no
 	const bool unreached = !psn && !was_connected && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN && session_ && !session_->reached_console();
 	const bool patient = flow_.patient && stream_connected_ms_;
+	const bool network_blocks = session_ && session_->network_blocks();
+	const bool slept = was_connected && session_ && session_->take_silence_ms() > kSleptMs;
 	const Screen seen = screen_;
 	end_session();
 	if(quit_after_stream_)
@@ -1912,6 +1934,9 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		try_harder_ = false;
 		if(screen_ == Screen::Home)
 			go_home();
+		// Not asked for here, and no fault either
+		if(was_connected && !cancelled && reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN)
+			toast(describe_quit_reason(reason, std::string(), psn));
 		return;
 	}
 	std::string text = describe_quit_reason(unreached ? CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED : reason, unreached ? std::string() : message, psn);
@@ -1920,7 +1945,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	// A stream that was running and then broke off (Wi-Fi hiccup, the device slept for a
 	// moment): get it back without asking, but not over and over
 	bool dropout = reason == CHIAKI_QUIT_REASON_CTRL_UNKNOWN || reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
-	if(was_connected && dropout && settings.auto_reconnect && !background_
+	if(was_connected && dropout && settings.auto_reconnect && !background_ && !slept
 		&& (last_auto_reconnect_ms_ == 0 || now - last_auto_reconnect_ms_ > 60000))
 	{
 		last_auto_reconnect_ms_ = now;
@@ -1941,9 +1966,16 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		return;
 	}
 	continue_recording_ = false;
+	// Hours later nobody expects a stream to start by itself, and it would wake the console
+	if(slept && dropout)
+		text = "This device was asleep, and the stream ended meanwhile.";
 	// What went wrong on the way through PlayStation Network is said in full already
 	if(psn && !message.empty() && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN && !was_connected)
 		text = message;
+#if defined(SDL_PLATFORM_IOS)
+	if(unreached)
+		text += "\n\nFarplay also needs permission for the local network: Settings > Privacy & Security > Local Network.";
+#endif
 	ConnectHelp help = ConnectHelp::None;
 	if(psn && !was_connected && !settings.port_guessing && !try_harder_
 		&& (reason == CHIAKI_QUIT_REASON_NONE || (stage == StreamSession::Stage::Path && quit_reason_is_retryable(reason))))
@@ -1952,12 +1984,14 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		help = ConnectHelp::PairAgain;
 	const char *title = was_connected ? "Connection lost" : patient ? "The stream couldn't be brought back" : "Couldn't connect";
 	if(seen == Screen::Stream || seen == Screen::Connecting)
+	{
 		show_connect_failure(title, text, help);
+		failure_.network = network_blocks;
+	}
 	else
 		// Not in the middle of changing a setting
 		show_confirm(title, text, "Reconnect", [this, console, psn, controller_only] {
-			ConsoleEntry *current = find_console(console.key());
-			connect_to(current && (psn || !current->address.empty()) ? ConsoleEntry(*current) : console, psn, controller_only);
+			connect_to(as_known_now(console), psn, controller_only);
 		});
 }
 
@@ -2072,9 +2106,14 @@ void App::update_connect_flow()
 			if(!session_ && !session_ending() && now - flow_.phase_started_ms >= flow_.retry_wait_ms)
 			{
 				const ConsoleEntry *current = find_console(flow_.console.key());
-				if(flow_.psn && !flow_.psn_forced && current && current->discovered && current->registered)
+				// It is in the same house after all: the network was only slower than this app
+				const bool home = flow_.psn && !flow_.psn_forced && current && current->discovered && current->registered;
+				// Or the other way round: this device is on another network now
+				const bool away = !flow_.psn && current && current->remote_only() && current->address.empty() && !current->duid.empty()
+					&& (current->ps5 || current->registered) && settings.psn_signed_in() && !settings.psn_refresh_token.empty()
+					&& now - discovery_started_ms_ > kGoneFromHomeMs;
+				if(home || away)
 				{
-					// It is in the same house after all: the network was only slower than this app
 					const ConsoleEntry console = *current;
 					const bool controller_only = flow_.controller_only, patient = flow_.patient;
 					flow_.phase = ConnectPhase::Idle;
@@ -2383,8 +2422,17 @@ void App::start_pairing()
 				return;
 			if(result != Registration::Result::Success)
 			{
-				pair_.error = "Pairing failed. Check the code, and that the console is still showing the Link Device screen. "
-					"The account signed in here must be the one on the console.";
+				const std::string who = settings.psn_online_id.empty() ? "the account signed in here" : "the account " + settings.psn_online_id;
+				if(result == Registration::Result::NoPage)
+					pair_.error = "The console isn't showing the page with the code, or can't be reached. Open the page again and enter the code it shows then.";
+				else if(result == Registration::Result::WrongCode)
+					pair_.error = "The console didn't accept the code. Enter the one it shows now: it changes each time the page is opened. "
+						"The page has to be opened with " + who + ".";
+				else if(result == Registration::Result::WrongAccount)
+					pair_.error = "The console doesn't know " + who + ". Open the page there with that account, or sign in here with the one that is used there.";
+				else
+					pair_.error = "Pairing failed. Check the code, and that the console is still showing the Link Device screen. "
+						"The account signed in here must be the one on the console.";
 				pair_.pin[0] = 0;
 				return;
 			}
@@ -2470,7 +2518,7 @@ void App::handle_event(const SDL_Event &event)
 		case SDL_EVENT_WILL_ENTER_BACKGROUND:
 #endif
 			// Phones suspend apps in the background; end the stream properly while we still can
-			background_ = true;
+			background_ = was_away_ = true;
 			if(session_ && !pending_session_delete_ && session_->connected() && !flow_cancelled_)
 			{
 				resume_offer_ = true;
@@ -2522,6 +2570,13 @@ void App::handle_event(const SDL_Event &event)
 			apply_ui_scale();
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+#if defined(SDL_PLATFORM_IOS)
+			// iOS asks its user before a look at the clipboard, and also takes the focus for a
+			// moment when something only lies over the app: one look for each real return
+			if(!was_away_)
+				break;
+			was_away_ = false;
+#endif
 			// Coming back from the browser with the redirect address copied
 			if(dialog_ == Dialog::PsnLogin && !psn_login_.busy && SDL_HasClipboardText())
 			{
@@ -2732,8 +2787,7 @@ bool App::iterate()
 		resume_offer_ = false;
 		show_confirm("The stream has ended", "Apps in the background can't keep a stream open, so it was ended when Farplay was left.", "Reconnect",
 			[this, console = resume_console_, psn = resume_psn_, controller_only = resume_controller_only_] {
-				ConsoleEntry *current = find_console(console.key());
-				connect_to(current && !current->address.empty() ? ConsoleEntry(*current) : console, psn, controller_only, true);
+				connect_to(as_known_now(console), psn, controller_only, true);
 			});
 	}
 	if(pending_connect_.active && !session_ && !session_ending() && flow_.phase == ConnectPhase::Idle)
@@ -2757,6 +2811,12 @@ bool App::iterate()
 		|| !(screen_ == Screen::Stream || screen_ == Screen::Connecting || pending_connect_.active)))
 		set_mini(false);
 	update_connect_flow();
+	// Setting a stream up can take longer than a phone waits before it locks itself, and that
+	// would end the attempt
+	const bool display_on = flow_.phase != ConnectPhase::Idle || pending_connect_.active
+		|| (session_ && !pending_session_delete_ && session_->connected());
+	if(display_on == SDL_ScreenSaverEnabled())
+		display_on ? SDL_DisableScreenSaver() : SDL_EnableScreenSaver();
 	if(consoles_dirty_)
 		refresh_consoles();
 
@@ -2889,9 +2949,10 @@ bool App::iterate()
 		}
 	}
 
-	while(!toasts_.empty() && toasts_.front().until_ms <= now)
+	const auto read = std::remove_if(toasts_.begin(), toasts_.end(), [now](const Toast &t) { return t.until_ms <= now; });
+	if(read != toasts_.end())
 	{
-		toasts_.erase(toasts_.begin());
+		toasts_.erase(read, toasts_.end());
 		request_redraw();
 	}
 	if(!screenshot_path_.empty())
@@ -3182,6 +3243,12 @@ void App::watch_stream_health(Uint64 now)
 		return;
 	bool first = health_checked_ms_ == 0;
 	health_checked_ms_ = now;
+	if(!controller_sound_told_ && settings.audio_out_device.empty() && !session_->controller_only() && default_output_is_controller())
+	{
+		// Windows likes to make it the default when it is plugged in
+		controller_sound_told_ = true;
+		toast("The sound goes to the controller. Settings > Sound > Output device changes that.");
+	}
 	StreamSession::Stats s = session_->stats();
 	// Pictures that never arrived, or a lot of lost packets: the network isn't keeping up
 	int newly_lost = s.frames_lost - health_frames_lost_;
@@ -3331,19 +3398,27 @@ void App::settle_auto_quality()
 		// help, it is the resolution's turn; on the way back up the resolution comes first.
 		const VideoSettings &used = session_->params().video;
 		const bool resolution_first = settings.auto_quality && (share > 0.05 ? used.bitrate <= used.default_bitrate() / 2 : next < step);
+		LearnedBitrates &all_learned = stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote;
+		BitrateFall fall = all_learned.fall(used.resolution);
 		const int learned = next_automatic_bitrate(used, stream_is_local_, share, (double)seconds,
-			report.mbit_peak * 1000.0, report.held_up_share);
+			report.mbit_peak * 1000.0, report.held_up_share, settings.auto_quality ? nullptr : &fall);
+		if(!(fall == all_learned.fall(used.resolution)))
+		{
+			all_learned.fall(used.resolution) = fall;
+			mark_settings_dirty();
+		}
 		if(!resolution_first)
 		{
 			next = step;
 			if(learned != used.bitrate)
 			{
-				(stream_is_local_ ? settings.learned_bitrate_local : settings.learned_bitrate_remote).of(used.resolution) = learned;
+				all_learned.of(used.resolution) = learned;
 				mark_settings_dirty();
 				LOGI("Automatic bitrate: %d of %d seconds were unstable and %.0f %% had hold-ups at %d kbit/s, the next stream uses %d",
 					unstable, seconds, report.held_up_share * 100.0, used.bitrate, learned);
 				char text[128];
 				SDL_snprintf(text, sizeof(text), learned < used.bitrate ? "The connection struggled, so the next stream starts at %.0f Mbit/s"
+					: share > 0.05 ? "Less data didn't help against the dropouts, so the next stream uses %.0f Mbit/s again"
 					: "The connection was steady, so the next stream may use %.0f Mbit/s", learned / 1000.0);
 				toast(text);
 			}

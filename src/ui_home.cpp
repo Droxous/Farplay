@@ -651,11 +651,13 @@ void App::draw_first_start()
 	find += " Farplay needs your permission for the local network (Settings > Privacy & Security > Local Network).";
 #endif
 	const std::string who = settings.psn_online_id.empty() ? "You are signed in." : "Signed in as " + settings.psn_online_id + ".";
-	const std::string signed_in = who + (psn_listed_ && psn_devices_.empty() ? " No PS5 of this account has Remote Play enabled yet." : " A PS5 of this account shows up here by itself.");
+	const bool unasked = has_tokens && !psn_devices_error_.empty();
+	const std::string signed_in = who + (unasked ? " Your consoles couldn't be looked up, though. Check the internet connection; Farplay keeps trying."
+		: psn_listed_ && psn_devices_.empty() ? " No PS5 of this account has Remote Play enabled yet." : " A PS5 of this account shows up here by itself.");
 	struct Step { Icon icon; const char *name; std::string text; const char *action; bool now, done; };
 	const Step steps[3] = {
 		{Icon::Person, "Sign in", has_tokens ? signed_in : "With the PlayStation account you use on the console. A PS5 of your account with Remote Play enabled then shows up by itself, also away from home.",
-			has_tokens ? "Check again" : "Sign in", !has_tokens, has_tokens},
+			!has_tokens ? "Sign in" : psn_devices_loading_ ? "Checking..." : "Check again", !has_tokens, has_tokens && !unasked},
 		{Icon::Screen, "Allow it on the console", first_start_ps4_ ? "PS4: Settings > Remote Play Connection Settings > Enable Remote Play. To wake it from here: Power Save Settings > Set Features Available in Rest Mode."
 			: "PS5: Settings > System > Remote Play > Enable Remote Play. To wake it from here: Power Saving > Features Available in Rest Mode.",
 			first_start_ps4_ ? "Show it for PS5" : "Show it for PS4", false, false},

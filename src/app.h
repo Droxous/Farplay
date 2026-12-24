@@ -154,6 +154,7 @@ class App
 		void make_shortcuts(const ConsoleEntry &console);
 		void setup_demo();
 		ConsoleEntry *find_console(const std::string &key);
+		ConsoleEntry as_known_now(const ConsoleEntry &before);
 		void toggle_stream_menu();
 		void request_redraw(int frames = 3) { if(redraw_frames_ < frames) redraw_frames_ = frames; }
 		void render();
@@ -338,6 +339,8 @@ class App
 		bool pad_navigation_ = false;
 		bool key_navigation_ = false;
 		bool background_ = false;
+		bool was_away_ = false; // was in the background since the window last got the focus
+		bool controller_sound_told_ = false;
 		bool initialized_ = false;
 		std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 		// Part of the window not covered by notches and system bars, in ImGui units
@@ -506,6 +509,7 @@ class App
 			bool active = false;
 			std::string title, text;
 			ConnectHelp help = ConnectHelp::None;
+			bool network = false; // the one here is what is in the way
 		};
 		ConnectFailure failure_;
 		// A connection to make as soon as the session before it is gone

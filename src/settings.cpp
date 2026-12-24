@@ -55,10 +55,29 @@ int VideoSettings::automatic_bitrate(bool home, int learned) const
 	return std::clamp(learned, usual / 3, home ? usual * 2 : usual * 4 / 3);
 }
 
-int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction)
+int next_automatic_bitrate(const VideoSettings &used, bool home, double unstable_fraction, double stream_seconds, double peak_kbps, double held_up_fraction, BitrateFall *fall)
 {
 	const int now = used.bitrate > 0 ? used.bitrate : used.automatic_bitrate(home, 0);
 	double next = now;
+	if(fall && stream_seconds >= 60)
+	{
+		const int unstable = (int)(unstable_fraction * 1000 + 0.5);
+		if(unstable <= 50)
+		{
+			// It helped, or the trouble is over
+			if(!fall->useless || unstable < 5)
+				*fall = BitrateFall();
+		}
+		else if(fall->useless && unstable < 2 * fall->unstable)
+			return now;
+		else if(fall->useless || !fall->from)
+			*fall = BitrateFall{now, unstable, false};
+		else if(stream_seconds >= 300 && now <= fall->from * 0.6 && unstable < 300 && unstable > fall->unstable * 0.7)
+		{
+			fall->useless = true;
+			return used.automatic_bitrate(home, std::min(fall->from, used.automatic_bitrate(home, 0)));
+		}
+	}
 	if(stream_seconds >= 60 && unstable_fraction > 0.05)
 		next = now * 0.75;
 	else if(stream_seconds >= 60 && held_up_fraction > kOftenHeldUp)
@@ -213,6 +232,31 @@ void get_enum(const json &j, const char *key, E &out, int max_value)
 	get(j, key, v);
 	if(v >= 0 && v <= max_value)
 		out = (E)v;
+}
+
+// Per resolution: where it began, how unstable that was, whether going down was no use
+json falls_to_json(const LearnedBitrates &learned)
+{
+	json list = json::array();
+	for(const BitrateFall &fall : learned.falls)
+		list.push_back({fall.from, fall.unstable, fall.useless ? 1 : 0});
+	return list;
+}
+
+void falls_from_json(const json &j, const char *name, LearnedBitrates &learned)
+{
+	auto list = j.find(name);
+	if(list == j.end() || !list->is_array())
+		return;
+	for(size_t i = 0; i < learned.falls.size() && i < list->size(); i++)
+	{
+		const json &one = (*list)[i];
+		if(!one.is_array() || one.size() != 3 || !one[0].is_number_integer() || !one[1].is_number_integer() || !one[2].is_number_integer())
+			continue;
+		learned.falls[i].from = (int)std::clamp<int64_t>(one[0].get<int64_t>(), 0, 99999);
+		learned.falls[i].unstable = (int)std::clamp<int64_t>(one[1].get<int64_t>(), 0, 1000);
+		learned.falls[i].useless = one[2].get<int64_t>() == 1;
+	}
 }
 
 json video_to_json(const VideoSettings &v)
@@ -796,6 +840,8 @@ std::string Settings::to_json() const
 		{"auto_step_remote", auto_step_remote},
 		{"learned_bitrate_local", learned_bitrate_local.kbps},
 		{"learned_bitrate_remote", learned_bitrate_remote.kbps},
+		{"bitrate_fall_local", falls_to_json(learned_bitrate_local)},
+		{"bitrate_fall_remote", falls_to_json(learned_bitrate_remote)},
 	};
 	j["audio"] = {
 		{"volume", volume},
@@ -929,6 +975,8 @@ bool Settings::from_json(const std::string &text)
 				if((*list)[i].is_number_integer())
 					learned->kbps[i] = (int)std::clamp<int64_t>((*list)[i].get<int64_t>(), 0, 99999);
 		}
+		falls_from_json(*it, "bitrate_fall_local", learned_bitrate_local);
+		falls_from_json(*it, "bitrate_fall_remote", learned_bitrate_remote);
 		get(*it, "hardware_decoding", hardware_decoding);
 		// It used to be off unless switched on, and the file doesn't tell whether that was a
 		// choice. So everybody starts from the default once more.

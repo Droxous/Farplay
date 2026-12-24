@@ -784,6 +784,39 @@ TEST(report_is_shortened_for_passing_on)
 	CHECK_EQ(shorten_report("hello\nthere\n", 1), std::string("hello\nthere\n"));
 }
 
+TEST(report_tells_lost_pictures_from_a_pause_of_the_console)
+{
+	for(bool lost : {true, false})
+	{
+		StreamReport report;
+		StreamReport::Setup setup;
+		report.begin(setup, 1000000000ull);
+		auto ns = [](double ms) { return 1000000000ull + (uint64_t)(ms * 1e6); };
+		double next = 0;
+		int gone = 0;
+		for(double t = 0; t < 120000; t += 10)
+		{
+			report.sound_arrived(ns(t)); // goes on all the time
+			for(; next <= t; next += 1000 / 60.0)
+			{
+				if(next >= 60000 && next < 61200)
+				{
+					gone++;
+					continue;
+				}
+				report.arrived(ns(next), 16000, lost ? gone : 0);
+				gone = 0;
+			}
+		}
+		report.end(ns(120000));
+		const StreamReport::Summary s = report.summary();
+		CHECK_EQ(s.pauses, (uint64_t)1);
+		CHECK_EQ(s.pauses_lost, (uint64_t)(lost ? 1 : 0));
+		CHECK_EQ(s.pauses_with_sound, (uint64_t)(lost ? 0 : 1));
+		CHECK_EQ(s.trouble, lost);
+	}
+}
+
 TEST(report_counts_pictures_by_the_consoles_numbering)
 {
 	// Every second a picture is lost and three more are useless until a fresh one comes.

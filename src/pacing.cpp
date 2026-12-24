@@ -63,7 +63,7 @@ void AudioPacer::start_window()
 	window_ms_ = 0;
 }
 
-AudioPacer::Step AudioPacer::push(int queued_ms, int block_ms)
+AudioPacer::Step AudioPacer::push(int queued_ms, int block_ms, int late_ms)
 {
 	Step step;
 	if(queued_ms < 0)
@@ -79,6 +79,7 @@ AudioPacer::Step AudioPacer::push(int queued_ms, int block_ms)
 		clears_++;
 		queued_ms = 0;
 		primed_ = false;
+		late_ms = 0;
 	}
 
 	if(queued_ms == 0)
@@ -98,9 +99,10 @@ AudioPacer::Step AudioPacer::push(int queued_ms, int block_ms)
 			since_underrun_ms_ = 0;
 		}
 		// Nothing is playing: a moment of quiet first, so the blocks that follow have a
-		// cushion behind them instead of each one being played the instant it arrives
+		// cushion behind them instead of each one being played the instant it arrives. What was
+		// due while this one was late comes right behind it, and is a part of that cushion.
 		primed_ = true;
-		step.silence_ms = cushion_ms_;
+		step.silence_ms = std::max(cushion_ms_ - std::max(late_ms, 0), kCushionMinMs);
 		ratio_ = 1.0f;
 		start_window();
 		step.ratio = ratio_;

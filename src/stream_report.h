@@ -114,6 +114,9 @@ class StreamReport
 			// went on (the console held the picture back), and the longest of either kind
 			uint64_t pauses = 0, pauses_with_sound = 0;
 			double longest_pause_ms = 0, longest_standstill_ms = 0;
+			// Of the others: those in which the sound went on as well, but the pictures were lost
+			uint64_t pauses_lost = 0;
+			double longest_lost_ms = 0;
 			int audio_typical_ms = 0, audio_low_ms = 0, audio_high_ms = 0;
 			double audio_speed_low = 1.0, audio_speed_high = 1.0;
 			uint64_t audio_dry = 0, audio_dropped = 0;

@@ -85,7 +85,8 @@ void App::draw_connect_steps(ImVec2 at, float width, float each)
 		const ConnectStep step = steps[i];
 		const bool here = step == flow_.step || (!past && i == 0 && flow_.step == ConnectStep::Count);
 		const Words &w = words[(int)step];
-		const char *broken = step == ConnectStep::Stream && session_connected_once_ ? "The stream broke off" : w.failed;
+		const char *broken = step == ConnectStep::Stream && session_connected_once_ ? "The stream broke off"
+			: step == ConnectStep::Account && failure_.network ? "This network is in the way" : w.failed;
 		const ImVec2 o(at.x + dp(12), at.y + dp(12) + each * (float)i);
 		const bool failed = here && failure_.active, done = past && !here;
 		if(i + 1 < steps.size())

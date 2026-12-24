@@ -123,6 +123,11 @@ AVBufferRef *direct_video_device(SDL_Renderer *renderer, bool, std::string *why)
 	if(!ref)
 		return no("out of memory");
 	AVD3D11VADeviceContext *hw = (AVD3D11VADeviceContext *)((AVHWDeviceContext *)ref->data)->hwctx;
+	// After a lost device SDL unloads Direct3D and loads it again, while FFmpeg still has the
+	// old device in hand. Pinned, the code of both stays where it is.
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"d3d11.dll", &pinned);
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"dxgi.dll", &pinned);
 	// FFmpeg releases the device when the last reference to this context goes
 	device->AddRef();
 	hw->device = device;

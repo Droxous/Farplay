@@ -432,6 +432,10 @@ void App::draw_console_menu_dialog()
 	const ImVec2 about_size = measure(about.c_str(), 13.5f, false, room);
 	draw_text(dl, ImVec2(at.x, at.y + dp(23)), about.c_str(), 13.5f, u32(col::text_dim), false, room);
 	ImGui::Dummy(ImVec2(room, dp(30) + about_size.y));
+#if defined(SDL_PLATFORM_IOS)
+	if(console.remote_only())
+		text_small_wrapped("At home, and still not found on the network? Farplay has to be allowed to use it: Settings > Privacy & Security > Local Network.");
+#endif
 
 	const bool busy = session_ != nullptr || flow_.phase != ConnectPhase::Idle;
 	if(two)

@@ -3,6 +3,7 @@
 #include "log.h"
 #include "util.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -72,6 +73,12 @@ std::vector<std::string> audio_recording_device_names()
 	return device_names(true);
 }
 
+bool default_output_is_controller()
+{
+	const char *name = SDL_GetAudioDeviceName(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+	return name && !contains_ci(name, "Xbox") && (contains_ci(name, "DualSense") || contains_ci(name, "Wireless Controller"));
+}
+
 // --- AudioOutput -----------------------------------------------------------
 
 AudioOutput::~AudioOutput()
@@ -110,6 +117,7 @@ bool AudioOutput::open(const std::string &device_name, int channels, int rate)
 	earlier_clears_ += pacer_.clears();
 	pacer_.reset();
 	ratio_ = 1.0f;
+	last_push_ns_ = 0;
 	LOGI("Audio output opened: %d channels at %d Hz", channels, rate);
 	return true;
 }
@@ -150,7 +158,7 @@ void AudioOutput::devices_changed()
 		open(std::string(device_name_), channels_, rate_);
 }
 
-void AudioOutput::push(const int16_t *samples, size_t frames)
+void AudioOutput::push(const int16_t *samples, size_t frames, bool made_up)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	if(!stream_ || !frames || rate_ <= 0 || channels_ <= 0)
@@ -162,7 +170,15 @@ void AudioOutput::push(const int16_t *samples, size_t frames)
 	// A last sliver the device hasn't collected yet is as good as nothing
 	if(queued_ms < kAudioEmptyMs)
 		queued_ms = 0;
-	AudioPacer::Step step = pacer_.push(queued_ms, (int)(frames * 1000 / (size_t)rate_));
+	const int block_ms = (int)(frames * 1000 / (size_t)rate_);
+	const uint64_t now_ns = SDL_GetTicksNS();
+	const int late_ms = last_push_ns_ ? (int)std::min<uint64_t>((now_ns - last_push_ns_) / 1000000, 10000) - block_ms : 0;
+	last_push_ns_ = now_ns;
+	// The time of a lost block has passed in silence already. Playing something in its place
+	// now would only make the sound late.
+	if(made_up && queued_ms == 0)
+		return;
+	AudioPacer::Step step = pacer_.push(queued_ms, block_ms, late_ms);
 	if(step.clear)
 	{
 		// Catch up after a long network stall instead of staying late

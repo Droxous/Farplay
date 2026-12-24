@@ -590,6 +590,47 @@ TEST(automatic_bitrate_follows_the_connection)
 	CHECK_EQ(loaded.learned_bitrate_local.of(1080), 99999);
 }
 
+TEST(automatic_bitrate_goes_back_when_less_data_didnt_help)
+{
+	VideoSettings v = VideoSettings::internet_default(); // 720p
+	LearnedBitrates learned;
+	auto stream = [&](double unstable, double seconds = 1200) {
+		v.bitrate = v.automatic_bitrate(false, learned);
+		learned.of(720) = next_automatic_bitrate(v, false, unstable, seconds, v.bitrate * 0.9, 0, &learned.fall(720));
+		return learned.of(720);
+	};
+	// A Wi-Fi that drops out now and then does so at any bitrate
+	CHECK_EQ(stream(0.09), 6000);
+	CHECK_EQ(stream(0.08), 4500);
+	CHECK_EQ(stream(0.12, 100), 3400); // too short to tell
+	CHECK_EQ(stream(0.09), 8000);
+	CHECK_EQ(stream(0.10), 8000); // and there it stays
+	Settings s;
+	s.learned_bitrate_remote = learned;
+	Settings loaded;
+	CHECK(loaded.from_json(s.to_json()));
+	CHECK(loaded.learned_bitrate_remote.falls == learned.falls);
+	CHECK(loaded.learned_bitrate_remote.fall(720).useless);
+	CHECK_EQ(stream(0.02), 8000);
+	CHECK_EQ(stream(0.09), 8000);
+	CHECK_EQ(stream(0.40), 6000); // much worse than that is something else
+	CHECK_EQ(stream(0.02), 6000); // and there it helps
+	CHECK_EQ(stream(0.0), 7200);
+
+	// An upload that is too small: less data does help, so it goes down as always
+	learned = LearnedBitrates();
+	CHECK_EQ(stream(0.96), 6000);
+	CHECK_EQ(stream(0.60), 4500);
+	CHECK_EQ(stream(0.16), 3400);
+	CHECK_EQ(stream(0.17), 3333);
+	CHECK_EQ(stream(0.17), 3333);
+
+	CHECK(loaded.from_json(R"({"version":2,"video":{"bitrate_fall_local":[1,[1,2],[1,2,"x"],[8000,-5,1]],"bitrate_fall_remote":7}})"));
+	CHECK_EQ(loaded.learned_bitrate_local.fall(1080).from, 8000);
+	CHECK_EQ(loaded.learned_bitrate_local.fall(1080).unstable, 0);
+	CHECK_EQ(loaded.learned_bitrate_local.fall(720).from, 0);
+}
+
 TEST(direct_video_starts_from_its_default_once)
 {
 	Settings s;

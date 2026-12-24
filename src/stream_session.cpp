@@ -302,7 +302,9 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 			return false;
 		}
 		memcpy(info.psn_account_id, account_id.data(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
-		holepunch = chiaki_holepunch_session_init(params_.psn_token.c_str(), app_log());
+		// An answer is only mentioned among the details, which the log itself leaves out
+		chiaki_log_init(&path_log_, app_log()->level_mask | CHIAKI_LOG_ERROR | CHIAKI_LOG_VERBOSE, path_log_cb, this);
+		holepunch = chiaki_holepunch_session_init(params_.psn_token.c_str(), &path_log_);
 		if(!holepunch)
 		{
 			error = "Could not set up the connection through PlayStation Network";
@@ -417,6 +419,9 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 		step = "preparing the connection offer";
 		err = holepunch_session_create_offer(holepunch);
 	}
+	// Given up in the meantime: nothing is to be started on the console any more
+	if(psn_cancelled_)
+		return;
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
 		post([this] {
@@ -444,6 +449,8 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 	post([this, err, step_str] {
 		if(psn_thread_.joinable())
 			psn_thread_.join();
+		if(quit_received_)
+			return; // said already, see network_blocked
 		if(stop_requested_)
 		{
 			quit_received_ = true;
@@ -462,6 +469,11 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 					"This happens with some routers and mobile networks (strict or symmetric NAT).";
 				if(!params_.port_guessing)
 					message += " Turning on \"Try harder over the internet\" in the settings can help.";
+				else
+					message += " Another network may work.";
+#if defined(SDL_PLATFORM_IOS)
+				message += " At home, check that Farplay may use the local network (Settings > Privacy & Security > Local Network).";
+#endif
 			}
 			else if(err == CHIAKI_ERR_HTTP_NONOK && step_str == kStepWake)
 				message = std::string("PlayStation Network couldn't pass the request on. ") + kConsoleSilent;
@@ -904,6 +916,26 @@ void StreamSession::core_log_cb(ChiakiLogLevel level, const char *text, void *us
 	if(level == CHIAKI_LOG_ERROR && SDL_strstr(text, "failed to send heartbeat"))
 		((StreamSession *)user)->failed_heartbeats_.failed(SDL_GetTicks());
 	chiaki_log(app_log(), level, "%s", text);
+}
+
+void StreamSession::path_log_cb(ChiakiLogLevel level, const char *text, void *user)
+{
+	StreamSession *self = (StreamSession *)user;
+	if(self->stun_watch_.heard(text, SDL_GetTicks()))
+		self->post([self] { self->network_blocked(); });
+	chiaki_log(app_log(), level, "%s", text);
+}
+
+void StreamSession::network_blocked()
+{
+	if(quit_received_ || stop_requested_ || session_started_)
+		return;
+	LOGE("No STUN server answers: this network doesn't let the stream through");
+	quit_received_ = network_blocks_ = true;
+	if(callbacks_.quit)
+		callbacks_.quit(CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN, std::string("This network doesn't let the connection through that Remote Play needs. "
+			"Hotels, offices and guest Wi-Fi often block it. Another network usually works, for example ")
+			+ (is_mobile_platform() ? "mobile data." : "your phone's hotspot."), true);
 }
 
 bool StreamSession::reached_console() const
@@ -1444,14 +1476,17 @@ void StreamSession::opus_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 	self->note_arrival();
 	self->sound_count_.correct(self->session_.stream_connection.packet_stats);
 	self->recorder_.on_audio(buf, buf_size);
+	// For a lost block the receiver hands over an empty one, and Opus makes something up
+	self->sound_made_up_ = buf_size == 0;
 	if(self->opus_sink_.frame_cb)
 		self->opus_sink_.frame_cb(buf, buf_size, self->opus_sink_.user);
 }
 
 void StreamSession::audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
 {
-	((StreamSession *)user)->report_.sound_arrived(SDL_GetTicksNS());
-	((StreamSession *)user)->audio_.push(buf, samples_count);
+	StreamSession *self = (StreamSession *)user;
+	self->report_.sound_arrived(SDL_GetTicksNS());
+	self->audio_.push(buf, samples_count, self->sound_made_up_);
 }
 
 void StreamSession::haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)

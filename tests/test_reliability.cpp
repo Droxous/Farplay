@@ -156,6 +156,45 @@ TEST(the_core_still_says_it_in_these_words)
 {
 	const std::string source = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/streamconnection.c");
 	CHECK(source.find("CHIAKI_LOGE(stream_connection->log, \"StreamConnection failed to send heartbeat\")") != std::string::npos);
+	const std::string stun = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/remote/stun.h");
+	CHECK(stun.find("CHIAKI_LOGV(log, \"Got response from STUN server %s:%d\"") != std::string::npos);
+	CHECK(stun.find("Failed to receive STUN response, error was ") != std::string::npos);
+	CHECK(stun.find("CHIAKI_LOGE(log, \"Failed to get external address from any STUN server.\")") != std::string::npos);
+	const std::string pairing = read_file(FARPLAY_SOURCE_DIR "/third_party/chiaki-ng/lib/src/regist.c");
+	CHECK(pairing.find("CHIAKI_LOGE(regist->log, \"Regist search failed\")") != std::string::npos);
+	CHECK(pairing.find("CHIAKI_LOGE(regist->log, \"Reported Application Reason: %#x (%s)\"") != std::string::npos);
+	CHECK_EQ((unsigned)CHIAKI_RP_APPLICATION_REASON_REGIST_FAILED, 0x80108b09u);
+	CHECK_EQ((unsigned)CHIAKI_RP_APPLICATION_REASON_INVALID_PSN_ID, 0x80108b02u);
+}
+
+TEST(a_network_that_blocks_the_way_is_told_from_missing_names)
+{
+	const char *no_answer = "remote/stun.h: Failed to receive STUN response, error was 11 (Resource temporarily unavailable)";
+	{
+		// Names that aren't known fail at once, and in the end one of them answers
+		StunWatch watch;
+		for(int i = 0; i < 20; i++)
+			CHECK(!watch.heard("Failed to get external address from stun.example.org:3478, retrying with another STUN server...", 1000));
+		CHECK(!watch.heard("Got response from STUN server stun.example.net:3478", 1100));
+		for(int i = 0; i < 20; i++)
+			CHECK(!watch.heard(no_answer, 2000 + 5000 * (uint64_t)i)); // the ones after it are about something else
+	}
+	{
+		// Nobody answers, five seconds each
+		StunWatch watch;
+		CHECK(!watch.heard(no_answer, 5000));
+		CHECK(!watch.heard(no_answer, 10000));
+		CHECK(!watch.heard(no_answer, 15000));
+		CHECK(watch.heard(no_answer, 20000));
+		CHECK(!watch.heard(no_answer, 25000)); // said once
+	}
+	{
+		// Several at the same time say no more than one
+		StunWatch watch;
+		for(int i = 0; i < 10; i++)
+			CHECK(!watch.heard(no_answer, 5000));
+		CHECK(watch.heard("Failed to get external address from any STUN server.", 5001));
+	}
 }
 
 // The console is told how much got lost, and sends less when that is a lot

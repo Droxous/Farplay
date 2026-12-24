@@ -5,6 +5,7 @@
 #include "test.h"
 
 #include "app.h"
+#include "main_queue.h"
 #include "report_files.h"
 #include "stream_session.h"
 #include "ui.h"
@@ -90,6 +91,17 @@ struct StreamSessionTestAccess
 	static bool gave_up(StreamSession &session) { return session.lost_; }
 	// As if the network never got through to the console
 	static void unreached(StreamSession &session) { session.session_.connect_info.host_addrinfo_selected = nullptr; }
+	// As if nothing had come for so long
+	static void silent_for(StreamSession &session, uint64_t ms) { session.longest_gap_ms_ = ms; }
+	// As if it were still looking for a way through PlayStation Network, and the core said this
+	static void path_says(StreamSession &session, const char *text)
+	{
+		session.path_log_.level_mask = CHIAKI_LOG_ALL;
+		session.session_started_ = false;
+		StreamSession::path_log_cb(CHIAKI_LOG_ERROR, text, &session);
+		run_main_queue();
+		session.session_started_ = true;
+	}
 	static void core_says(StreamSession &session, const char *text) { chiaki_log(&session.core_log_, CHIAKI_LOG_ERROR, "%s", text); }
 	static bool reads_controllers_aside(StreamSession &session) { return session.input_thread_.running(); }
 	static bool video(StreamSession &session, std::vector<uint8_t> &sample)
@@ -207,8 +219,42 @@ struct AppTestAccess
 		app.flow_.phase_started_ms = SDL_GetTicks();
 		app.flow_.retry_wait_ms = 0;
 	}
+	static void through_psn(App &app) { app.flow_.psn = true; }
 	static void connect_patiently(App &app, const ConsoleEntry &console) { app.connect_to(console, false, false, true); }
 	static void pair(App &app, const ConsoleEntry &console) { app.begin_pairing(console); }
+	static void enter_code(App &app, const char *code)
+	{
+		SDL_strlcpy(app.pair_.pin, code, sizeof(app.pair_.pin));
+		app.start_pairing();
+	}
+	static bool pairing(App &app) { return app.pair_.busy; }
+	static const std::string &pairing_says(App &app) { return app.pair_.error; }
+	// The console says goodbye, as it does when it is turned off
+	static void console_leaves(App &app, bool on_our_request)
+	{
+		app.toasts_.clear();
+		app.session_connected_once_ = true;
+		app.screen_ = App::Screen::Stream;
+		app.flow_cancelled_ = on_our_request;
+		app.on_session_quit(CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN, "Server shutting down", false);
+	}
+	static void toast(App &app, const std::string &text) { app.toast(text); }
+	static bool shows(App &app, const char *start)
+	{
+		for(const auto &t : app.toasts_)
+			if(t.text.compare(0, strlen(start), start) == 0)
+				return true;
+		return false;
+	}
+	static bool network_failed(App &app) { return app.failure_.active && app.failure_.network; }
+	// The account never answered which consoles it has
+	static void no_answer_from_the_account(App &app)
+	{
+		app.psn_listed_ = false;
+		app.psn_devices_error_ = "timeout";
+	}
+	static void find_as_known(App &app, const ConsoleEntry &before) { app.flow_.console = app.as_known_now(before); }
+	static const ConsoleEntry &tried(App &app) { return app.flow_.console; }
 	static std::string pin(App &app) { return app.pair_.pin; }
 	static void add_by_address(App &app) { app.open_dialog(App::Dialog::ManualHost); }
 	static void flow_console(App &app, const ConsoleEntry &console) { app.flow_.console = console; }
@@ -2129,6 +2175,305 @@ TEST(app_says_why_a_console_cant_be_reached)
 	CHECK(AppTestAccess::words(app).find("PS4 can only be played on its own network") != std::string::npos);
 	AppTestAccess::close_dialog(app);
 	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+}
+
+// Asked to pair, it answers with this reason
+class PairingStub
+{
+	public:
+		static constexpr const char *kAddress = "127.0.0.5"; // the session port has 127.0.0.1
+
+		explicit PairingStub(const char *reason) : reason_(reason)
+		{
+			struct sockaddr_in addr = {};
+			addr.sin_family = AF_INET;
+			addr.sin_port = htons(9295);
+			addr.sin_addr.s_addr = htonl(0x7f000005);
+			search_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			asked_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			int yes = 1;
+			setsockopt(asked_, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+			ok_ = search_ != TEST_BAD_SOCKET && asked_ != TEST_BAD_SOCKET && bind(search_, (struct sockaddr *)&addr, sizeof(addr)) == 0
+				&& bind(asked_, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(asked_, 4) == 0;
+			if(ok_)
+				thread_ = std::thread([this] { answer(); });
+		}
+		~PairingStub()
+		{
+			stop_ = true;
+			if(thread_.joinable())
+				thread_.join();
+			for(test_socket sock : {search_, asked_, client_})
+				if(sock != TEST_BAD_SOCKET)
+					TEST_CLOSE(sock);
+		}
+		bool ok() const { return ok_; }
+
+	private:
+		static bool ready(test_socket sock)
+		{
+			fd_set set;
+			FD_ZERO(&set);
+			FD_SET(sock, &set);
+			struct timeval timeout = {0, 20 * 1000};
+			return select((int)sock + 1, &set, nullptr, nullptr, &timeout) > 0;
+		}
+		void answer()
+		{
+			char buf[2048];
+			while(!stop_)
+			{
+				if(ready(search_))
+				{
+					struct sockaddr_in from = {};
+					test_socklen from_len = sizeof(from);
+					if(recvfrom(search_, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len) > 0)
+						sendto(search_, "RES3", 4, 0, (struct sockaddr *)&from, from_len);
+				}
+				if(client_ == TEST_BAD_SOCKET && ready(asked_))
+					client_ = accept(asked_, nullptr, nullptr);
+				if(client_ == TEST_BAD_SOCKET || !ready(client_))
+					continue;
+				size_t had = 0; // all of the request first
+				while(ready(client_))
+				{
+					const int n = (int)recv(client_, buf, sizeof(buf), 0);
+					if(n <= 0)
+						break;
+					had += (size_t)n;
+				}
+				const std::string reply = std::string("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nRP-Application-Reason: ") + reason_ + "\r\n\r\n";
+				if(had)
+					send(client_, reply.c_str(), (int)reply.size(), 0);
+				TEST_CLOSE(client_);
+				client_ = TEST_BAD_SOCKET;
+			}
+		}
+
+		const char *reason_;
+		test_socket search_ = TEST_BAD_SOCKET, asked_ = TEST_BAD_SOCKET, client_ = TEST_BAD_SOCKET;
+		bool ok_ = false;
+		std::atomic<bool> stop_{false};
+		std::thread thread_;
+};
+
+TEST(app_says_why_pairing_failed)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	app.settings.psn_online_id = "Player_One";
+	ConsoleEntry console;
+	console.name = "New PS5";
+	console.ps5 = true;
+	console.address = PairingStub::kAddress;
+	auto says = [&](const char *reason) {
+		std::unique_ptr<PairingStub> stub = reason ? std::make_unique<PairingStub>(reason) : nullptr;
+		if(stub && !stub->ok())
+			return std::string("no stub");
+		AppTestAccess::pair(app, console);
+		AppTestAccess::enter_code(app, "12345678");
+		CHECK(run_until(app, 15000, [&] { return !AppTestAccess::pairing(app); }));
+		CHECK_EQ(AppTestAccess::pin(app), std::string());
+		const std::string text = AppTestAccess::pairing_says(app);
+		AppTestAccess::close_dialog(app);
+		return text;
+	};
+	CHECK(says(nullptr).find("isn't showing the page") != std::string::npos);
+	const std::string code = says("80108b09");
+	if(code == "no stub")
+	{
+		std::printf("    only one address of this device can be used here: the console's answers are left out\n");
+		return;
+	}
+	CHECK(code.find("didn't accept the code") != std::string::npos);
+	CHECK(code.find("Player_One") != std::string::npos);
+	CHECK(says("80108b02").find("doesn't know the account Player_One") != std::string::npos);
+	CHECK(says("80108bff").find("Pairing failed") != std::string::npos);
+}
+
+TEST(app_says_when_the_account_couldnt_be_asked)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	app.settings.psn_access_token = app.settings.psn_refresh_token = "x";
+	app.settings.psn_token_expiry = 4000000000;
+	AppTestAccess::no_answer_from_the_account(app);
+	ConsoleEntry away;
+	away.name = "Far away";
+	away.ps5 = true;
+	away.registered = true;
+	AppTestAccess::connect(app, away);
+	CHECK(AppTestAccess::words(app).find("your account couldn't be asked") != std::string::npos);
+	CHECK(AppTestAccess::words(app).find("isn't among the consoles") == std::string::npos);
+	AppTestAccess::close_dialog(app);
+}
+
+TEST(app_says_that_this_network_is_in_the_way)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	StreamSession *session = AppTestAccess::session(app);
+	if(!session)
+		return;
+	StreamSessionTestAccess::on_its_own(*session);
+	AppTestAccess::through_psn(app);
+	StreamSessionTestAccess::path_says(*session, "Failed to get external address from stun.example.org:3478, retrying with another STUN server...");
+	CHECK(!AppTestAccess::failed(app));
+	StreamSessionTestAccess::path_says(*session, "Failed to get external address from any STUN server.");
+	CHECK(AppTestAccess::failed(app));
+	CHECK(AppTestAccess::network_failed(app));
+	CHECK(AppTestAccess::failure(app).find("Another network usually works") != std::string::npos);
+	run.step(50); // the page as it is drawn
+	AppTestAccess::dismiss(app);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+}
+
+TEST(app_says_when_the_console_was_turned_off)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	for(bool ours : {false, true})
+	{
+		AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+		if(!AppTestAccess::session(app))
+			return;
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+		AppTestAccess::console_leaves(app, ours);
+		CHECK_EQ(AppTestAccess::shows(app, "The console was turned off"), !ours);
+		CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+		CHECK(AppTestAccess::dialog(app) == App::Dialog::None);
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	}
+}
+
+TEST(app_leaves_a_notice_up_long_enough_to_read)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	const std::string lengthy = "Recording cut short: the disk is full or can't be written to. What there was until then is in the folder for videos";
+	const Uint64 start = SDL_GetTicks();
+	AppTestAccess::toast(app, lengthy);
+	AppTestAccess::toast(app, "Microphone on");
+	CHECK(run_until(app, 6000, [&] { return !AppTestAccess::shows(app, "Microphone on"); }));
+	CHECK(SDL_GetTicks() - start >= 3400);
+	// The one before it is still there
+	CHECK(AppTestAccess::shows(app, "Recording cut short"));
+	CHECK(run_until(app, 12000, [&] { return !AppTestAccess::shows(app, "Recording cut short"); }));
+	CHECK(SDL_GetTicks() - start >= 7000);
+}
+
+TEST(app_keeps_the_display_on_while_connecting)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	run.step(50);
+	CHECK(SDL_ScreenSaverEnabled());
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	run.step(50);
+	CHECK(!SDL_ScreenSaverEnabled());
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [] { return SDL_ScreenSaverEnabled(); }));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+}
+
+TEST(app_doesnt_bring_a_stream_back_after_a_sleep)
+{
+	AppRun run([](Settings &s) { s.auto_reconnect = true; });
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	for(bool asleep : {true, false})
+	{
+		AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+		if(!AppTestAccess::session(app))
+			return;
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+		StreamSessionTestAccess::silent_for(*AppTestAccess::session(app), asleep ? 9ull * 3600 * 1000 : 60000);
+		AppTestAccess::drop_stream(app);
+		CHECK_EQ(AppTestAccess::pending(app), !asleep);
+		CHECK_EQ(AppTestAccess::failed(app), asleep);
+		if(asleep)
+		{
+			CHECK(AppTestAccess::failure(app).find("was asleep") != std::string::npos);
+			AppTestAccess::dismiss(app);
+		}
+		else
+			AppTestAccess::cancel(app);
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	}
+}
+
+TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
+{
+	AppRun run([](Settings &s) {
+		s.auto_reconnect = true;
+		RegisteredHost host = s.registered_hosts[0];
+		host.nickname = "Away PS5";
+		host.mac[5] = 0x66;
+		host.last_address = "127.0.0.9";
+		host.duid = std::string(64, 'a');
+		s.registered_hosts.push_back(host);
+	});
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	// Somebody waits for the token already, so nothing is asked of PlayStation Network here
+	AppTestAccess::set_psn(app, [](bool) {});
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	app.settings.psn_refresh_token = "x";
+	app.settings.psn_token_expiry = 0;
+	AppTestAccess::forget_consoles(app);
+	run.step(300);
+	// As it was found at home when the stream started
+	ConsoleEntry home;
+	home.name = "Away PS5";
+	home.ps5 = home.has_mac = home.registered = home.psn = home.discovered = true;
+	home.mac = {0x00, 0x1f, 0xa7, 0x01, 0x02, 0x66};
+	home.duid = std::string(64, 'a');
+	home.address = "127.0.0.9";
+	// The list knows better by now, but where it was last is kept
+	AppTestAccess::find_as_known(app, home);
+	CHECK(!AppTestAccess::tried(app).discovered);
+	CHECK_EQ(AppTestAccess::tried(app).address, home.address);
+
+	AppTestAccess::connect(app, home);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	if(!AppTestAccess::session(app))
+		return;
+	CHECK(!AppTestAccess::psn(app));
+	AppTestAccess::drop_stream(app);
+	CHECK(!AppTestAccess::failed(app));
+	CHECK(run_until(app, 40000, [&] { return AppTestAccess::psn(app) || AppTestAccess::failed(app); }));
+	CHECK(AppTestAccess::psn(app));
+	CHECK(AppTestAccess::patient(app)); // and goes on trying there
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
 }
 
 TEST(app_puts_the_console_played_last_first)

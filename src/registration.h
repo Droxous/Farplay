@@ -15,7 +15,7 @@ namespace fp {
 class Registration
 {
 	public:
-		enum class Result { Success, Failed, Canceled };
+		enum class Result { Success, Failed, Canceled, NoPage, WrongCode, WrongAccount };
 		// Called from a background thread
 		using Callback = std::function<void(Result, const RegisteredHost &)>;
 
@@ -42,9 +42,12 @@ class Registration
 
 	private:
 		static void regist_cb(ChiakiRegistEvent *event, void *user);
+		static void log_cb(ChiakiLogLevel level, const char *text, void *user);
 		void finish();
 
 		ChiakiRegist regist_{};
+		ChiakiLog log_{};
+		Result why_ = Result::Failed; // the core's thread only, once that runs
 		bool running_ = false;
 		Params params_;
 		Callback cb_;

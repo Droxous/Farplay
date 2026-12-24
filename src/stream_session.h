@@ -133,6 +133,8 @@ class StreamSession
 		// How far connecting has got. At home it all happens in one go.
 		enum class Stage { Account, Console, Path, Stream };
 		Stage stage() const { return stage_; }
+		// It failed because the network here lets nothing through but web pages and the like
+		bool network_blocks() const { return network_blocks_; }
 		// At home: it at least took the call, whatever it said then
 		bool reached_console() const;
 		// Nothing has arrived for a moment, although the stream should be running
@@ -239,6 +241,11 @@ class StreamSession
 		// The core's log goes where all of it goes, by way of here
 		ChiakiLog core_log_{};
 		static void core_log_cb(ChiakiLogLevel level, const char *text, void *user);
+		ChiakiLog path_log_{}; // while it looks for a way through PlayStation Network
+		static void path_log_cb(ChiakiLogLevel level, const char *text, void *user);
+		StunWatch stun_watch_;
+		void network_blocked();
+		bool network_blocks_ = false;
 		ChiakiSession session_{};
 		bool session_initialized_ = false;
 		bool session_started_ = false;
@@ -260,6 +267,7 @@ class StreamSession
 		StreamRecorder recorder_;
 		// Where sound goes after the recorder has had a look at it
 		ChiakiAudioSink opus_sink_{};
+		bool sound_made_up_ = false; // the block being decoded was lost (streaming thread)
 		DeviceMotion device_motion_;
 		TouchControls touch_;
 

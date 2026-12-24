@@ -17,6 +17,8 @@ namespace fp {
 
 std::vector<std::string> audio_playback_device_names();
 std::vector<std::string> audio_recording_device_names();
+// Whether the system plays to a DualSense or DualShock 4 on a cable unless told otherwise
+bool default_output_is_controller();
 
 // Game audio playback. push() may be called from any thread.
 class AudioOutput
@@ -32,7 +34,8 @@ class AudioOutput
 		// To be called when a playback device came or went. A chosen device that is gone
 		// would be played to without a sound, so the default takes over until it is back.
 		void devices_changed();
-		void push(const int16_t *samples, size_t frames);
+		// made_up: this block stands in for one that was lost
+		void push(const int16_t *samples, size_t frames, bool made_up = false);
 		void set_volume(float gain);
 		// Quiet sounds louder, loud ones softer
 		void set_night(bool on);
@@ -60,6 +63,7 @@ class AudioOutput
 		AudioPacer pacer_;
 		uint64_t earlier_underruns_ = 0, earlier_clears_ = 0; // with the devices before this one
 		float ratio_ = 1.0f;
+		uint64_t last_push_ns_ = 0; // when the block before came in, 0 = there was none
 		std::vector<int16_t> silence_;
 		NightSound night_;
 		std::vector<int16_t> evened_;

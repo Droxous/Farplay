@@ -419,7 +419,13 @@ StreamReport::Summary StreamReport::summary_locked() const
 		bool dry = false;
 		for(size_t k = from; k <= to; k++)
 			dry = dry || rows_[k].audio_dry > 0 || rows_[k].sound_gap_max > kPauseMs / 2;
-		if(!dry)
+		// Sound is small and gets through where pictures don't. Their numbers tell.
+		if(!dry && (double)row.missing >= 0.5 * row.gap_max / 1000.0 * std::max(setup_.fps, 1))
+		{
+			s.pauses_lost++;
+			s.longest_lost_ms = std::max(s.longest_lost_ms, (double)row.gap_max);
+		}
+		else if(!dry)
 		{
 			s.pauses_with_sound++;
 			s.longest_pause_ms = std::max(s.longest_pause_ms, (double)row.gap_max);
@@ -492,13 +498,21 @@ StreamReport::Summary StreamReport::summary_locked() const
 	else if(s.loss_avg > 0.005)
 		s.findings.push_back(fmt("%.1f %% of the data was lost on the way, but nearly all of it could be repaired: hardly any picture suffered.",
 			s.loss_avg * 100.0));
-	if(s.pauses > s.pauses_with_sound)
+	const uint64_t standstills = s.pauses - s.pauses_with_sound - s.pauses_lost;
+	if(standstills)
 	{
 		s.trouble = true;
 		network_named = true;
 		s.findings.push_back(fmt("%s nothing arrived for more than a second, neither picture nor sound (the longest: %.1f s). "
-			"The connection stood still: that is the network.", Times(s.pauses - s.pauses_with_sound).c_str(),
+			"The connection stood still: that is the network.", Times(standstills).c_str(),
 			s.longest_standstill_ms / 1000.0));
+	}
+	if(s.pauses_lost)
+	{
+		s.trouble = true;
+		network_named = true;
+		s.findings.push_back(fmt("%s so much was lost that no picture came through for more than a second, while the sound went on (the longest: %.1f s). "
+			"That is the network.", Times(s.pauses_lost).c_str(), s.longest_lost_ms / 1000.0));
 	}
 	if(s.pauses_with_sound)
 		s.findings.push_back(fmt("%s the console sent no picture for more than a second while the sound went on (the longest: %.1f s). "

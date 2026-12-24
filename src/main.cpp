@@ -6,10 +6,16 @@
 #include "app.h"
 #include "crash.h"
 
+#include <csignal>
 #include <string>
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv)
 {
+#if !defined(SDL_PLATFORM_WINDOWS)
+	// Sending on a connection that is gone fails, and that is dealt with where it happens. Without
+	// this it ends the whole app: an iPhone may close an app's sockets while it is suspended.
+	signal(SIGPIPE, SIG_IGN);
+#endif
 	bool demo = false;
 	std::string crash;
 	for(int i = 1; i < argc; i++)

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace fp {
 
@@ -98,6 +99,40 @@ class FailedHeartbeats
 	private:
 		std::atomic<uint64_t> last_ms_{0};
 		std::atomic<size_t> count_{0};
+};
+
+// Listens to the core while it asks one STUN server after another how this network looks from
+// outside. Behind a network that lets nothing of the kind through, it goes on for two minutes.
+class StunWatch
+{
+	public:
+		// With every line of its log. True once, when the network is what is in the way.
+		bool heard(const char *text, uint64_t now_ms)
+		{
+			if(over_)
+				return false;
+			if(strstr(text, "Got response from STUN server"))
+				over_ = true;
+			else if(strstr(text, "Failed to get external address from any STUN server"))
+				return over_ = true;
+			// A server whose name isn't known says nothing about the network
+			else if(strstr(text, "Failed to receive STUN response"))
+			{
+				if(silent_++ == 0)
+					first_ms_ = now_ms;
+				if(silent_ >= kSilent && now_ms - first_ms_ >= kSilentMs)
+					return over_ = true;
+			}
+			return false;
+		}
+
+		static constexpr int kSilent = 4;
+		static constexpr uint64_t kSilentMs = 14000; // each gets five seconds
+
+	private:
+		std::atomic<bool> over_{false};
+		int silent_ = 0; // the thread that asks, as the next one
+		uint64_t first_ms_ = 0;
 };
 
 // Keeps the streaming core's count of sound packets right.
