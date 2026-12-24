@@ -4,6 +4,7 @@
 #include "test.h"
 
 #include "app.h"
+#include "discovery.h"
 #include "log.h"
 #include "motion.h"
 #include "settings.h"
@@ -135,6 +136,18 @@ TEST(messages_that_cant_be_sent_count_as_unanswered)
 		state = watch.look({now, from, failed.count(now), false});
 	}
 	CHECK_NEAR((double)(now - from), 8000, 100);
+}
+
+TEST(names_and_addresses_are_told_apart)
+{
+	CHECK(Discovery::is_name("ps5.home"));
+	CHECK(Discovery::is_name("localhost"));
+	CHECK(Discovery::is_name("192.168.1.300")); // not an address, so only a name server could know
+	CHECK(!Discovery::is_name("192.168.1.30"));
+	CHECK(!Discovery::is_name("fe80::1"));
+	CHECK(!Discovery::is_name(""));
+	CHECK_EQ(Discovery::look_up("localhost"), std::string("127.0.0.1"));
+	CHECK(Discovery::look_up("farplay-test.invalid").empty());
 }
 
 // The core says so nowhere but in its log. Should a newer one word it differently, this is

@@ -386,6 +386,11 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	return true;
 }
 
+static const char kStepWake[] = "starting the session on the console";
+static const char kConsoleSilent[] = "The console didn't answer. If it is switched off completely, it can't be turned on from here: "
+	"somebody has to press its power button.\n\nIn rest mode it can be woken when \"Stay Connected to the Internet\" and "
+	"\"Enable Turning On PS5 from Network\" are on (on the console: Settings > System > Power Saving > Features Available in Rest Mode).";
+
 void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 {
 	ChiakiHolepunchSession holepunch = session_.holepunch_session;
@@ -418,7 +423,7 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 			status_ = "Waiting for the console to answer...";
 			stage_ = Stage::Console;
 		});
-		step = "starting the session on the console";
+		step = kStepWake;
 		err = chiaki_holepunch_session_start(holepunch, duid_bytes.data(),
 			ps5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4);
 	}
@@ -450,8 +455,7 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 		{
 			std::string message;
 			if(err == CHIAKI_ERR_HOST_DOWN)
-				message = "The console did not respond. It has to be on or in rest mode with "
-					"\"Stay Connected to the Internet\" and \"Enable Turning On PS5 from Network\" turned on.";
+				message = kConsoleSilent;
 			else if(err == CHIAKI_ERR_HOST_UNREACH)
 			{
 				message = "The console answered but no direct connection could be made between your network and its network. "
@@ -459,6 +463,8 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 				if(!params_.port_guessing)
 					message += " Turning on \"Try harder over the internet\" in the settings can help.";
 			}
+			else if(err == CHIAKI_ERR_HTTP_NONOK && step_str == kStepWake)
+				message = std::string("PlayStation Network couldn't pass the request on. ") + kConsoleSilent;
 			else
 				message = "Connecting through PlayStation Network failed while " + step_str + " (" + chiaki_error_string(err) + ").";
 			LOGE("PSN connection failed while %s: %s", step_str.c_str(), chiaki_error_string(err));

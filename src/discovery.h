@@ -58,6 +58,11 @@ class Discovery
 
 		// Sends a wake-up packet. regist_key is the 16 byte zero padded key from pairing.
 		static bool wakeup(const std::string &host, const char *regist_key, bool ps5);
+		// Whether that is a name and not an address already
+		static bool is_name(const std::string &host);
+		// The address of a name, or nothing. Takes as long as the network's name servers do: up
+		// to half a minute when they don't answer, so never on the main thread.
+		static std::string look_up(const std::string &name);
 
 	private:
 		struct Shared;

@@ -196,6 +196,9 @@ struct AppTestAccess
 	static bool nobody_answered(App &app) { return app.flow_.step == App::ConnectStep::Look; }
 	static bool psn(App &app) { return app.flow_.psn; }
 	static bool retrying(App &app) { return app.flow_.phase == App::ConnectPhase::Retrying; }
+	static bool looking_up(App &app) { return app.flow_.phase == App::ConnectPhase::LookingUp; }
+	static const std::string &found_at(App &app) { return app.flow_.address; }
+	static bool local(App &app) { return app.stream_is_local_; }
 	// As if it had been looked for at home and not been found, so that it is tried over the internet
 	static void on_the_internet(App &app)
 	{
@@ -1878,13 +1881,34 @@ TEST(app_keeps_trying_when_a_name_cant_be_looked_up)
 	host.mac = named.mac;
 	app.settings.registered_hosts.push_back(host);
 	AppTestAccess::connect_patiently(app, named);
+	// The window goes on meanwhile, however long that takes
+	CHECK(AppTestAccess::looking_up(app));
+	CHECK(run_until(app, 30000, [&] { return !AppTestAccess::looking_up(app); }));
 	CHECK(AppTestAccess::retrying(app));
 	CHECK(!AppTestAccess::failed(app));
 	AppTestAccess::cancel(app);
 	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	// Cancelled while it is being looked up: the answer changes nothing any more
+	AppTestAccess::connect(app, named);
+	CHECK(AppTestAccess::looking_up(app));
+	AppTestAccess::cancel(app);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	run.step(1500);
+	CHECK(!AppTestAccess::failed(app));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
 	// With somebody waiting at the screen it says so at once
 	AppTestAccess::connect(app, named);
-	CHECK(AppTestAccess::failed(app));
+	CHECK(run_until(app, 30000, [&] { return AppTestAccess::failed(app); }));
+	CHECK(AppTestAccess::failure(app).find("farplay-test.invalid") != std::string::npos);
+	AppTestAccess::dismiss(app);
+
+	// One that is known leads to the console
+	named.address = "localhost";
+	AppTestAccess::connect(app, named);
+	CHECK(run_until(app, 30000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	CHECK_EQ(AppTestAccess::found_at(app), std::string("127.0.0.1"));
+	if(AppTestAccess::session(app))
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
 }
 
 TEST(app_comes_back_from_the_internet_when_the_console_is_right_here)

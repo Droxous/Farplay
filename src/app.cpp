@@ -328,7 +328,8 @@ std::string describe_quit_reason(ChiakiQuitReason reason, const std::string &det
 		case CHIAKI_QUIT_REASON_CTRL_UNKNOWN:
 			text = psn ? "The console couldn't be reached over the internet. Some routers and mobile networks block the "
 					"direct path Remote Play needs; try another network."
-				: "The console couldn't be reached. Check that it is on and on the same network as this device.";
+				: "The console couldn't be reached. Check that it is on or in rest mode, and on the same network as this device. "
+					"If it is switched off completely, it has to be turned on with its power button.";
 			break;
 		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN:
 			text = "The connection to the console was lost.";
@@ -1299,7 +1300,7 @@ void App::explain_unreachable(const ConsoleEntry &console, bool controller_only)
 	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
 	const bool signed_in = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
 	const std::string here = console.name + " isn't answering on this network. If you are at home, check that it is on or in rest mode and "
-		"connected to the same network.";
+		"connected to the same network. If it is switched off completely, it has to be turned on with its power button.";
 	const std::string address = "If the console is on another network segment or behind a VPN, add its address with the + button.";
 	if(!signed_in && (console.psn || !console.duid.empty() || (reg && console.ps5)))
 	{
@@ -1386,6 +1387,7 @@ App::ConnectStep App::connect_step() const
 	switch(flow_.phase)
 	{
 		case ConnectPhase::Looking:
+		case ConnectPhase::LookingUp:
 			return ConnectStep::Look;
 		case ConnectPhase::WaitingAfterWake:
 		case ConnectPhase::Waking:
@@ -1451,6 +1453,31 @@ void App::retry_after_failure(bool harder)
 	request_redraw();
 }
 
+// The console was added by a name. Finding out its address can take long, so that is done aside.
+void App::look_up_console()
+{
+	flow_.phase = ConnectPhase::LookingUp;
+	flow_.phase_started_ms = SDL_GetTicks();
+	flow_.status = "Looking up " + flow_.console.address + "...";
+	flow_.address.clear();
+	request_redraw();
+	std::weak_ptr<bool> alive = alive_;
+	std::thread([this, alive, name = flow_.console.address, generation = ++flow_generation_] {
+		const std::string address = Discovery::look_up(name);
+		post_to_main([this, alive, name, address, generation] {
+			// An answer for an attempt that was given up in the meantime is not for the current one
+			if(alive.expired() || generation != flow_generation_ || flow_.phase != ConnectPhase::LookingUp)
+				return;
+			flow_.address = address;
+			if(!address.empty())
+				begin_local_session();
+			else if(!flow_.patient || !try_again_later(false))
+				fail_connect("The address " + name + " couldn't be looked up. Check this device's network connection, and the address.");
+			request_redraw();
+		});
+	}).detach();
+}
+
 void App::begin_local_session()
 {
 	const ConsoleEntry &console = flow_.console;
@@ -1460,13 +1487,20 @@ void App::begin_local_session()
 		fail_connect("This console isn't paired with this device any more.", ConnectHelp::PairAgain);
 		return;
 	}
+	if(!Discovery::is_name(console.address))
+		flow_.address = console.address;
+	else if(flow_.phase != ConnectPhase::LookingUp)
+	{
+		look_up_console(); // and then here again
+		return;
+	}
 	StreamSession::Params params;
 	params.nickname = console.name;
 	params.target = reg->target;
-	params.address = console.address;
+	params.address = flow_.address;
 	params.regist_key = reg->regist_key;
 	params.morning = reg->rp_key;
-	stream_is_local_ = is_local_address(console.address);
+	stream_is_local_ = is_local_address(flow_.address);
 	params.local = stream_is_local_;
 	params.video = stream_video(stream_is_local_);
 	params.controller_only = flow_.controller_only;
@@ -1658,12 +1692,10 @@ void App::start_session(const StreamSession::Params &params)
 	};
 
 	std::string error;
-	const Uint64 asked_ms = SDL_GetTicks();
 	if(!session_->start(params, std::move(cbs), error))
 	{
 		session_.reset();
-		// Looking up a name that no server answers for holds up the window: once is enough
-		if(flow_.patient && SDL_GetTicks() - asked_ms < 1000 && try_again_later(false))
+		if(flow_.patient && try_again_later(false))
 			return;
 		fail_connect(error.empty() ? "The session couldn't be started." : error);
 	}
@@ -3736,6 +3768,11 @@ void App::setup_demo()
 	cabin.remoteplay_enabled = true;
 	psn_devices_.push_back(cabin);
 	psn_listed_ = true;
+	if(demo_mode_ == "home-away")
+	{
+		demo_hosts_.clear();
+		settings.registered_hosts.clear();
+	}
 	consoles_dirty_ = true;
 	refresh_consoles();
 

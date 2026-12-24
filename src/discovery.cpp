@@ -891,6 +891,27 @@ ProbeResult HostProbe::result()
 	return impl_->result;
 }
 
+bool Discovery::is_name(const std::string &host)
+{
+	return !host.empty() && needs_lookup(host);
+}
+
+std::string Discovery::look_up(const std::string &name)
+{
+	struct addrinfo hints = {};
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	struct addrinfo *found = nullptr;
+	if(getaddrinfo(name.c_str(), nullptr, &hints, &found) != 0 || !found)
+		return std::string();
+	struct sockaddr_in at = {};
+	std::memcpy(&at, found->ai_addr, std::min((size_t)found->ai_addrlen, sizeof(at)));
+	freeaddrinfo(found);
+	char text[INET_ADDRSTRLEN] = "";
+	inet_ntop(AF_INET, &at.sin_addr, text, sizeof(text));
+	return text;
+}
+
 bool Discovery::wakeup(const std::string &host, const char *regist_key, bool ps5)
 {
 	uint64_t credential = 0;

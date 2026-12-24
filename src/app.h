@@ -200,6 +200,7 @@ class App
 		// The console can't be reached from here: says why, and what helps
 		void explain_unreachable(const ConsoleEntry &console, bool controller_only);
 		void begin_local_session();
+		void look_up_console();
 		// Over the internet: a fresh sign-in first if the last one has run out
 		void begin_psn_connection();
 		void begin_psn_session();
@@ -466,7 +467,7 @@ class App
 		bool confirm_danger_ = false; // it can't be undone
 
 		// Connection flow
-		enum class ConnectPhase { Idle, Looking, RefreshingToken, Waking, WaitingAfterWake, Starting, Retrying };
+		enum class ConnectPhase { Idle, Looking, LookingUp, RefreshingToken, Waking, WaitingAfterWake, Starting, Retrying };
 		struct ConnectFlow
 		{
 			ConnectPhase phase = ConnectPhase::Idle;
@@ -492,6 +493,7 @@ class App
 			Uint64 retry_wait_ms = 0;
 			bool woken = false;    // it was in rest mode
 			std::string status;
+			std::string address;   // where it is, once a name has been looked up
 			// For the list of steps on the connecting screen
 			ConnectStep step = ConnectStep::Count;
 			Uint64 step_began_ms[(int)ConnectStep::Count] = {};

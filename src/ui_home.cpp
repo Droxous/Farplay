@@ -296,16 +296,18 @@ void App::draw_main_card(const ConsoleEntry &console, ImVec2 a, ImVec2 b, bool c
 		const float x = a.x + side, right = b.x - dp(24), y = m.y - dp(94);
 		float cx = x;
 		const bool internet = console.remote_only();
-		cx = draw_chip(dl, ImVec2(cx, y), console.ready() ? "On" : console.standby() ? "Rest mode" : internet ? "Ready" : "Not found here", look.color);
+		// Over the internet nobody knows whether it is on before trying
 		if(internet)
-			draw_chip(dl, ImVec2(cx + dp(8), y), "Over the internet", col::link, Icon::Globe);
-		else if(console.discovered)
+			draw_chip(dl, ImVec2(cx, y), "Over the internet", col::link, Icon::Globe);
+		else
+			cx = draw_chip(dl, ImVec2(cx, y), console.ready() ? "On" : console.standby() ? "Rest mode" : "Not found here", look.color);
+		if(!internet && console.discovered)
 			draw_chip(dl, ImVec2(cx + dp(8), y), is_local_address(console.address) ? "At home" : "By its address", col::link, is_local_address(console.address) ? Icon::House : Icon::Globe);
 		draw_text_cut(dl, ImVec2(x, y + dp(34)), right - x, console.name.c_str(), 34, u32(col::text), true);
 		const std::string line = !console.registered && !console.address.empty() ? "Pair this device with it once. After that it is one press"
 			: console.ready() ? console.host.running_app_name.empty() ? std::string("Ready to play") : "Playing " + console.host.running_app_name
 			: console.standby() ? "Farplay wakes it first, which takes about 15 seconds"
-			: internet ? "Through your PlayStation account. Farplay wakes it if it has to"
+			: internet ? "Through your PlayStation account. Farplay wakes it from rest mode"
 			: "It isn't answering on this network";
 		draw_text_cut(dl, ImVec2(x, y + dp(80)), right - x, line.c_str(), 16, u32(col::text_dim));
 		const float by = y + dp(126), bh = dp(58), gap = dp(12);

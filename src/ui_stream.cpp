@@ -151,12 +151,13 @@ void App::draw_connecting()
 	}
 
 	// What the stream is going to be, unless the failure has ended all that
-	std::string about = flow_.psn ? "Over the internet" : is_local_address(flow_.console.address) ? "At home" : "By its address";
+	const bool local = !flow_.psn && is_local_address(flow_.address.empty() ? flow_.console.address : flow_.address);
+	std::string about = flow_.psn ? "Over the internet" : local ? "At home" : "By its address";
 	if(flow_.controller_only)
 		about += ", as a controller";
 	else
 	{
-		const VideoSettings video = stream_video(!flow_.psn && is_local_address(flow_.console.address));
+		const VideoSettings video = stream_video(local);
 		char text[80];
 		SDL_snprintf(text, sizeof(text), ", %dp at %d fps, up to %.3g Mbit/s", video.resolution, video.fps, video.bitrate / 1000.0);
 		about += text;
