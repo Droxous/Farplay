@@ -190,36 +190,31 @@ TokenResult refresh(const std::string &refresh_token)
 	return request_token("grant_type=refresh_token&refresh_token=" + url_encode(refresh_token));
 }
 
-bool list_devices(const std::string &access_token, std::vector<Device> &out, std::string &error)
+bool list_devices(const std::string &access_token, std::vector<Device> &out, std::string &error, bool &refused)
 {
 	out.clear();
-	bool any_ok = false;
-	for(ChiakiHolepunchConsoleType type : {CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4})
+	error.clear();
+	refused = false;
+	ChiakiHolepunchDeviceInfo *devices = nullptr;
+	size_t count = 0;
+	ChiakiErrorCode err = chiaki_holepunch_list_devices(access_token.c_str(), CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5, &devices, &count, app_log());
+	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		ChiakiHolepunchDeviceInfo *devices = nullptr;
-		size_t count = 0;
-		ChiakiErrorCode err = chiaki_holepunch_list_devices(access_token.c_str(), type, &devices, &count, app_log());
-		if(err != CHIAKI_ERR_SUCCESS)
-		{
-			error = std::string("Could not get the list of consoles from PlayStation Network: ") + chiaki_error_string(err);
-			continue;
-		}
-		any_ok = true;
-		for(size_t i = 0; i < count; i++)
-		{
-			Device d;
-			d.name = std::string(devices[i].device_name, strnlen(devices[i].device_name, sizeof(devices[i].device_name)));
-			d.duid = hex_encode(devices[i].device_uid, sizeof(devices[i].device_uid));
-			d.ps5 = type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5;
-			d.remoteplay_enabled = devices[i].remoteplay_enabled;
-			out.push_back(d);
-		}
-		if(devices)
-			chiaki_holepunch_free_device_list(&devices);
+		error = std::string("Could not get the list of consoles from PlayStation Network: ") + chiaki_error_string(err);
+		refused = err == CHIAKI_ERR_HTTP_NONOK;
+		return false;
 	}
-	if(any_ok)
-		error.clear();
-	return any_ok;
+	for(size_t i = 0; i < count; i++)
+	{
+		Device d;
+		d.name = std::string(devices[i].device_name, strnlen(devices[i].device_name, sizeof(devices[i].device_name)));
+		d.duid = hex_encode(devices[i].device_uid, sizeof(devices[i].device_uid));
+		d.remoteplay_enabled = devices[i].remoteplay_enabled;
+		out.push_back(d);
+	}
+	if(devices)
+		chiaki_holepunch_free_device_list(&devices);
+	return true;
 }
 
 } // namespace fp::psn

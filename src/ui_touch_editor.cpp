@@ -19,6 +19,7 @@ void App::open_touch_editor()
 	editor_dragging_ = false;
 	editor_moved_ = false;
 	editor_bar_min_ = editor_bar_max_ = ImVec2(0, 0);
+	editor_return_ = screen_ == Screen::Stream ? Screen::Stream : Screen::Settings;
 	screen_ = Screen::TouchEditor;
 }
 
@@ -28,7 +29,8 @@ void App::close_touch_editor()
 	editor_dragging_ = false;
 	if(settings_dirty_)
 		save_settings();
-	screen_ = Screen::Settings;
+	screen_ = editor_return_;
+	settings_focus_pending_ = true;
 }
 
 void App::touch_editor_changed()
@@ -95,6 +97,7 @@ void App::draw_touch_editor()
 		else
 		{
 			editor_dragging_ = false;
+			editor_bar_for_.clear(); // may have to stand somewhere else now
 			if(editor_moved_)
 				touch_editor_changed();
 			editor_moved_ = false;
@@ -108,7 +111,7 @@ void App::draw_touch_editor()
 	{
 		float grow = dp(6);
 		dl->AddRect(ImVec2(box.x - grow, box.y - grow), ImVec2(box.x + box.w + grow, box.y + box.h + grow),
-			u32(col::accent_hi), dp(10), 0, dp(2));
+			u32(col::link), dp(10), dp(2));
 	}
 
 	// Out of the way while something is being dragged, so it can be put anywhere
@@ -119,11 +122,33 @@ void App::draw_touch_editor()
 	}
 
 	float bar_w = std::min(dp(440), safe_max_.x - safe_min_.x - dp(24));
-	ImVec2 centre((safe_min_.x + safe_max_.x) * 0.5f, (safe_min_.y + safe_max_.y) * 0.5f);
-	ImGui::SetNextWindowPos(centre, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	const ImVec2 bar(bar_w, std::max(editor_bar_max_.y - editor_bar_min_.y, dp(200)));
+	const ImVec2 spare(std::max(0.0f, safe_max_.x - safe_min_.x - bar.x - dp(24)), std::max(0.0f, safe_max_.y - safe_min_.y - bar.y - dp(24)));
+	auto bar_pos = [&](ImVec2 at) { return ImVec2(safe_min_.x + dp(12) + spare.x * at.x, safe_min_.y + dp(12) + spare.y * at.y); };
+	// In the middle, or where it covers least of what is being changed. Decided once, so that
+	// "Larger" doesn't move away from under a finger
+	if(selected && editor_bar_for_ != editor_group_)
+	{
+		editor_bar_for_ = editor_group_;
+		float least = 0;
+		bool first = true;
+		for(ImVec2 at : {ImVec2(0.5f, 0.5f), ImVec2(1, 0.5f), ImVec2(0, 0.5f), ImVec2(0.5f, 0), ImVec2(0.5f, 1)})
+		{
+			const ImVec2 p = bar_pos(at);
+			const float over_x = std::min(p.x + bar.x, box.x + box.w + dp(12)) - std::max(p.x, box.x - dp(12));
+			const float over_y = std::min(p.y + bar.y, box.y + box.h + dp(12)) - std::max(p.y, box.y - dp(12));
+			const float covered = std::max(0.0f, over_x) * std::max(0.0f, over_y);
+			if(!first && covered >= least)
+				continue;
+			first = false;
+			least = covered;
+			editor_bar_at_ = at;
+		}
+	}
+	ImGui::SetNextWindowPos(bar_pos(editor_bar_at_));
 	ImGui::SetNextWindowSize(ImVec2(bar_w, 0));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(18), dp(16)));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(14));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(20));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, col::surface);
 	bool open = ImGui::Begin("touch_editor_bar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
@@ -197,7 +222,7 @@ void App::draw_touch_editor()
 			touch_editor_changed();
 		ImGui::End();
 		draw_root_end();
-		if(done)
+		if(done || back_pressed())
 			close_touch_editor();
 		return;
 	}

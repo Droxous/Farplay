@@ -10,6 +10,7 @@
 #include "recorder.h"
 #include "settings.h"
 #include "stream_report.h"
+#include "stream_watch.h"
 #include "touch_controls.h"
 #include "video_decoder.h"
 #include "video_renderer.h"
@@ -78,6 +79,9 @@ class StreamSession
 			double packet_loss = 0; // 0..1
 			double fps = 0;
 			int frames_lost = 0;
+			// Pictures the console sent that never got here whole. More than the ones above when
+			// it took a while until a fresh one came.
+			int pictures_missed = 0;
 			// Pictures left out on purpose to get rid of a delay
 			int frames_skipped = 0;
 			VideoDecoder::Stats decoder;
@@ -86,7 +90,7 @@ class StreamSession
 			int audio_queue_ms = 0;
 			// From a picture's arrival to handing it to the display, smoothed. 0 = not known yet.
 			double app_ms = 0;
-			double rtt_ms = 0;
+			double rtt_ms = 0; // measured while connecting, 0 if that didn't work
 			int controller_battery = -1; // percent, -1 unknown or on a cable
 		};
 
@@ -102,8 +106,12 @@ class StreamSession
 		bool start(const Params &params, Callbacks callbacks, std::string &error);
 		// Asks the session to end; the quit callback follows
 		void stop();
-		// Puts the console into rest mode, which also ends the session
+		// Asks the console to go into rest mode
 		void sleep_console();
+		// Puts the console into rest mode and ends the session. Over the internet it goes on for
+		// a moment, so that the request can be repeated if it got lost on the way.
+		void sleep_and_stop();
+		bool going_to_rest() const { return rest_until_ms_ != 0; }
 		void go_home();
 		void set_login_pin(const std::string &pin);
 		// Text entry on the console: what the field should hold now, then accept or cancel
@@ -122,6 +130,16 @@ class StreamSession
 		const Params &params() const { return params_; }
 		// What is going on while not connected yet, for the connecting screen
 		const std::string &status() const { return status_; }
+		// How far connecting has got. At home it all happens in one go.
+		enum class Stage { Account, Console, Path, Stream };
+		Stage stage() const { return stage_; }
+		// At home: it at least took the call, whatever it said then
+		bool reached_console() const;
+		// Nothing has arrived for a moment, although the stream should be running
+		bool stands_still() const { return silence_ == SilenceWatch::State::StandsStill; }
+		// The longest time without picture or sound since this was last asked, including one
+		// that isn't over
+		Uint64 take_silence_ms();
 		// The console is showing something that may not be streamed (e.g. a protected video)
 		bool cant_display() const { return cant_display_; }
 
@@ -203,6 +221,14 @@ class StreamSession
 		void update_dualsense_intensity();
 		void stop_rumble();
 		void report_reading(Uint64 now);
+		// Picture or sound got here (streaming thread)
+		void note_arrival();
+		// Ends the session when the console is out of reach
+		void watch_silence(Uint64 now);
+		// The way to the console and back in ms, 0 if it couldn't be measured
+		double ping_ms() const;
+		// Goes on with the microphone there is now, or says that it is off
+		void follow_mic();
 
 		const Settings &settings_;
 		Gamepads &gamepads_;
@@ -210,6 +236,9 @@ class StreamSession
 		Params params_;
 		Callbacks callbacks_;
 
+		// The core's log goes where all of it goes, by way of here
+		ChiakiLog core_log_{};
+		static void core_log_cb(ChiakiLogLevel level, const char *text, void *user);
 		ChiakiSession session_{};
 		bool session_initialized_ = false;
 		bool session_started_ = false;
@@ -242,10 +271,23 @@ class StreamSession
 		bool stop_requested_ = false;
 		bool cant_display_ = false;
 		std::string status_;
+		Stage stage_ = Stage::Account;
+		// The console is to go into rest mode; the session ends at this time
+		Uint64 rest_until_ms_ = 0;
+
+		SilenceWatch silence_watch_;
+		FailedHeartbeats failed_heartbeats_;
+		SilenceWatch::State silence_ = SilenceWatch::State::Fine;
+		std::atomic<Uint64> last_arrival_ms_{0};
+		std::atomic<Uint64> longest_gap_ms_{0};
+		// The app gave the session up because nothing came any more
+		bool lost_ = false;
+		SoundCount sound_count_; // streaming thread
 
 		bool audio_ready_ = false;
 		bool mic_connected_ = false;
 		bool mic_muted_ = true;
+		Uint64 mic_muted_since_ms_ = 0;
 		// Cleared before the session's connection goes away, so the audio thread stops feeding it
 		std::atomic<bool> mic_live_{false};
 		bool open_mic();
@@ -325,6 +367,7 @@ class StreamSession
 		std::atomic<int> keyframe_requests_{0};
 		int keyframe_requests_noted_ = 0;
 		int last_picture_number_ = -1; // only used on the thread the stream arrives on
+		std::atomic<int> pictures_missed_{0};
 		uint64_t fell_behind_noted_ = 0;
 		double fps_ = 0;
 };

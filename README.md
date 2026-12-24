@@ -12,7 +12,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 
 - Finds consoles on your network by itself, also on networks that block broadcasts; consoles elsewhere can be added by address
 - Pairs with the 8-digit code from the console, wakes the console from rest mode and connects with one click or tap
-- Play over the internet through your PlayStation Network account, without forwarding ports
+- Play a PS5 over the internet through your PlayStation Network account, without forwarding ports
 - 1080p, 720p, 540p or 360p at 60 or 30 fps, H.265 or H.264, HDR on PS5, adjustable bitrate, separate presets for home and away (away starts at 720p and 8 Mbit/s, which fits through most home connections)
 - Automatic bitrate that follows your connection: after each stream it goes down if there was trouble, or up after a long steady one, separately for home and away and for each resolution
 - Hardware video decoding on every platform (D3D11, VideoToolbox, MediaCodec, VA-API), with software decoding as a fallback
@@ -21,8 +21,9 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Keyboard and mouse as a controller, with keys you can rebind; the mouse can be the touchpad or move the camera like in a PC game
 - On-screen controls for touch screens that you can arrange yourself: move, resize or hide every button; the phone's own motion sensors can stand in for the controller's
 - Microphone for voice chat, with background noise reduction
-- Login passcode entry (and optionally remembering it), statistics overlay, fullscreen, fit/zoom/stretch
-- Reconnects by itself when the connection drops for a moment (a recording goes on in a new file), and shows a small sign when the network can't keep up
+- Login passcode entry (and optionally remembering it), statistics in two sizes (the four figures that matter, or everything), fullscreen, fit/zoom/stretch
+- Reconnects by itself when the connection drops, and keeps trying for a while (a recording goes on in a new file); shows a small sign when the network can't keep up
+- Made for mouse, touch, keyboard and controller alike, with a layout of its own for computers, tablets and phones, and an interface size you can set
 - Screenshots of the game as PNG files, and a warning when the controller's battery runs low
 - Can connect to your console as soon as the app starts
 - Recording and instant replay on computers: record the stream, or save the last 15, 30 or 60 seconds after something worth keeping has happened. The video is stored exactly as the console sent it, so it costs no quality
@@ -33,7 +34,7 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Weak link finder: when the stream has trouble, says whether it is this device's connection, the console's, or something beyond your router
 - Controller only: use this device as a controller and keyboard for the console while the game stays on the TV
 - Stays smooth by itself: sound keeps in step with the picture after a hiccup in the network (it catches up instead of cutting out), the picture doesn't fall a screen refresh behind, and on Windows the Wi-Fi adapter doesn't search for other networks while you play
-- A report after every stream that says where the time went and what stood out: the network (lost or late pictures), this device (decoding, waiting) or the display. Settings > General > Last stream; it stays on the device and names neither you nor your console
+- A report after every stream that says where the time went and what stood out: the network (lost or late pictures), this device (decoding, waiting) or the display. Settings > Help and reports > Last stream; it stays on the device and names neither you nor your console
 - A list of past streams that shows how smooth each one was, at home and away, and whether the last one was better than those before: for finding out what a network cable or another place for the router brings
 - A graph of the last minute while you play (with the statistics), which shows every hold-up on the way from the console
 - Glow around the picture: soft light from the picture's edges where it doesn't fill the screen, instead of black bars
@@ -42,12 +43,13 @@ This project is not affiliated with or endorsed by Sony Interactive Entertainmen
 - Help when the connection stays bad: offers to go on with a lower resolution during the stream, or does it by itself if you allow that
 - Buttons are sent the moment they are pressed, without waiting for a picture being drawn (Windows, Linux)
 - Mini window: the game in a small window that stays on top of the others, with the controller still playing while you use another app
-- If Farplay ever crashes, it notes down where, for you to pass on (Settings > General > Last crash)
+- If Farplay ever crashes, it notes down where, for you to pass on (Settings > Help and reports > Last crash)
+- Shows each step while it connects, and if one fails, says which and what to do about it
 - Says on the start screen when there is a newer version
 - Desktop shortcuts (Windows, Linux) that connect to a console or wake it with one click
 - Experimental: type into the console's text fields with this device's keyboard
 - Evens out the movement when the network delivers pictures in bunches, by keeping one or two back only while that is needed, with separate settings for home and away (Settings > Video > Smoothness)
-- "Direct video" keeps decoded pictures on the graphics chip instead of copying them into memory and back. On by default on Windows; experimental, and off by default, on iPhone, iPad, Mac, Android and Linux (Settings > Video > Display)
+- "Direct video" keeps decoded pictures on the graphics chip instead of copying them into memory and back. On by default on Windows; experimental, and off by default, on iPhone, iPad, Mac, Android and Linux (Settings > Video > Screen and graphics)
 
 ## Getting the app
 
@@ -91,7 +93,7 @@ With a free Apple ID the signature lasts 7 days; install again (or let AltStore 
 
 ### macOS
 
-The Mac app is not built on every change, because macOS build machines are expensive for private repositories. To get one, open Actions > Build > Run workflow, and download the artifact when the run has finished.
+The Mac app is not built on every change. To get one, open Actions > Build > Run workflow, and download the artifact when the run has finished.
 
 Unzip and move `Farplay.app` to Applications. The app isn't notarised: the first time, right-click it and choose Open, or allow it under System Settings > Privacy & Security.
 
@@ -111,7 +113,7 @@ The artifact holds two things:
 3. **Pair.** Select your console in Farplay, then on the PS5 open Settings > System > Remote Play > Link Device and type the 8 digits shown there into Farplay.
 4. **Play.** Select the console. If it is in rest mode, Farplay wakes it first.
 
-Away from home, sign-in is all it takes: consoles of your account appear in the list and connect over the internet. Use a wired connection for the console if you can; it matters more than anything else for stream quality.
+Away from home, sign-in is all it takes: every PS5 of your account that has Remote Play enabled appears in the list and connects over the internet. A PS4 can be played on its own network only. Use a wired connection for the console if you can; it matters more than anything else for stream quality.
 
 ## Controls
 
@@ -119,7 +121,7 @@ On a touch screen the on-screen controller appears by itself when no gamepad is 
 
 With a controller, L1 + R1 + L3 + R3 together open the stream menu.
 
-**Arranging the on-screen controls.** Settings > Touch controls > "Arrange the buttons" shows the on-screen controller on its own. Drag a button to where your thumb is, then make it larger or smaller or hide it. The four face buttons move together. "Reset everything" brings the usual layout back. Opened from the stream menu's Settings, the game's picture stays in the background.
+**Arranging the on-screen controls.** Settings > On-screen controls > "Arrange the buttons" shows the on-screen controller on its own. Drag a button to where your thumb is, then make it larger or smaller or hide it. The four face buttons move together. "Reset everything" brings the usual layout back. Opened from the stream menu's Settings, the game's picture stays in the background.
 
 **Changing what controller buttons do.** Settings > Controller > "Controller buttons" lists every button and trigger of your controller with the PlayStation button it stands for. Change any of them, for example to put L3 and R3 on back paddles, or set one to "Nothing". The line above the list shows what the console would see while you press buttons, so you can check the result without starting a game. The extra button (mute on a DualSense, share or capture on others) turns the microphone on and off unless you give it another job.
 
@@ -164,41 +166,43 @@ To connect as soon as Farplay starts, open a paired console's menu (the three do
 
 **Controller only.** "Controller only" in a console's menu connects without picture or sound: the game stays on the TV and this device is its controller and keyboard, handy for typing or when the real controller is charging. The console still sends a small stream, which Farplay throws away, so a little bandwidth is used.
 
-**Shortcuts and the command line.** "Desktop shortcuts" in a console's menu (Windows, Linux) makes two shortcuts: one that connects to that console and one that wakes it from rest mode. They use `Farplay --connect "Name"` and `Farplay --wake "Name"`, which also work from scripts. Waking needs the console on your own network.
+**Shortcuts and the command line.** "Make desktop shortcuts" in a console's menu (Windows, Linux) makes two shortcuts: one that connects to that console and one that wakes it from rest mode. They use `Farplay --connect "Name"` and `Farplay --wake "Name"`, which also work from scripts. Waking needs the console on your own network.
 
 **Mini window** (computers). F7, or "Mini window" in the stream menu, puts the game into a small window that stays on top of the others. Drag and resize it like any window; Farplay remembers its place. While it is there, your controller keeps playing even when another app is in front. F7 goes back, and so does opening the stream menu.
 
-**When the connection stays bad.** If about a third of the last half minute had trouble, Farplay offers the next lower resolution: press F8, click or touch the offer, or find it in the stream menu with the controller. The picture pauses while the stream starts again. Settings > Video > "When the connection stays bad" can make this happen by itself (at home only; over the internet Farplay always asks, because connecting takes longer there) or turn it off. The lower resolution lasts until you are back at the list of consoles.
+**When the connection stays bad.** If about a third of the last half minute had trouble, Farplay offers the next lower resolution: press F8, click or touch the offer, or find it in the stream menu with the controller. The picture pauses while the stream starts again. Settings > Video > "When it stays bad" can make this happen by itself (at home only; over the internet Farplay always asks, because connecting takes longer there) or turn it off. The lower resolution lasts until you are back at the list of consoles.
+
+**When the connection breaks off.** If nothing at all comes from the console any more, Farplay notices after about 8 seconds at home and 15 over the internet, ends that stream and connects again, several times if it has to; "Cancel" stops that. If it doesn't get through, the page says at which step it failed and offers what helps: another try, pairing again, or trying harder over the internet. Settings > Connection turns the reconnecting off.
 
 **Weak link finder.** During a stream Farplay asks your router four times a second for a sign of life, and at home the console twice a second. When the stream has trouble it compares who stopped answering: if the router did too, the trouble is between this device and the router; if only the console did, it is between the router and the console. After a few such moments the "Unstable connection" sign names the place, and the stream report says what helps. "Test the connection" in a console's menu does the same comparison without a stream. Some routers, and some kinds of Linux, don't allow being asked this way; then nothing is said.
 
-**Automatic bitrate.** With the bitrate slider all the way to the left, Farplay starts with what is usual for the resolution and learns from each stream of more than a minute. If more than one second in twenty had trouble, the next stream uses a quarter less. After five steady minutes that really used most of the limit, the next one may use a fifth more, up to twice the usual at home and a third more over the internet. Pictures that often come late in bunches (more than 60 ms apart in one second in ten) keep it from going up, and in three seconds in ten take back what was added; below the usual it only goes when something is really lost. It learns this for each resolution by itself, as what works at 360p says little about 1080p. "Start over" next to it forgets what was learned. A bitrate you set yourself is never changed.
+**Automatic bitrate.** With the bitrate on "Automatic", Farplay starts with what is usual for the resolution and learns from each stream of more than a minute. If more than one second in twenty had trouble, the next stream uses a quarter less. After five steady minutes that really used most of the limit, the next one may use a fifth more, up to twice the usual at home and a third more over the internet. Pictures that often come late in bunches (more than 60 ms apart in one second in ten) keep it from going up, and in three seconds in ten take back what was added; below the usual it only goes when something is really lost. It learns this for each resolution by itself, as what works at 360p says little about 1080p. "Forget what was learned", in the same list, starts that over. A bitrate you set yourself is never changed.
 
 **Direct video.** The graphics chip decodes the pictures, and with this they stay on it until they are shown. At the start of each stream Farplay compares a picture shown this way with one that took the usual way, and goes back to the usual way if they differ (not on Android, where the system doesn't allow the comparison). HDR takes the usual way on Linux and Android. On Linux it needs VA-API and a restart of Farplay after switching it on. Tried on a real device so far: Windows only.
 
 **Crash reports.** Should Farplay stop by itself, it writes down where in the app that happened and the last lines of its log, and shows that at the next start with a button to copy it. Addresses, names of folders and long codes are taken out. Nothing is sent anywhere.
 
-**New versions.** Once a day Farplay asks GitHub for the latest published version and says so on the start screen if there is a newer one. Nothing is installed by itself, and nothing about you is sent. Settings > General > "Look for new versions" turns it off. This needs a version published on the Releases page of a public repository; until there is one, nothing is shown.
+**New versions.** Once a day Farplay asks GitHub for the latest published version and says so on the start screen if there is a newer one. Nothing is installed by itself, and nothing about you is sent. Settings > Help and reports > "Look for new versions" turns it off. This needs a version published on the Releases page of a public repository; until there is one, nothing is shown.
 
 **Smoothness.** Many networks, Wi-Fi above all, hold everything up for a few hundredths of a second now and then and deliver two or three pictures at once afterwards. "Quickest" always shows the newest, which has the least delay but makes the picture hop each time. "Automatic" keeps one or two pictures back and bridges the hold-ups with them, and gives that up again while the network is calm; each picture kept back is 17 ms of delay on a 60 Hz display. "Smoothest" keeps up to three. There is one setting for home and one for away. On displays faster than the stream the pictures are spaced evenly as well. It needs VSync; on Android it does not work together with "Direct video". Tried on a real device so far: Windows at 60 Hz only.
 
-**Past streams.** Settings > General > "Past streams" lists every stream of more than a minute (the last 200) with its length, picture, losses and delays. "Smooth" is the share of seconds in which no picture was held up for longer than about 60 ms on its way; Farplay hides much of that by keeping pictures back, so a stream can feel better than its number. When there is enough to go by, a sentence says how the last stream compares with up to five before it from the same place. Choosing a stream opens its report, as long as that is among the last 20. The list is made with the stream reports, stays on the device, and can be cleared.
+**Past streams.** Settings > Help and reports > "Past streams" lists every stream of more than a minute (the last 200) with its length, picture, losses and delays. "Smooth" is the share of seconds in which no picture was held up for longer than about 60 ms on its way; Farplay hides much of that by keeping pictures back, so a stream can feel better than its number. When there is enough to go by, a sentence says how the last stream compares with up to five before it from the same place. Choosing a stream opens its report, as long as that is among the last 20. The list is made with the stream reports, stays on the device, and can be cleared.
 
 **The last minute at a glance.** With the statistics on (Ctrl+S or the stream menu), a graph shows the longest wait for a new picture in each quarter of a second. Grey is normal, yellow uneven; red, above the line, is a hold-up you may notice.
 
-**Glow and night mode.** Settings > Video > "Glow around the picture" sets how bright the light next to the picture is, down to off. It is made on the graphics card from a tiny copy of the picture and isn't available with HDR output. Settings > Audio > "Night mode" brings loud and quiet closer together without adding any delay; recordings keep the original sound.
+**Glow and night mode.** Settings > Video > "Glow around the picture" sets how bright the light next to the picture is, down to off. It is made on the graphics card from a tiny copy of the picture and isn't available with HDR output. Settings > Sound > "Night mode" brings loud and quiet closer together without adding any delay; recordings keep the original sound.
 
 **Sharpening, enlarging and HDR.** Settings > Video > Sharpening makes a soft picture crisper, most visibly below 1080p. On Windows, "Better enlarging" next to it draws edges cleaner when the picture is smaller than the window, such as 720p on a big screen. There the graphics card does both, so they work together with "Direct video". "HDR output" (Windows, macOS, iOS; experimental) asks the system for an HDR picture instead of converting HDR games to standard brightness; it needs an HDR display with HDR turned on in the system, takes effect when Farplay is restarted, and has not been tried on real hardware yet.
 
-**Typing (experimental).** With Settings > General > "Type for the console on this device" turned on, a text field opens in Farplay whenever the console asks for text, so you can use your keyboard, or your phone's, instead of picking letters with the controller. This part of the Remote Play protocol is not used by other open clients on PS5 and has not been tested on a console yet: if text entry misbehaves with it, turn it off again.
+**Typing (experimental).** With Settings > Connection > "Type for the console on this device" turned on, a text field opens in Farplay whenever the console asks for text, so you can use your keyboard, or your phone's, instead of picking letters with the controller. This part of the Remote Play protocol is not used by other open clients on PS5 and has not been tested on a console yet: if text entry misbehaves with it, turn it off again.
 
 ## If something doesn't work
 
 - **The console isn't found.** Press "Search again", which asks every address on your network directly. Check that the device is on the same network as the console (not a guest network), that Remote Play is enabled on the console, and on iPhone/iPad that Local Network access is allowed. You can always add the console by its IP address.
 - **Pairing fails.** The account signed in to Farplay has to be the one signed in on the console, and the 8-digit code is only valid while the console shows it.
-- **It won't connect away from home.** Phone hotspots and some mobile networks change the ports of outgoing connections. Turn on Settings > General > "Try harder over the internet" and try again; connecting takes a little longer with it.
-- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss and lost frames point at the network ("Unstable connection" appears on screen when it happens), dropped frames at the device. A dropped frame every now and then is normal: when pictures start queuing up for the display, one is left out to keep the delay short. After the stream, Settings > General > Last stream shows a report that names the cause in a sentence and lists every second of the stream; "Copy to clipboard" there is the thing to attach when asking for help.
-- **Anything else.** Settings > General > Show log has the details; include it when reporting a problem (it never contains your password, but remove your console's name if you prefer).
+- **It won't connect away from home.** Phone hotspots and some mobile networks change the ports of outgoing connections. Turn on Settings > Connection > "Try harder over the internet" and try again; connecting takes a little longer with it.
+- **The picture stutters.** Lower the resolution or bitrate in Settings > Video, use 5 GHz Wi-Fi or a cable, and check the statistics overlay: packet loss and lost frames point at the network ("Unstable connection" appears on screen when it happens), dropped frames at the device. A dropped frame every now and then is normal: when pictures start queuing up for the display, one is left out to keep the delay short. After the stream, Settings > Help and reports > Last stream shows a report that names the cause in a sentence and lists every second of the stream; "Copy to clipboard" there is the thing to attach when asking for help.
+- **Anything else.** Settings > Help and reports > Log has the details; include it when reporting a problem (it never contains your password, but remove your console's name if you prefer).
 
 ## Building from source
 
@@ -255,6 +259,6 @@ Useful when working on the interface: `Farplay --demo home` (also `settings`, `p
 
 ## Licence
 
-Farplay is free software under the GNU Affero General Public License, version 3, with the same OpenSSL linking exception as chiaki-ng; see [LICENSE](LICENSE). The libraries and assets it uses and their licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the app shows the full texts under Settings > General > About Farplay > Licences.
+Farplay is free software under the GNU Affero General Public License, version 3, with the same OpenSSL linking exception as chiaki-ng; see [LICENSE](LICENSE). The libraries and assets it uses and their licences are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the app shows the full texts under Settings > Help and reports > About Farplay > Licences.
 
 "PlayStation", "PS5", "PS4", "DualSense" and "DUALSHOCK" are trademarks of Sony Interactive Entertainment Inc.

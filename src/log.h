@@ -10,6 +10,9 @@ namespace fp {
 
 // One log shared by the app and the streaming core. Thread-safe.
 ChiakiLog *app_log();
+// The same log for something that goes on all the time and, without a network, fails several
+// times a second: a line that was there within the last minute is only counted
+ChiakiLog *quiet_log();
 void log_init(const std::string &file_path);
 void log_shutdown();
 void log_set_verbose(bool verbose);

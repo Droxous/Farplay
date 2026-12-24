@@ -292,6 +292,7 @@ add_library(farplay_core STATIC
 	src/touch_controls.cpp
 	src/stream_session.cpp
 	src/ui_theme.cpp
+	src/ui_draw.cpp
 	src/ui_widgets.cpp
 	src/ui_home.cpp
 	src/ui_history.cpp

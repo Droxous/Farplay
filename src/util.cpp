@@ -10,7 +10,33 @@
 #include <cstring>
 #include <ctime>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fp {
+
+std::string local_time_text()
+{
+	SDL_Time now = 0;
+	SDL_DateTime dt;
+	if(!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &dt, true))
+		return "unknown time";
+	char buf[64];
+	SDL_snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d", dt.year, dt.month, dt.day, dt.hour, dt.minute);
+	return buf;
+}
+
+bool system_moves_window()
+{
+#ifdef _WIN32
+	GUITHREADINFO info = {};
+	info.cbSize = sizeof(info);
+	return GetGUIThreadInfo(GetCurrentThreadId(), &info) && (info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE)) != 0;
+#else
+	return false;
+#endif
+}
 
 std::string hex_encode(const uint8_t *data, size_t size)
 {

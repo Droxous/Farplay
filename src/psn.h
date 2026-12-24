@@ -43,8 +43,9 @@ struct Device
 	bool remoteplay_enabled = false;
 };
 
-// Blocking. Consoles linked to the account that can be reached over the internet.
-bool list_devices(const std::string &access_token, std::vector<Device> &out, std::string &error);
+// Blocking. Consoles linked to the account that can be reached over the internet, which
+// only a PS5 can. refused: PlayStation Network answered, but not with a list.
+bool list_devices(const std::string &access_token, std::vector<Device> &out, std::string &error, bool &refused);
 
 // 8 byte little endian account id as base64, from PSN's decimal user id. Empty if not a number.
 std::string account_id_from_user_id(const std::string &user_id);

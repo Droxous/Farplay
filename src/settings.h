@@ -194,8 +194,13 @@ struct GameProfile
 	ControlSet controls;
 };
 
+enum class StatsView { Off, Figures, Full };
+
 struct Settings
 {
+	// The console played last: its MAC address as hex. It is the big one on the start screen.
+	std::string last_console;
+
 	// --- PSN account ---
 	std::string psn_account_id; // base64 of the 8 byte account id
 	std::string psn_online_id;  // display only
@@ -220,7 +225,10 @@ struct Settings
 	Smoothness smoothness_local = Smoothness::Auto;
 	Smoothness smoothness_remote = Smoothness::Auto;
 	AspectMode aspect = AspectMode::Fit;
-	bool show_stats = false;
+	// Numbers about the stream over the picture: none, the four that matter, or everything
+	StatsView stats = StatsView::Off;
+	// Size of texts and buttons, percent. The display's own scale comes on top of it.
+	int ui_size = 100;
 	int glow = 50; // soft light where the picture leaves bars, percent
 	int sharpen = 0; // percent, 0 = off
 	// Enlarges the picture with care for edges (Windows, on the graphics card)
@@ -365,6 +373,16 @@ struct Settings
 	// is kept as that state for the next time.
 	LoadResult load_or_recover(const std::string &path);
 	bool save(const std::string &path) const;
+	// Overwrites the copies kept next to the settings file with what is in it now, so that a
+	// sign-in or a pairing the user gave up isn't left in them
+	static void forget_copies(const std::string &path);
+	// Another running app changed the settings file: takes over what it changed, unless that was
+	// changed here as well. before: what both started from. The controls and the window are
+	// this app's own business. plain: also the ordinary switches, not only consoles, sign-in
+	// and profiles. Returns true if there was something to take over.
+	bool take_over(const Settings &before, const Settings &theirs, bool plain = true);
+	// The account that is signed in, whatever its passes are at the moment
+	std::string account() const { return psn_account_id + (psn_refresh_token.empty() ? "" : "+"); }
 };
 
 } // namespace fp

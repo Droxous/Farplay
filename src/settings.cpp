@@ -784,7 +784,8 @@ std::string Settings::to_json() const
 		{"smoothness_home", (int)smoothness_local},
 		{"smoothness_away", (int)smoothness_remote},
 		{"aspect", (int)aspect},
-		{"show_stats", show_stats},
+		{"show_stats", stats != StatsView::Off},
+		{"statistics", (int)stats},
 		{"sharpen", sharpen},
 		{"glow", glow},
 		{"upscale", upscale},
@@ -850,6 +851,8 @@ std::string Settings::to_json() const
 		{"port_guessing", port_guessing},
 		{"console_keyboard", console_keyboard},
 		{"connect_on_start", connect_on_start},
+		{"last_console", last_console},
+		{"interface_size", ui_size},
 	};
 	j["window"] = {{"width", window_width}, {"height", window_height}};
 	if(mini_width > 0)
@@ -948,7 +951,11 @@ bool Settings::from_json(const std::string &text)
 		get_enum(*it, "smoothness_home", smoothness_local, 2);
 		get_enum(*it, "smoothness_away", smoothness_remote, 2);
 		get_enum(*it, "aspect", aspect, 2);
-		get(*it, "show_stats", show_stats);
+		// It was only on or off at first, and on was everything
+		bool shown = stats != StatsView::Off;
+		get(*it, "show_stats", shown);
+		stats = shown ? StatsView::Full : StatsView::Off;
+		get_enum(*it, "statistics", stats, 2);
 		get(*it, "sharpen", sharpen);
 		get(*it, "glow", glow);
 		glow = std::clamp(glow, 0, 100);
@@ -1048,6 +1055,9 @@ bool Settings::from_json(const std::string &text)
 		get(*it, "port_guessing", port_guessing);
 		get(*it, "console_keyboard", console_keyboard);
 		get(*it, "connect_on_start", connect_on_start);
+		get(*it, "last_console", last_console);
+		get(*it, "interface_size", ui_size);
+		ui_size = std::clamp(ui_size, 100, 150);
 	}
 	if(auto it = j.find("window"); it != j.end() && it->is_object())
 	{
@@ -1179,6 +1189,114 @@ bool Settings::save(const std::string &path) const
 		return false;
 	}
 	return true;
+}
+
+void Settings::forget_copies(const std::string &path)
+{
+	size_t size = 0;
+	void *data = SDL_LoadFile(path.c_str(), &size);
+	if(!data)
+		return; // the copy may be the only good one
+	if(!write_whole_file(path + ".bak", std::string((const char *)data, size)))
+		SDL_RemovePath((path + ".bak").c_str());
+	SDL_free(data);
+	SDL_RemovePath((path + ".damaged").c_str());
+}
+
+bool Settings::take_over(const Settings &before, const Settings &theirs, bool plain)
+{
+	bool changed = false;
+	auto same = [](const RegisteredHost &a, const RegisteredHost &b) {
+		return a.regist_key == b.regist_key && a.rp_key == b.rp_key && a.target == b.target;
+	};
+	auto in = [](const Settings &s, const RegisteredHost &host) -> const RegisteredHost * {
+		for(const auto &h : s.registered_hosts)
+			if(h.mac == host.mac)
+				return &h;
+		return nullptr;
+	};
+	for(const RegisteredHost &host : theirs.registered_hosts)
+	{
+		const RegisteredHost *was = in(before, host), *here = in(*this, host);
+		if(was && here && host.login_pin != was->login_pin && here->login_pin == was->login_pin)
+		{
+			find_registered(host.mac.data())->login_pin = host.login_pin;
+			changed = true;
+		}
+		if(was && same(*was, host))
+			continue; // nothing new. If it is gone here, it was forgotten on purpose.
+		if(here && (!was || !same(*was, *here)))
+			continue; // paired here as well
+		upsert_registered(host);
+		changed = true;
+	}
+	for(const RegisteredHost &was : before.registered_hosts)
+	{
+		// Forgotten there
+		const RegisteredHost *here = in(*this, was);
+		if(!here || !same(was, *here) || in(theirs, was))
+			continue;
+		const std::string mac = hex_encode(was.mac.data(), was.mac.size());
+		remove_registered(was.mac.data());
+		if(last_console == mac)
+			last_console.clear();
+		if(connect_on_start == before.connect_on_start && theirs.connect_on_start.empty())
+			connect_on_start.clear();
+		changed = true;
+	}
+
+	// Addresses and profiles that were added or removed there
+	auto come_and_go = [&changed](auto &mine, const auto &old, const auto &other, auto key, const std::string &in_use) {
+		auto has = [&key](const auto &list, const auto &item) {
+			return std::any_of(list.begin(), list.end(), [&](const auto &i) { return key(i) == key(item); });
+		};
+		const size_t size = mine.size();
+		mine.erase(std::remove_if(mine.begin(), mine.end(), [&](const auto &i) { return key(i) != in_use && has(old, i) && !has(other, i); }), mine.end());
+		changed = changed || mine.size() != size;
+		for(const auto &item : other)
+			if(!has(old, item) && !has(mine, item))
+			{
+				mine.push_back(item);
+				changed = true;
+			}
+	};
+	come_and_go(manual_hosts, before.manual_hosts, theirs.manual_hosts, [](const ManualHost &h) { return h.address; }, std::string());
+	come_and_go(profiles, before.profiles, theirs.profiles, [](const GameProfile &p) { return p.name; }, active_profile);
+
+	// By the account and not by its passes: those are renewed every hour or so without anybody
+	// asking for it, and that mustn't bring back an account that was signed out elsewhere
+	auto passes = [](const Settings &s) { return s.psn_access_token + "\n" + s.psn_refresh_token; };
+	const bool same_here = account() == before.account(), same_there = theirs.account() == before.account();
+	if(same_here && (!same_there || (passes(theirs) != passes(before) && passes(*this) == passes(before))))
+	{
+		psn_account_id = theirs.psn_account_id;
+		psn_online_id = theirs.psn_online_id;
+		psn_access_token = theirs.psn_access_token;
+		psn_refresh_token = theirs.psn_refresh_token;
+		psn_token_expiry = theirs.psn_token_expiry;
+		changed = true;
+	}
+	if(!plain)
+		return changed;
+
+	const json old = json::parse(before.to_json(), nullptr, false), other = json::parse(theirs.to_json(), nullptr, false);
+	const json mine = json::parse(to_json(), nullptr, false);
+	json news = {{"version", kSettingsVersion}};
+	bool any = false;
+	for(const char *section : {"video", "audio", "recording", "behaviour"})
+	{
+		if(!mine.contains(section) || !old.contains(section) || !other.contains(section))
+			continue;
+		json merged = mine[section];
+		for(const auto &[name, value] : other[section].items())
+			if(old[section].contains(name) && merged.contains(name) && value != old[section][name] && merged[name] == old[section][name])
+			{
+				merged[name] = value;
+				any = true;
+			}
+		news[section] = merged;
+	}
+	return (any && from_json(news.dump())) || changed;
 }
 
 Settings::LoadResult Settings::load_or_recover(const std::string &path)

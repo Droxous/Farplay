@@ -93,7 +93,10 @@ class Gamepads
 		int battery_percent() const;
 
 		// --- Feedback from the console ---
-		void rumble(uint8_t left, uint8_t right);
+		// plain_only: leave out a DualSense on a cable, which feels the haptics themselves
+		void rumble(uint8_t left, uint8_t right, bool plain_only = false);
+		// The controller used last is one that can't play the PS5's haptics
+		bool plays_without_haptics() const { return plays_without_haptics_; }
 		// Console side intensity settings (see ChiakiDualSenseEffectIntensity)
 		void set_rumble_scale(float scale);
 		void set_dualsense_intensity(uint8_t value);
@@ -120,16 +123,22 @@ class Gamepads
 			uint8_t triggers[2]{};  // left, right
 			bool dualsense = false;
 			bool dualsense_edge = false;
+			// The haptics are sound, and only a DualSense on a cable has a sound device
+			bool feels_haptics = false;
 			uint16_t firmware = 0;
 			uint8_t rumble[2]{}; // what a DualSense was told last
 			MotionTracker motion;
 			std::map<std::pair<int, int>, uint8_t> touches;
+			bool is_dualsense() const { return dualsense || dualsense_edge; }
 		};
 
 		bool apply_event(const SDL_Event &event);
 		void add(SDL_JoystickID id);
 		void remove(SDL_JoystickID id);
 		Pad *find(SDL_JoystickID id);
+		const Pad *find(SDL_JoystickID id) const;
+		// This is the controller somebody has in their hands
+		void note_used(const Pad &pad);
 		void enable_sensors(Pad &pad, bool enabled);
 		// Works out the buttons and triggers of pad.state from what is held
 		void rebuild_buttons(Pad &pad) const;
@@ -146,6 +155,9 @@ class Gamepads
 		std::atomic<uint32_t> changes_{0};
 		std::vector<std::unique_ptr<Pad>> pads_;
 		Options options_;
+		// With several connected: the one used last, which motion is taken from (0: none yet)
+		SDL_JoystickID used_last_ = 0;
+		std::atomic<bool> plays_without_haptics_{false};
 		bool streaming_ = false;
 		float console_rumble_scale_ = 1.0f;
 		uint8_t dualsense_intensity_ = 0;

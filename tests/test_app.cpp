@@ -5,10 +5,13 @@
 #include "test.h"
 
 #include "app.h"
+#include "report_files.h"
 #include "stream_session.h"
+#include "ui.h"
 #include "util.h"
 
 #include <SDL3/SDL.h>
+#include <imgui_internal.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -33,6 +36,7 @@ typedef socklen_t test_socklen;
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -80,6 +84,13 @@ struct StreamSessionTestAccess
 		InputLock lock;
 		return session.last_sent_;
 	}
+	// As if the console hadn't confirmed that many of the messages sent to it
+	static void unanswered(StreamSession &session, size_t count) { session.session_.stream_connection.takion.send_buffer.packets_count = count; }
+	static void patience(StreamSession &session, uint64_t ms) { session.silence_watch_.start(SDL_GetTicks(), ms); }
+	static bool gave_up(StreamSession &session) { return session.lost_; }
+	// As if the network never got through to the console
+	static void unreached(StreamSession &session) { session.session_.connect_info.host_addrinfo_selected = nullptr; }
+	static void core_says(StreamSession &session, const char *text) { chiaki_log(&session.core_log_, CHIAKI_LOG_ERROR, "%s", text); }
 	static bool reads_controllers_aside(StreamSession &session) { return session.input_thread_.running(); }
 	static bool video(StreamSession &session, std::vector<uint8_t> &sample)
 	{
@@ -157,6 +168,89 @@ struct AppTestAccess
 		app.screenshot_path_.clear();
 	}
 	static int attempts(App &app) { return app.flow_.attempts; }
+	static bool patient(App &app) { return app.flow_.patient; }
+	static int tries(App &app) { return app.flow_.tries; }
+	static bool failed(App &app) { return app.failure_.active; }
+	static bool offers_pairing(App &app) { return app.failure_.help == App::ConnectHelp::PairAgain; }
+	static bool offers_nothing(App &app) { return app.failure_.help == App::ConnectHelp::None; }
+	static void dismiss(App &app) { app.dismiss_connect_failure(); }
+	static void retry(App &app, bool harder = false) { app.retry_after_failure(harder); }
+	static bool harder(App &app) { return app.try_harder_; }
+	static void try_harder(App &app) { app.try_harder_ = true; }
+	static const std::string &failure(App &app) { return app.failure_.text; }
+	static std::string &on_start(App &app) { return app.auto_connect_; }
+	// As if it had been cancelled long ago and something still held it up
+	static void cancelled_long_ago(App &app)
+	{
+		app.flow_.phase = App::ConnectPhase::Retrying;
+		app.flow_.cancel_ms = SDL_GetTicks() - 60000;
+	}
+	// As if PlayStation Network was being asked about the sign-in
+	static void signing_in(App &app)
+	{
+		app.open_dialog(App::Dialog::PsnLogin);
+		app.psn_login_.busy = true;
+	}
+	static bool still_signing_in(App &app) { return app.psn_login_.busy; }
+	static bool sign_in_says(App &app) { return !app.psn_login_.error.empty(); }
+	static bool nobody_answered(App &app) { return app.flow_.step == App::ConnectStep::Look; }
+	static bool psn(App &app) { return app.flow_.psn; }
+	static bool retrying(App &app) { return app.flow_.phase == App::ConnectPhase::Retrying; }
+	// As if it had been looked for at home and not been found, so that it is tried over the internet
+	static void on_the_internet(App &app)
+	{
+		app.flow_.psn = true;
+		app.flow_.phase = App::ConnectPhase::Retrying;
+		app.flow_.phase_started_ms = SDL_GetTicks();
+		app.flow_.retry_wait_ms = 0;
+	}
+	static void connect_patiently(App &app, const ConsoleEntry &console) { app.connect_to(console, false, false, true); }
+	static void pair(App &app, const ConsoleEntry &console) { app.begin_pairing(console); }
+	static std::string pin(App &app) { return app.pair_.pin; }
+	static void add_by_address(App &app) { app.open_dialog(App::Dialog::ManualHost); }
+	static void flow_console(App &app, const ConsoleEntry &console) { app.flow_.console = console; }
+	static void open_page(App &app, int page)
+	{
+		app.open_settings(page);
+	}
+	static unsigned selected(App &) { return ImGui::GetCurrentContext()->NavId; }
+	static bool in_page_list(App &)
+	{
+		const ImGuiWindow *window = ImGui::GetCurrentContext()->NavWindow;
+		return window && strstr(window->Name, "/nav_") != nullptr;
+	}
+	static void remember(App &app, double seconds)
+	{
+		StreamReport report;
+		StreamReport::Summary summary;
+		summary.seconds = seconds;
+		summary.arrived = 1000;
+		app.remember_stream(report, summary);
+	}
+	static StreamHistory &history(App &app) { return app.history(); }
+	static bool &help_column(App &) { return ui::g_help_column; }
+	static std::string words(App &app) { return app.message_title_ + "\n" + app.message_text_; }
+	static bool leads_on(App &app) { return (bool)app.after_psn_login_; }
+	static void agree(App &app) { auto then = app.confirm_action_; app.close_dialog(); then(); }
+	static bool axis(App &app, SDL_JoystickID which, SDL_GamepadAxis axis, Sint16 value)
+	{
+		SDL_GamepadAxisEvent event = {};
+		event.which = which;
+		event.axis = (Uint8)axis;
+		event.value = value;
+		return app.axis_matters(event);
+	}
+	// The name of the one on the big card, of these
+	static std::string main_of(App &app, const std::vector<ConsoleEntry> &consoles)
+	{
+		const std::vector<ConsoleEntry> own = app.consoles_;
+		app.consoles_ = consoles;
+		app.main_key_.clear();
+		const std::string name = app.consoles_[app.main_console()].name;
+		app.consoles_ = own;
+		app.main_key_.clear();
+		return name;
+	}
 	static bool controller_only(App &app) { return app.flow_.controller_only; }
 	static void cancel(App &app) { app.cancel_connect(); }
 	static const std::string &report_text(App &app) { return app.report_text_; }
@@ -418,9 +512,11 @@ TEST(app_reconnects_after_a_dropped_stream)
 		{
 			AppTestAccess::drop_stream(app);
 			CHECK(!AppTestAccess::pending(app));
-			CHECK(AppTestAccess::dialog(app) == App::Dialog::Confirm);
+			CHECK(AppTestAccess::failed(app));
+			CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+			CHECK(AppTestAccess::dialog(app) == App::Dialog::None);
+			AppTestAccess::dismiss(app);
 			CHECK(AppTestAccess::screen(app) == App::Screen::Home);
-			AppTestAccess::close_dialog(app);
 			CHECK(AppTestAccess::session(app) == nullptr);
 		}
 
@@ -835,6 +931,22 @@ TEST(app_with_nothing_but_a_controller)
 	CHECK(!AppTestAccess::menu(app));
 	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons & cross, 0u);
 
+	// Afterwards the console is selected again: one press of Cross and it goes on
+	AppTestAccess::try_harder(app);
+	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	run.step(200);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	CHECK(!AppTestAccess::harder(app)); // that was for the one connection
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	session = AppTestAccess::session(app);
+	if(!session)
+		return;
+	StreamSessionTestAccess::on_its_own(*session);
+
 	// Holding a direction keeps drawing, so that the selection can move on by itself
 	AppTestAccess::cancel(app);
 	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
@@ -1039,7 +1151,7 @@ TEST(app_keys_during_a_stream)
 	AppRun run([](Settings &s) {
 		s.key_map[(int)SDL_SCANCODE_LCTRL] = PadInput::L2;
 		s.key_map[(int)SDL_SCANCODE_S] = PadInput::Square;
-		s.show_stats = false;
+		s.stats = StatsView::Off;
 	});
 	CHECK(run.ok);
 	StreamSession *session = run.ok ? run.stream() : nullptr;
@@ -1053,7 +1165,7 @@ TEST(app_keys_during_a_stream)
 	run.key(SDL_SCANCODE_S, true, SDL_KMOD_LCTRL);
 	run.step();
 	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, (uint32_t)CHIAKI_CONTROLLER_BUTTON_BOX);
-	CHECK(!run.app->settings.show_stats);
+	CHECK(run.app->settings.stats == StatsView::Off);
 	run.key(SDL_SCANCODE_S, false, SDL_KMOD_LCTRL);
 	run.key(SDL_SCANCODE_LCTRL, false);
 	run.step();
@@ -1062,7 +1174,7 @@ TEST(app_keys_during_a_stream)
 	run.key(SDL_SCANCODE_RCTRL, true, SDL_KMOD_RCTRL);
 	run.tap(SDL_SCANCODE_S, SDL_KMOD_RCTRL);
 	run.key(SDL_SCANCODE_RCTRL, false);
-	CHECK(run.app->settings.show_stats);
+	CHECK(run.app->settings.stats != StatsView::Off);
 	run.step();
 	CHECK_EQ(StreamSessionTestAccess::sent(*session).buttons, 0u);
 
@@ -1427,6 +1539,26 @@ TEST(app_alt_enter_is_only_the_full_screen)
 	CHECK(AppTestAccess::screen(*run.app) != App::Screen::Home || AppTestAccess::dialog(*run.app) != App::Dialog::None);
 }
 
+// Square does nothing in the lists, so it mustn't take the selection away either
+TEST(app_square_leaves_the_selection_alone)
+{
+	AppRun run(nullptr, true);
+	if(run.app && !run.pad)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	run.button(SDL_GAMEPAD_BUTTON_WEST, true);
+	run.button(SDL_GAMEPAD_BUTTON_WEST, false);
+	run.step(100);
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK(AppTestAccess::screen(*run.app) == App::Screen::Connecting);
+}
+
 TEST(app_closing_the_window_during_a_stream)
 {
 	auto close_window = [](AppRun &run) {
@@ -1485,6 +1617,543 @@ TEST(app_leaves_unchanged_settings_alone)
 	Settings after;
 	CHECK(after.load(run.path));
 	CHECK_EQ(after.registered_hosts.size(), (size_t)2);
+}
+
+TEST(app_brings_together_what_two_of_it_changed)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	run.step(1200);
+	run.app->save_settings();
+	Settings other;
+	CHECK(other.load(run.path));
+	RegisteredHost second = other.registered_hosts[0];
+	second.mac[5] = 0x77;
+	second.nickname = "Second";
+	other.registered_hosts.push_back(second);
+	CHECK(other.save(run.path));
+	// This one changes something else, which it used to write over the other's console
+	run.app->settings.volume = 33;
+	run.app->save_settings();
+	Settings after;
+	CHECK(after.load(run.path));
+	CHECK_EQ(after.registered_hosts.size(), (size_t)2);
+	CHECK_EQ(after.volume, 33);
+	CHECK_EQ(run.app->settings.registered_hosts.size(), (size_t)2);
+	// Forgetting one is not undone by that
+	auto &hosts = run.app->settings.registered_hosts;
+	hosts.erase(hosts.begin());
+	run.app->save_settings();
+	CHECK(after.load(run.path));
+	CHECK_EQ(after.registered_hosts.size(), (size_t)1);
+	CHECK_EQ(after.registered_hosts[0].nickname, std::string("Second"));
+}
+
+TEST(app_notices_when_the_connection_is_gone)
+{
+	AppRun run([](Settings &s) { s.auto_reconnect = true; });
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	App &app = *run.app;
+	// Quiet, but the console still confirms what it gets
+	StreamSessionTestAccess::patience(*session, 300);
+	run.step(2000);
+	CHECK(session->stands_still());
+	CHECK(!StreamSessionTestAccess::gave_up(*session));
+	// Now this device's network is gone: nothing can even be sent
+	for(int i = 0; i < 3; i++)
+		StreamSessionTestAccess::core_says(*session, "StreamConnection failed to send heartbeat");
+	run.step(300);
+	CHECK(!StreamSessionTestAccess::gave_up(*session));
+	StreamSessionTestAccess::core_says(*session, "StreamConnection failed to send heartbeat");
+	CHECK(run_until(app, 1000, [&] { return StreamSessionTestAccess::gave_up(*session); }));
+	// The core reports nothing but that it was told to stop
+	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(AppTestAccess::pending(app));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+	CHECK(run_until(app, 10000, [&] { return !AppTestAccess::pending(app) && AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+	CHECK(AppTestAccess::patient(app));
+	// The network needs a while: it goes on trying
+	for(int i = 1; i <= 2; i++)
+	{
+		if(!AppTestAccess::session(app))
+			break;
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+		StreamSessionTestAccess::quit(*AppTestAccess::session(app), CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED);
+		CHECK_EQ(AppTestAccess::tries(app), i);
+		CHECK(!AppTestAccess::failed(app));
+		CHECK(run_until(app, 10000, [&] { return AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+	}
+	// And it can be called off
+	AppTestAccess::cancel(app);
+	if(AppTestAccess::session(app))
+		StreamSessionTestAccess::quit(*AppTestAccess::session(app), CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	CHECK(!AppTestAccess::failed(app));
+}
+
+TEST(app_says_why_connecting_failed_and_goes_on_from_there)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	auto fail = [&](ChiakiQuitReason reason) {
+		if(!run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr && !AppTestAccess::session_going(app); }))
+			return false;
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+		StreamSessionTestAccess::quit(*AppTestAccess::session(app), reason);
+		run.step(200);
+		return true;
+	};
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(fail(CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE));
+	CHECK(AppTestAccess::failed(app));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+	CHECK(AppTestAccess::dialog(app) == App::Dialog::None);
+	CHECK(AppTestAccess::offers_nothing(app));
+	// Escape leaves
+	run.tap(SDL_SCANCODE_ESCAPE);
+	CHECK(!AppTestAccess::failed(app));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(fail(CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH));
+	CHECK(AppTestAccess::offers_pairing(app));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	// And again, harder
+	AppTestAccess::retry(app, true);
+	CHECK(!AppTestAccess::failed(app));
+	CHECK(AppTestAccess::harder(app));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+	CHECK(fail(CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE));
+	CHECK(AppTestAccess::failed(app));
+	AppTestAccess::dismiss(app);
+	CHECK(!AppTestAccess::harder(app));
+
+	// Nothing answered at all: pairing again wouldn't help
+	for(bool reached : {false, true})
+	{
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+		AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+		for(int i = 0; i < 3; i++)
+		{
+			CHECK(run_until(app, 8000, [&] { return AppTestAccess::session(app) != nullptr && !AppTestAccess::session_going(app); }));
+			StreamSession *session = AppTestAccess::session(app);
+			if(!session)
+				break;
+			StreamSessionTestAccess::on_its_own(*session);
+			if(!reached)
+				StreamSessionTestAccess::unreached(*session);
+			StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN);
+		}
+		CHECK(AppTestAccess::failed(app));
+		if(!reached)
+		{
+			CHECK(AppTestAccess::offers_nothing(app));
+			CHECK(AppTestAccess::nobody_answered(app));
+			CHECK(AppTestAccess::failure(app).find("reached") != std::string::npos);
+			CHECK_EQ(AppTestAccess::failure(app).find("Details"), std::string::npos);
+		}
+		AppTestAccess::dismiss(app);
+	}
+}
+
+TEST(app_starts_afresh_after_a_cancel_that_took_too_long)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	AppTestAccess::show(app, App::Screen::Connecting);
+	AppTestAccess::try_harder(app);
+	AppTestAccess::cancelled_long_ago(app);
+	run.step(100);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	CHECK(!AppTestAccess::harder(app));
+}
+
+// Whoever connects by hand has taken over from what was to happen on start, also when the console isn't there
+TEST(app_connects_on_start_only_until_the_player_does)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	ConsoleEntry gone = *AppTestAccess::console(app, "Test PS5");
+	gone.address.clear();
+	gone.manual_address.clear();
+	AppTestAccess::on_start(app) = "Gone";
+	AppTestAccess::connect(app, gone);
+	CHECK(AppTestAccess::on_start(app).empty());
+	CHECK(AppTestAccess::session(app) == nullptr);
+}
+
+TEST(app_streaming_leaves_what_another_one_switched)
+{
+	AppRun run;
+	CHECK(run.ok);
+	StreamSession *session = run.ok ? run.stream() : nullptr;
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	App &app = *run.app;
+	app.save_settings();
+	Settings other;
+	CHECK(other.load(run.path));
+	const int volume = app.settings.volume;
+	other.volume = 41;
+	CHECK(other.save(run.path));
+	app.settings.glow = 12;
+	app.save_settings();
+	Settings file;
+	CHECK(file.load(run.path));
+	CHECK_EQ(app.settings.volume, volume); // not in the middle of the stream
+	CHECK_EQ(file.volume, 41);             // and not undone either
+	CHECK_EQ(file.glow, 12);
+	// Again, with the same stream
+	app.settings.glow = 13;
+	app.save_settings();
+	CHECK(file.load(run.path));
+	CHECK_EQ(file.volume, 41);
+	CHECK_EQ(file.glow, 13);
+	// Afterwards it arrives here too
+	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	app.settings.glow = 14;
+	app.save_settings();
+	CHECK_EQ(app.settings.volume, 41);
+	CHECK(file.load(run.path));
+	CHECK_EQ(file.volume, 41);
+	CHECK_EQ(file.glow, 14);
+}
+
+TEST(app_doesnt_wait_for_a_sign_in_that_no_longer_counts)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	app.save_settings();
+	for(const char *account : {"AAAAAAAAAAA=", ""})
+	{
+		AppTestAccess::signing_in(app);
+		Settings other;
+		CHECK(other.load(run.path));
+		other.psn_account_id = account;
+		CHECK(other.save(run.path));
+		app.settings.glow++;
+		app.save_settings();
+		CHECK_EQ(app.settings.psn_account_id, std::string(account));
+		CHECK(!AppTestAccess::still_signing_in(app));
+		// Signed in by now, so there is nothing left to ask; or else it says why it stopped
+		CHECK((AppTestAccess::dialog(app) == App::Dialog::PsnLogin) == !*account);
+		CHECK_EQ(AppTestAccess::sign_in_says(app), !*account);
+	}
+}
+
+TEST(app_keeps_trying_when_a_name_cant_be_looked_up)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	ConsoleEntry named = *AppTestAccess::console(app, "Test PS5");
+	named.address = "farplay-test.invalid";
+	named.mac[5] = 0x66; // nobody the search could find
+	RegisteredHost host = app.settings.registered_hosts[0];
+	host.mac = named.mac;
+	app.settings.registered_hosts.push_back(host);
+	AppTestAccess::connect_patiently(app, named);
+	CHECK(AppTestAccess::retrying(app));
+	CHECK(!AppTestAccess::failed(app));
+	AppTestAccess::cancel(app);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	// With somebody waiting at the screen it says so at once
+	AppTestAccess::connect(app, named);
+	CHECK(AppTestAccess::failed(app));
+}
+
+TEST(app_comes_back_from_the_internet_when_the_console_is_right_here)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	CHECK(run_until(app, 5000, [&] { const ConsoleEntry *c = AppTestAccess::console(app, "Test PS5"); return c && c->discovered; }));
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	if(!AppTestAccess::session(app))
+		return;
+	StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+	AppTestAccess::end(app);
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) == nullptr; }));
+	AppTestAccess::show(app, App::Screen::Connecting);
+	AppTestAccess::on_the_internet(app);
+	AppTestAccess::flow_console(app, *AppTestAccess::console(app, "Test PS5"));
+	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+	CHECK(!AppTestAccess::psn(app));
+	CHECK(AppTestAccess::screen(app) == App::Screen::Connecting);
+	if(AppTestAccess::session(app))
+		StreamSessionTestAccess::on_its_own(*AppTestAccess::session(app));
+}
+
+// The keypad is there for a controller or a finger; whoever then uses the keyboard goes on with that
+TEST(app_takes_the_code_from_any_keys)
+{
+	AppRun run(nullptr, true);
+	if(run.app && !run.pad)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	run.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+	run.button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	AppTestAccess::pair(app, *AppTestAccess::console(app, "Test PS5"));
+	run.step(200);
+	CHECK(AppTestAccess::dialog(app) == App::Dialog::Pair);
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, true); // the 1 is selected
+	run.button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+	CHECK_EQ(AppTestAccess::pin(app), std::string("1"));
+	for(int i = 0; i < 5; i++)
+		run.tap((SDL_Scancode)(SDL_SCANCODE_2 + i));
+	CHECK_EQ(AppTestAccess::pin(app), std::string("123456"));
+	run.tap(SDL_SCANCODE_BACKSPACE);
+	// (a slow machine may take the key for held, and take away more than one)
+	CHECK(AppTestAccess::pin(app).size() < 6);
+	CHECK_EQ(std::string("123456").find(AppTestAccess::pin(app)), (size_t)0);
+
+	// Opened from the keyboard there is a field to type in: the wide digits of a Japanese or
+	// Chinese keyboard count, and nothing but digits
+	run.tap(SDL_SCANCODE_ESCAPE);
+	run.step(200);
+	CHECK(AppTestAccess::dialog(app) == App::Dialog::None);
+	AppTestAccess::pair(app, *AppTestAccess::console(app, "Test PS5"));
+	run.step(200);
+	SDL_Event text = {};
+	text.type = SDL_EVENT_TEXT_INPUT;
+	text.text.windowID = SDL_GetWindowID(AppTestAccess::window(app));
+	text.text.text = "\xef\xbc\x91" "a2-" "\xef\xbc\x99";
+	app.handle_event(text);
+	run.step(100);
+	CHECK_EQ(AppTestAccess::pin(app), std::string("129"));
+}
+
+// Down goes from line to line and doesn't end up in the list of pages beside them
+TEST(app_settings_are_walked_through_line_by_line)
+{
+	AppRun run(nullptr, true);
+	if(run.app && !run.pad)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	// Each frame by itself: the app would take its time where nothing moves
+	auto frames = [&](int count) {
+		for(int i = 0; i < count; i++)
+		{
+			SDL_Event event;
+			while(SDL_PollEvent(&event))
+				app.handle_event(event);
+			AppTestAccess::redraw(app);
+			app.iterate();
+		}
+	};
+	auto press = [&](SDL_GamepadButton button) {
+		for(bool down : {true, false})
+		{
+			SDL_SetJoystickVirtualButton(run.pad, button, down);
+			frames(down ? 1 : 2); // a single one, or a slow machine takes it for held
+		}
+	};
+	press(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+	// All the way down and up again meets the same lines, and only then what is above the page
+	AppTestAccess::open_page(app, 0);
+	frames(5);
+	std::vector<unsigned> down;
+	for(int i = 0; i < 60 && (down.empty() || down.back() != AppTestAccess::selected(app)); i++)
+	{
+		down.push_back(AppTestAccess::selected(app));
+		press(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+	}
+	CHECK(down.size() > 10);
+	size_t same = 1;
+	for(size_t i = down.size() - 1; i-- > 0; same++)
+	{
+		press(SDL_GAMEPAD_BUTTON_DPAD_UP);
+		if(AppTestAccess::selected(app) != down[i])
+			break;
+	}
+	CHECK_EQ(same, down.size());
+	press(SDL_GAMEPAD_BUTTON_DPAD_UP);
+	press(SDL_GAMEPAD_BUTTON_DPAD_UP);
+	CHECK(AppTestAccess::selected(app) != down[0]);
+
+	for(int page : {1, 5, 6}) // short ones with more than one card
+	{
+		AppTestAccess::open_page(app, page);
+		frames(5);
+		CHECK(!AppTestAccess::in_page_list(app));
+		std::set<unsigned> seen;
+		for(int i = 0; i < 12; i++)
+		{
+			seen.insert(AppTestAccess::selected(app));
+			press(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+			CHECK(!AppTestAccess::in_page_list(app));
+		}
+		CHECK(seen.size() >= 5);
+		// Left leads there, and right back
+		press(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+		for(int i = 0; i < 6 && !AppTestAccess::in_page_list(app); i++)
+		{
+			press(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+		}
+		CHECK(AppTestAccess::in_page_list(app));
+		press(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+		frames(3);
+		CHECK(!AppTestAccess::in_page_list(app));
+	}
+}
+
+TEST(app_keeps_streams_another_one_noted_down)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	const std::string path = report_folder() + "history.json";
+	size_t size = 0;
+	void *own = SDL_LoadFile(path.c_str(), &size); // of whoever runs the tests
+	SDL_RemovePath(path.c_str());
+	AppTestAccess::history(app).clear();
+	AppTestAccess::remember(app, 600);
+	StreamHistory other;
+	CHECK(other.load(path));
+	StreamRecord r;
+	r.when = "2026-12-23 20:00";
+	r.seconds = 1234;
+	CHECK(other.add(r));
+	CHECK(other.save(path));
+	AppTestAccess::remember(app, 700);
+	CHECK(other.load(path));
+	CHECK_EQ(other.records().size(), (size_t)3);
+	SDL_RemovePath(path.c_str());
+	if(own)
+		SDL_SaveFile(path.c_str(), own, size);
+	SDL_free(own);
+}
+
+TEST(app_says_why_a_console_cant_be_reached)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	ConsoleEntry away;
+	away.name = "Far away";
+	away.duid = std::string(64, 'a');
+	away.has_mac = true;
+	away.mac = run.app->settings.registered_hosts[0].mac;
+	away.registered = true;
+	// Known to the account, but nobody is signed in: that is what is missing
+	AppTestAccess::connect(app, away);
+	CHECK(AppTestAccess::session(app) == nullptr);
+	CHECK(AppTestAccess::dialog(app) == App::Dialog::Confirm);
+	CHECK(AppTestAccess::words(app).find("Sign in") != std::string::npos);
+	AppTestAccess::agree(app);
+	CHECK(AppTestAccess::leads_on(app)); // straight on to the stream afterwards
+	AppTestAccess::close_dialog(app);
+
+	// Signed in, and the account doesn't list it
+	app.settings.psn_account_id = "AAAAAAAAAAA=";
+	app.settings.psn_access_token = app.settings.psn_refresh_token = "x";
+	app.settings.psn_token_expiry = 4000000000;
+	away.duid.clear();
+	AppTestAccess::connect(app, away);
+	CHECK(AppTestAccess::dialog(app) == App::Dialog::Message);
+	CHECK(AppTestAccess::words(app).find("isn't among the consoles") != std::string::npos);
+	AppTestAccess::close_dialog(app);
+
+	// The internet is no way to a PS4
+	away.ps5 = false;
+	AppTestAccess::connect(app, away);
+	CHECK(AppTestAccess::words(app).find("PS4 can only be played on its own network") != std::string::npos);
+	AppTestAccess::close_dialog(app);
+	CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+}
+
+TEST(app_puts_the_console_played_last_first)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	auto console = [](const char *name, uint8_t last_byte, bool registered, bool on, bool standby = false) {
+		ConsoleEntry c;
+		c.name = name;
+		c.has_mac = true;
+		c.mac = {0x00, 0x1f, 0xa7, 0x01, 0x02, last_byte};
+		c.registered = registered;
+		c.discovered = on || standby;
+		c.host.state = on ? CHIAKI_DISCOVERY_HOST_STATE_READY : standby ? CHIAKI_DISCOVERY_HOST_STATE_STANDBY : CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN;
+		return c;
+	};
+	const ConsoleEntry on = console("on", 1, true, true), resting = console("resting", 2, true, false, true), gone = console("gone", 3, true, false),
+		strange = console("strange", 4, false, true);
+	App &app = *run.app;
+	app.settings.last_console.clear();
+	CHECK_EQ(AppTestAccess::main_of(app, {strange, gone, resting, on}), std::string("on"));
+	CHECK_EQ(AppTestAccess::main_of(app, {strange, gone, resting}), std::string("resting"));
+	CHECK_EQ(AppTestAccess::main_of(app, {strange, gone}), std::string("gone"));
+	app.settings.last_console = "001fa7010202";
+	CHECK_EQ(AppTestAccess::main_of(app, {strange, on, resting}), std::string("resting"));
+	// The last one isn't here: something else is
+	app.settings.last_console = "001fa7010203";
+	CHECK_EQ(AppTestAccess::main_of(app, {strange, on, gone}), std::string("on"));
+}
+
+TEST(app_doesnt_redraw_for_a_stick_that_trembles)
+{
+	AppRun run;
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	for(int i = 0; i < 20; i++)
+		CHECK(!AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTX, i % 2 ? 900 : -900));
+	CHECK(AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTX, 20000));
+	CHECK(AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTX, 20001));
+	// Another controller, or another stick, is another matter
+	CHECK(!AppTestAccess::axis(app, 2, SDL_GAMEPAD_AXIS_LEFTX, 100));
+	CHECK(!AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTY, 100));
+	CHECK(AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTX, 0)); // back in the middle: once
+	CHECK(!AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_LEFTX, 0));
+	CHECK(AppTestAccess::axis(app, 1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 5000));
 }
 
 TEST(app_signing_out_answers_everyone_who_waits)

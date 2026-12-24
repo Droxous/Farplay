@@ -148,7 +148,7 @@ TEST(settings_round_trip)
 	s.aspect = AspectMode::Zoom;
 	s.smoothness_local = Smoothness::Quickest;
 	s.smoothness_remote = Smoothness::Smoothest;
-	s.show_stats = true;
+	s.stats = StatsView::Full;
 	s.volume = 40;
 	s.start_mic_unmuted = true;
 	s.mic_noise_reduction = false;
@@ -216,7 +216,7 @@ TEST(settings_round_trip)
 	CHECK_EQ((int)r.aspect, (int)AspectMode::Zoom);
 	CHECK_EQ((int)r.smoothness_local, (int)Smoothness::Quickest);
 	CHECK_EQ((int)r.smoothness_remote, (int)Smoothness::Smoothest);
-	CHECK_EQ(r.show_stats, true);
+	CHECK(r.stats == StatsView::Full);
 	CHECK_EQ(r.volume, 40);
 	CHECK_EQ(r.start_mic_unmuted, true);
 	CHECK_EQ(r.mic_noise_reduction, false);
@@ -1240,7 +1240,18 @@ struct VirtualPad
 		return true;
 	}
 
-	explicit VirtualPad(bool dualsense = false)
+	// How often a plain controller was told to vibrate, and how strongly last
+	int rumbles = 0;
+	Uint16 rumble_low = 0;
+
+	static bool SDLCALL on_rumble(void *user, Uint16 low, Uint16)
+	{
+		((VirtualPad *)user)->rumbles++;
+		((VirtualPad *)user)->rumble_low = low;
+		return true;
+	}
+
+	explicit VirtualPad(bool dualsense = false, bool sensors = false)
 	{
 		if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
 			return;
@@ -1256,6 +1267,17 @@ struct VirtualPad
 			desc.product_id = 0x0ce6;
 			desc.userdata = this;
 			desc.SendEffect = on_effect;
+		}
+		else
+		{
+			desc.userdata = this;
+			desc.Rumble = on_rumble;
+		}
+		static const SDL_VirtualJoystickSensorDesc both[2] = {{SDL_SENSOR_GYRO, 250}, {SDL_SENSOR_ACCEL, 250}};
+		if(sensors)
+		{
+			desc.nsensors = 2;
+			desc.sensors = both;
 		}
 		id = SDL_AttachVirtualJoystick(&desc);
 		if(!id)
@@ -1279,6 +1301,12 @@ struct VirtualPad
 		SDL_DetachVirtualJoystick(id);
 		id = 0;
 		pump(pads);
+	}
+	void turn(float speed, Uint64 at_ns)
+	{
+		const float gyro[3] = {0, speed, 0}, accel[3] = {0, 9.81f, 0};
+		SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_GYRO, at_ns, gyro, 3);
+		SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL, at_ns, accel, 3);
 	}
 	// Hands everything that happened to the controllers on
 	void pump(Gamepads &pads)
@@ -1387,6 +1415,93 @@ TEST(trigger_resistance_follows_the_settings)
 		CHECK(again.effects.empty());
 		pads.set_streaming(false);
 	}
+}
+
+// A DualSense that charges on the table next to the controller somebody plays with
+TEST(gamepad_in_hand_is_the_one_that_counts)
+{
+	VirtualPad table(true, true), hand(false, true);
+	if(!table.ok || !hand.ok)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	Gamepads pads;
+	table.pump(pads);
+	CHECK_EQ(pads.count(), 2);
+	pads.set_streaming(true);
+	auto turn_both = [&] {
+		static Uint64 at = 1000000000;
+		for(int i = 0; i < 50; i++, at += 4000000)
+		{
+			table.turn(0.001f, at);
+			hand.turn(2.0f, at);
+			table.pump(pads);
+		}
+	};
+	hand.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, true);
+	hand.button(pads, SDL_GAMEPAD_BUTTON_SOUTH, false);
+	turn_both();
+	CHECK_NEAR(pads.state().gyro_y, 2.0f, 0.01);
+	// It can't play the console's haptics, so it has to vibrate, although a DualSense is there
+	CHECK(pads.plays_without_haptics());
+	table.effects.clear();
+	pads.rumble(200, 200, true);
+	CHECK(hand.rumbles > 0);
+	CHECK(hand.rumble_low > 20000);
+	CHECK(table.effects.empty());
+
+	// Now the other one is picked up
+	table.axis(pads, SDL_GAMEPAD_AXIS_LEFTX, 300); // a stick that isn't quite in the middle says nothing
+	CHECK(pads.plays_without_haptics());
+	table.axis(pads, SDL_GAMEPAD_AXIS_LEFTX, 20000);
+	CHECK(!pads.plays_without_haptics());
+	turn_both();
+	CHECK_NEAR(pads.state().gyro_y, 0.001f, 0.01);
+	pads.set_streaming(false);
+}
+
+TEST(gamepad_effects_end_with_the_stream)
+{
+	VirtualPad pad(true), plain;
+	if(!pad.ok || !plain.ok)
+	{
+		std::printf("    skipped: no virtual controller on this system (%s)\n", SDL_GetError());
+		return;
+	}
+	Gamepads pads;
+	pad.pump(pads);
+	pads.set_streaming(true);
+	pads.set_dualsense_intensity(0xff);
+	pads.set_rumble_scale(0);
+	pads.rumble(200, 180);
+	pads.set_mic_led(false);
+	pads.set_mic_led(true);
+	pads.set_streaming(false);
+	CHECK(!pad.effects.empty());
+	int light = -1, mute = -1;
+	for(const DualSenseEffects &e : pad.effects)
+		if((e.enable_bits2 & 0x03) == 0x03)
+		{
+			light = e.mic_light_mode;
+			mute = e.audio_mute_bits;
+		}
+	CHECK_EQ(light, 0);
+	CHECK_EQ(mute, 0);
+	CHECK_EQ((int)pad.effects.back().rumble_left, 0);
+	CHECK((pad.effects.back().enable_bits2 & 0x40) != 0);
+	CHECK_EQ((int)pad.effects.back().unknown1[4], 0);
+	// The next one starts afresh: its lights don't bring the last vibration back
+	pads.set_streaming(true);
+	pad.effects.clear();
+	pads.set_led(1, 2, 3);
+	for(const DualSenseEffects &e : pad.effects)
+		CHECK_EQ((int)e.rumble_left + e.rumble_right, 0);
+	plain.rumbles = 0;
+	pads.rumble(255, 255);
+	CHECK(plain.rumbles > 0);
+	CHECK(plain.rumble_low > 60000);
+	pads.set_streaming(false);
 }
 
 TEST(gamepad_remapping)

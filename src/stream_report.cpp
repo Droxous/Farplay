@@ -673,7 +673,8 @@ std::string StreamReport::text(size_t max_rows) const
 		out += fmt("Never reached the decoder, by the console's own numbering: %lld (lost, or useless until a fresh picture came after a loss)\n",
 			(long long)s.missing);
 	// The ping is measured once, while connecting
-	out += fmt("Network: ping %.0f ms when connecting, loss %.2f %% on average (worst %.1f %%)\n",
+	out += s.ping_avg <= 0 ? fmt("Network: ping not known, loss %.2f %% on average (worst %.1f %%)\n", s.loss_avg * 100.0, s.loss_worst * 100.0)
+		: fmt("Network: ping %.0f ms when connecting, loss %.2f %% on average (worst %.1f %%)\n",
 		s.ping_avg, s.loss_avg * 100.0, s.loss_worst * 100.0);
 	if(s.router_asked)
 		out += fmt("The router here: answered in %.1f ms typically, 95 %% within %.1f, 99 %% within %.1f, at worst %.1f (%s)\n",

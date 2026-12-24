@@ -21,6 +21,10 @@ extern "C" {
 #include <libavutil/frame.h>
 }
 
+#if !defined(_WIN32)
+#include <openssl/crypto.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +82,14 @@ const Uint64 kCancelForceMs = 6000;
 const Uint64 kSettingsSaveDelayMs = 800;
 // How long a console may take to answer before it counts as not being on this network
 const Uint64 kDiscoveryGraceMs = 3000;
+// Right after the start a paired console gets this long to answer at home, before the way
+// over the internet is taken
+const Uint64 kLookFirstMs = 1500;
+// Trying to get a stream back ends after this long
+const Uint64 kPatienceHomeMs = 45000;
+const Uint64 kPatienceInternetMs = 60000;
+// Each of these wakes the console and looks for a route again
+const int kReachedAtMost = 3;
 // Pictures of a running stream are never further apart than this (30 a second is 33 ms)
 const Uint64 kPictureFlowMs = 50;
 
@@ -276,6 +288,22 @@ bool quit_reason_is_retryable(ChiakiQuitReason reason)
 	}
 }
 
+int next_try_ms(bool psn, int tries, int reached, uint64_t since_start_ms)
+{
+	static const int home[] = {1000, 2000, 4000, 8000};
+	static const int internet[] = {3000, 6000, 12000};
+	const int step = std::max(tries - 1, 0);
+	const int wait = psn ? internet[std::min(step, 2)] : home[std::min(step, 3)];
+	if(psn && reached >= kReachedAtMost)
+		return -1;
+	return since_start_ms + (uint64_t)wait <= (psn ? kPatienceInternetMs : kPatienceHomeMs) ? wait : -1;
+}
+
+uint64_t psn_retry_ms(int failures)
+{
+	return failures <= 1 ? 5000 : failures == 2 ? 15000 : failures == 3 ? 60000 : 5 * 60 * 1000;
+}
+
 std::string describe_quit_reason(ChiakiQuitReason reason, const std::string &detail, bool psn)
 {
 	std::string text;
@@ -366,7 +394,15 @@ bool App::init(int argc, char **argv)
 		else if(arg == "--frames")
 			screenshot_after_frames_ = atoi(next().c_str());
 		else if(arg == "--demo")
+		{
 			demo_mode_ = next();
+			// "home+pad": as it looks with a controller in hand
+			if(demo_mode_.size() > 4 && demo_mode_.compare(demo_mode_.size() - 4, 4, "+pad") == 0)
+			{
+				demo_mode_.resize(demo_mode_.size() - 4);
+				demo_pad_ = true;
+			}
+		}
 		else if(arg == "--scale")
 			scale_override_ = (float)atof(next().c_str());
 		else if(arg == "--size")
@@ -402,6 +438,8 @@ bool App::init(int argc, char **argv)
 	SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
 	// What closing the window means is decided here (see close_requested)
 	SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+	// The display stays on during a stream, and only then
+	SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
 
 	if(!wake_target_.empty())
 	{
@@ -438,6 +476,9 @@ bool App::init(int argc, char **argv)
 		LOGW("No sound: %s", SDL_GetError());
 	if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
 		LOGW("No game controller support: %s", SDL_GetError());
+	// Two more events for every report of a controller, which nothing here listens to
+	SDL_SetEventEnabled(SDL_EVENT_JOYSTICK_UPDATE_COMPLETE, false);
+	SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE, false);
 	if(!SDL_InitSubSystem(SDL_INIT_SENSOR))
 		LOGW("No motion sensor support: %s", SDL_GetError());
 
@@ -474,6 +515,11 @@ bool App::init(int argc, char **argv)
 		auto_connect_from_settings_ = true;
 	}
 
+#if !defined(_WIN32)
+	// A request to PlayStation Network may still be on its way when the app ends. Without this
+	// OpenSSL is cleaned up under its hands, which can crash.
+	OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+#endif
 	ChiakiErrorCode err = chiaki_lib_init();
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
@@ -558,6 +604,7 @@ bool App::init(int argc, char **argv)
 	io.LogFilename = nullptr;
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 	io.ConfigInputTextCursorBlink = false; // would need redraws while nothing happens
+	io.ConfigErrorRecoveryEnableTooltip = !demo_mode_.empty(); // for whoever works on the screens
 	io.ConfigWindowsMoveFromTitleBarOnly = true;
 	ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
 	ImGui_ImplSDLRenderer3_Init(renderer_);
@@ -598,7 +645,7 @@ bool App::init(int argc, char **argv)
 			if(auto_connect_.empty())
 				open_crash_report(true);
 			else
-				toast("Farplay crashed last time. Settings > General > Last crash says more.");
+				toast("Farplay crashed last time. Settings > Help and reports > Last crash says more.");
 		}
 	}
 	if(!headless_)
@@ -615,7 +662,11 @@ void App::shutdown()
 	if(window_)
 		SDL_HideWindow(window_); // the rest can take a moment
 	if(session_ && settings.disconnect_action == DisconnectAction::Sleep && session_->connected())
+	{
 		session_->sleep_console();
+		if(session_->is_psn())
+			SDL_Delay(900); // so that the request can be repeated if it got lost on the way
+	}
 	link_probe_.reset();
 	test_.probe.reset();
 	test_.router_probe.reset();
@@ -628,6 +679,9 @@ void App::shutdown()
 		session_->finish_captures();
 		keep_stream_report();
 	}
+	// Without a network, taking down what follows can take many seconds, in which somebody
+	// may turn the computer off
+	save_settings();
 	session_.reset();
 	session_end_.reset();
 	if(screenshot_thread_.joinable())
@@ -660,10 +714,62 @@ void App::save_settings()
 	std::string now = settings.to_json();
 	if(now == settings_on_disk_)
 		return;
-	if(settings.save(settings_path_))
+	// What another one switched meanwhile has to wait while a stream is running, but it stays in
+	// the file: settings_on_disk_ is only what this one put there, so the next save after the
+	// stream finds the difference and takes it over.
+	Settings before, theirs;
+	const bool later = (session_ || flow_.phase != ConnectPhase::Idle) && !settings_on_disk_.empty()
+		&& before.from_json(settings_on_disk_) && theirs.load(settings_path_);
+	take_over_outside_changes();
+	now = settings.to_json();
+	Settings file = settings;
+	if(later)
+		file.take_over(before, theirs);
+	if(file.save(settings_path_))
 		settings_on_disk_ = std::move(now);
 	else
 		LOGE("Saving the settings to %s failed", settings_path_.c_str());
+}
+
+void App::take_over_outside_changes()
+{
+	Settings theirs;
+	if(settings_on_disk_.empty() || !theirs.load(settings_path_))
+		return;
+	Settings before;
+	if(theirs.to_json() == settings_on_disk_ || !before.from_json(settings_on_disk_))
+		return;
+	const std::string account = settings.account();
+	// The switches of a running stream stay as they are
+	if(!settings.take_over(before, theirs, !session_ && flow_.phase == ConnectPhase::Idle))
+		return;
+	LOGI("Another Farplay changed the settings; its changes are kept");
+	consoles_dirty_ = true;
+	update_discovery_hosts();
+	if(!session_)
+	{
+		const bool dirty = settings_dirty_;
+		apply_settings();
+		settings_dirty_ = dirty; // it is being saved right now
+		ui_size_changed_ = true;
+	}
+	if(settings.account() == account)
+		return;
+	psn_devices_.clear();
+	psn_next_check_ms_ = 0;
+	for(const auto &waiter : psn_account_changed())
+		waiter(false);
+	if(!psn_login_.busy)
+		return;
+	// Signing in here was under way; the answer to that no longer counts
+	psn_login_.busy = false;
+	if(!settings.psn_signed_in())
+		psn_login_.error = "The sign-in was changed in another Farplay window. Open the sign-in page once more.";
+	else if(dialog_ == Dialog::PsnLogin)
+	{
+		after_psn_login_ = nullptr;
+		close_dialog();
+	}
 }
 
 void App::mark_settings_dirty()
@@ -683,6 +789,14 @@ void App::apply_ui_scale()
 		float density = SDL_GetWindowPixelDensity(window_);
 		if(display > 0 && density > 0)
 			scale = display / density;
+	}
+	if(settings.ui_size > 100 && !is_mobile_platform() && window_)
+	{
+		// Larger on request, but never so large that things no longer fit into the window
+		int w = 0, h = 0;
+		SDL_GetWindowSize(window_, &w, &h);
+		const float room = std::min((float)w / 640.0f, (float)h / 360.0f);
+		scale = std::max(scale, std::min(scale * (float)settings.ui_size / 100.0f, room));
 	}
 	scale = std::clamp(scale, 0.75f, 4.0f);
 	if(scale == applied_scale_)
@@ -773,7 +887,22 @@ void App::refresh_consoles()
 {
 	consoles_dirty_ = false;
 	std::vector<DiscoveredHost> hosts = !demo_mode_.empty() ? demo_hosts_ : discovery_->hosts();
-	consoles_ = merge_consoles(hosts, settings, psn_devices_);
+	std::vector<psn::Device> devices = psn_devices_;
+	if(!psn_listed_ && demo_mode_.empty() && settings.psn_signed_in() && !settings.psn_refresh_token.empty())
+	{
+		// The account hasn't said yet which consoles it has, which without a network it can't.
+		// The ones that are paired were reachable that way before.
+		for(const auto &r : settings.registered_hosts)
+			if(r.is_ps5() && !r.duid.empty() && std::none_of(devices.begin(), devices.end(), [&](const psn::Device &d) { return d.duid == r.duid; }))
+			{
+				psn::Device d;
+				d.name = r.nickname;
+				d.duid = r.duid;
+				d.remoteplay_enabled = true;
+				devices.push_back(d);
+			}
+	}
+	consoles_ = merge_consoles(hosts, settings, devices);
 
 	bool changed = false;
 	for(const auto &c : consoles_)
@@ -1017,8 +1146,9 @@ void App::show_message(const std::string &title, const std::string &text)
 	open_dialog(Dialog::Message);
 }
 
-void App::show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok)
+void App::show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok, bool danger)
 {
+	confirm_danger_ = danger;
 	message_title_ = title;
 	message_text_ = text;
 	confirm_ok_label_ = ok_label;
@@ -1041,6 +1171,9 @@ void App::close_dialog()
 
 void App::go_home()
 {
+	try_harder_ = false;
+	connecting_focus_ = 0;
+	home_focus_pending_ = true;
 	screen_ = Screen::Home;
 	request_redraw();
 }
@@ -1057,10 +1190,12 @@ void App::wake_console(const ConsoleEntry &console)
 	Discovery::wakeup(console.address, reg->regist_key.data(), reg->is_ps5());
 }
 
-void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only)
+void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controller_only, bool patient)
 {
 	if(session_ || flow_.phase != ConnectPhase::Idle)
 		return;
+	auto_connect_.clear(); // the player was faster
+	failure_ = ConnectFailure();
 	if(session_ending())
 	{
 		// The console and PlayStation Network still have the last stream open: this one
@@ -1069,6 +1204,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		pending_connect_.console = console;
 		pending_connect_.psn = force_psn;
 		pending_connect_.controller_only = controller_only;
+		pending_connect_.patient = patient;
 		flow_ = ConnectFlow();
 		flow_.console = console;
 		flow_.status = "Ending the last stream...";
@@ -1085,6 +1221,21 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		&& SDL_GetTicks() - discovery_started_ms_ > kDiscoveryGraceMs)
 		can_local = false;
 
+	if(!can_local && !force_psn && reg && console.psn && SDL_GetTicks() - discovery_started_ms_ < kLookFirstMs && discovery_ && discovery_->active())
+	{
+		// It may well be in the next room and just hasn't had the time to answer
+		flow_ = ConnectFlow();
+		flow_.console = console;
+		flow_.controller_only = controller_only;
+		flow_.patient = patient;
+		flow_.phase = ConnectPhase::Looking;
+		flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
+		flow_.status = "Looking for " + console.name + " on this network...";
+		flow_cancelled_ = false;
+		screen_ = Screen::Connecting;
+		request_redraw();
+		return;
+	}
 	if(can_local && !reg)
 	{
 		begin_pairing(console);
@@ -1092,18 +1243,9 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 	}
 	if(!can_local)
 	{
-		if(!console.psn || console.duid.empty())
+		if(!console.psn || console.duid.empty() || !psn_ready)
 		{
-			show_message(console.name + " wasn't found",
-				"The console isn't answering on this network. Check that it is on or in rest mode and connected to the same network.\n\n"
-				"To play away from home, sign in to PlayStation Network. If the console is on another network segment or behind a VPN, add its address with the + button.");
-			return;
-		}
-		if(!psn_ready)
-		{
-			after_psn_login_ = nullptr;
-			show_confirm("Sign in to PlayStation Network", "Playing over the internet goes through your PlayStation Network account. Sign in to continue.",
-				"Sign in", [this] { psn_begin_sign_in(); });
+			explain_unreachable(console, controller_only);
 			return;
 		}
 		if(!console.ps5 && !reg)
@@ -1113,11 +1255,12 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		}
 	}
 
-	auto_connect_.clear(); // the player was faster
 	flow_ = ConnectFlow();
 	flow_.console = console;
 	flow_.psn = !can_local;
+	flow_.psn_forced = force_psn;
 	flow_.controller_only = controller_only;
+	flow_.patient = patient;
 	flow_.started_ms = flow_.phase_started_ms = SDL_GetTicks();
 	flow_cancelled_ = false;
 	session_connected_once_ = false;
@@ -1125,27 +1268,7 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 	request_redraw();
 
 	if(flow_.psn)
-	{
-		flow_.phase = ConnectPhase::RefreshingToken;
-		flow_.status = "Signing in to PlayStation Network...";
-		psn_with_token([this, generation = ++flow_generation_](bool ok) {
-			// An answer for an attempt that was given up in the meantime is not for the current one
-			if(generation != flow_generation_ || flow_.phase != ConnectPhase::RefreshingToken)
-				return;
-			if(flow_cancelled_)
-			{
-				flow_ = ConnectFlow();
-				go_home();
-				return;
-			}
-			if(!ok)
-			{
-				fail_connect("Your PlayStation Network sign-in couldn't be renewed. Check your internet connection, or sign in again in the settings.");
-				return;
-			}
-			begin_psn_session();
-		});
-	}
+		begin_psn_connection();
 	else if(console.standby())
 	{
 		if(!settings.wake_on_connect)
@@ -1153,15 +1276,16 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 			flow_ = ConnectFlow();
 			screen_ = Screen::Home;
 			ConsoleEntry copy = console;
-			show_confirm(console.name + " is in rest mode", "Wake the console up and connect?", "Wake up", [this, copy, controller_only] {
+			show_confirm(console.name + " is in rest mode", "Wake the console up and connect?", "Wake up", [this, copy, controller_only, patient] {
 				bool saved = settings.wake_on_connect;
 				settings.wake_on_connect = true;
-				connect_to(copy, false, controller_only);
+				connect_to(copy, false, controller_only, patient);
 				settings.wake_on_connect = saved;
 			});
 			return;
 		}
 		flow_.phase = ConnectPhase::WaitingAfterWake;
+		flow_.woken = true;
 		flow_.status = "Waking up " + console.name + "...";
 		flow_.last_wake_ms = SDL_GetTicks();
 		wake_console(console);
@@ -1170,13 +1294,170 @@ void App::connect_to(const ConsoleEntry &console, bool force_psn, bool controlle
 		begin_local_session();
 }
 
+void App::explain_unreachable(const ConsoleEntry &console, bool controller_only)
+{
+	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
+	const bool signed_in = settings.psn_signed_in() && !settings.psn_refresh_token.empty();
+	const std::string here = console.name + " isn't answering on this network. If you are at home, check that it is on or in rest mode and "
+		"connected to the same network.";
+	const std::string address = "If the console is on another network segment or behind a VPN, add its address with the + button.";
+	if(!signed_in && (console.psn || !console.duid.empty() || (reg && console.ps5)))
+	{
+		show_confirm(console.name + " wasn't found here", here + "\n\nAway from home it is reached through your PlayStation Network account. "
+			+ (settings.psn_signed_in() ? "Your sign-in has expired: sign in again to continue." : "Sign in to continue."),
+			"Sign in", [this, key = console.key(), known = !console.duid.empty(), controller_only] {
+				// With a console the account has listed before, it goes straight on
+				after_psn_login_ = nullptr;
+				if(known)
+					after_psn_login_ = [this, key, controller_only] {
+						refresh_consoles();
+						if(const ConsoleEntry *found = find_console(key))
+							connect_to(ConsoleEntry(*found), false, controller_only);
+					};
+				auto next = after_psn_login_;
+				psn_begin_sign_in();
+				after_psn_login_ = next;
+			});
+		return;
+	}
+	if(!console.ps5)
+		show_message(console.name + " wasn't found", here + " A PS4 can only be played on its own network.\n\n" + address);
+	else if(signed_in)
+		show_message(console.name + " wasn't found", here + "\n\nIt isn't among the consoles your account can reach over the internet either. "
+			"Pair with it on your home network once, and check that Remote Play is enabled on it.\n\n" + address);
+	else
+		show_message(console.name + " wasn't found", here + "\n\nTo play away from home, sign in to PlayStation Network. " + address);
+}
+
+void App::begin_psn_connection()
+{
+	flow_.phase = ConnectPhase::RefreshingToken;
+	flow_.phase_started_ms = SDL_GetTicks();
+	flow_.status = "Signing in to PlayStation Network...";
+	psn_with_token([this, generation = ++flow_generation_](bool ok) {
+		// An answer for an attempt that was given up in the meantime is not for the current one
+		if(generation != flow_generation_ || flow_.phase != ConnectPhase::RefreshingToken)
+			return;
+		if(flow_cancelled_)
+		{
+			flow_ = ConnectFlow();
+			go_home();
+			return;
+		}
+		if(ok)
+			begin_psn_session();
+		else if(settings.psn_refresh_token.empty())
+			fail_connect("Your PlayStation Network sign-in has expired. Sign in again to play away from home.", ConnectHelp::SignIn);
+		else if(!flow_.patient || !try_again_later(false))
+			fail_connect("Your PlayStation Network sign-in couldn't be renewed. Check your internet connection.");
+	});
+}
+
+bool App::try_again_later(bool reached_console)
+{
+	const Uint64 now = SDL_GetTicks();
+	flow_.tries++;
+	flow_.reached += reached_console ? 1 : 0;
+	const int wait = next_try_ms(flow_.psn, flow_.tries, flow_.reached, now - flow_.started_ms);
+	if(wait < 0)
+		return false;
+	LOGI("Trying again in %d ms", wait);
+	if(session_)
+		pending_session_delete_ = true;
+	flow_.phase = ConnectPhase::Retrying;
+	flow_.phase_started_ms = now;
+	flow_.retry_wait_ms = (Uint64)wait;
+	flow_.status = "Trying again...";
+	request_redraw();
+	return true;
+}
+
+std::vector<App::ConnectStep> App::connect_steps() const
+{
+	if(flow_.psn)
+		return {ConnectStep::Account, ConnectStep::Console, ConnectStep::Path, ConnectStep::Stream};
+	if(flow_.woken)
+		return {ConnectStep::Wake, ConnectStep::Stream};
+	return {ConnectStep::Look, ConnectStep::Stream};
+}
+
+App::ConnectStep App::connect_step() const
+{
+	switch(flow_.phase)
+	{
+		case ConnectPhase::Looking:
+			return ConnectStep::Look;
+		case ConnectPhase::WaitingAfterWake:
+		case ConnectPhase::Waking:
+			return ConnectStep::Wake;
+		case ConnectPhase::RefreshingToken:
+			return ConnectStep::Account;
+		case ConnectPhase::Starting:
+			if(session_ && flow_.psn)
+				switch(session_->stage())
+				{
+					case StreamSession::Stage::Account: return ConnectStep::Account;
+					case StreamSession::Stage::Console: return ConnectStep::Console;
+					case StreamSession::Stage::Path: return ConnectStep::Path;
+					case StreamSession::Stage::Stream: return ConnectStep::Stream;
+				}
+			return ConnectStep::Stream;
+		default:
+			// Between two tries it stays where the last one got to
+			return flow_.step != ConnectStep::Count ? flow_.step : flow_.psn ? ConnectStep::Account : ConnectStep::Look;
+	}
+}
+
+void App::note_connect_step()
+{
+	const ConnectStep step = connect_step();
+	if(step == flow_.step)
+		return;
+	const Uint64 now = SDL_GetTicks();
+	if(flow_.step != ConnectStep::Count)
+		flow_.step_took_ms[(int)flow_.step] = now - flow_.step_began_ms[(int)flow_.step];
+	flow_.step = step;
+	flow_.step_began_ms[(int)step] = now;
+	request_redraw();
+}
+
+void App::show_connect_failure(const std::string &title, const std::string &text, ConnectHelp help)
+{
+	failure_ = ConnectFailure();
+	failure_.active = true;
+	failure_.title = title;
+	failure_.text = text;
+	failure_.help = help;
+	screen_ = Screen::Connecting;
+	request_redraw();
+}
+
+void App::dismiss_connect_failure()
+{
+	failure_ = ConnectFailure();
+	go_home();
+}
+
+void App::retry_after_failure(bool harder)
+{
+	try_harder_ = try_harder_ || harder;
+	const ConsoleEntry console = flow_.console;
+	const bool psn = flow_.psn, controller_only = flow_.controller_only;
+	failure_ = ConnectFailure();
+	// Whatever connect_to decides, a dialog perhaps, it starts from here
+	screen_ = Screen::Home;
+	ConsoleEntry *current = find_console(console.key());
+	connect_to(current && (psn || !current->address.empty()) ? ConsoleEntry(*current) : console, psn, controller_only);
+	request_redraw();
+}
+
 void App::begin_local_session()
 {
 	const ConsoleEntry &console = flow_.console;
 	const RegisteredHost *reg = console.has_mac ? settings.find_registered(console.mac.data()) : nullptr;
 	if(!reg)
 	{
-		fail_connect("This console isn't paired with this device any more.");
+		fail_connect("This console isn't paired with this device any more.", ConnectHelp::PairAgain);
 		return;
 	}
 	StreamSession::Params params;
@@ -1215,7 +1496,7 @@ void App::begin_psn_session()
 		params.auto_regist = true;
 	flow_.linking = params.auto_regist;
 	flow_.linked = false;
-	params.port_guessing = settings.port_guessing;
+	params.port_guessing = settings.port_guessing || try_harder_;
 	stream_is_local_ = false;
 	params.local = false;
 	params.video = stream_video(false);
@@ -1237,11 +1518,20 @@ void App::start_session(const StreamSession::Params &params)
 	cbs.connected = [this] {
 		session_connected_once_ = true;
 		flow_.phase = ConnectPhase::Idle;
+		flow_.patient = false;
+		stood_still_ = false;
 		screen_ = Screen::Stream;
 		stream_menu_open_ = false;
 		stream_hint_until_ms_ = SDL_GetTicks() + 5000;
 		last_mouse_activity_ms_ = SDL_GetTicks();
 		stream_connected_ms_ = SDL_GetTicks();
+		// The one that is offered first from now on
+		if(flow_.console.has_mac)
+		{
+			settings.last_console = hex_encode(flow_.console.mac.data(), flow_.console.mac.size());
+			mark_settings_dirty();
+		}
+		main_key_.clear();
 		health_checked_ms_ = 0;
 		health_frames_lost_ = 0;
 		unstable_until_ms_ = 0;
@@ -1368,18 +1658,23 @@ void App::start_session(const StreamSession::Params &params)
 	};
 
 	std::string error;
+	const Uint64 asked_ms = SDL_GetTicks();
 	if(!session_->start(params, std::move(cbs), error))
 	{
 		session_.reset();
+		// Looking up a name that no server answers for holds up the window: once is enough
+		if(flow_.patient && SDL_GetTicks() - asked_ms < 1000 && try_again_later(false))
+			return;
 		fail_connect(error.empty() ? "The session couldn't be started." : error);
 	}
 }
 
-void App::fail_connect(const std::string &text)
+void App::fail_connect(const std::string &text, ConnectHelp help)
 {
 	continue_recording_ = false;
+	const bool patient = flow_.patient && stream_connected_ms_;
 	end_session();
-	show_message("Couldn't connect", text);
+	show_connect_failure(patient ? "The stream couldn't be brought back" : "Couldn't connect", text, help);
 }
 
 void App::end_session()
@@ -1422,6 +1717,12 @@ void App::end_session()
 	quality_offer_until_ms_ = 0;
 	SDL_ShowCursor();
 	start_discovery();
+#if !defined(SDL_PLATFORM_IOS)
+	// The stream came over the internet, so this is somebody else's network: no need to ask
+	// every one of its addresses whether it is the console. (An iPhone has no other way.)
+	if(flow_.psn && session_connected_once_)
+		auto_scanned_ = true;
+#endif
 	consoles_dirty_ = true;
 	request_redraw();
 }
@@ -1448,7 +1749,7 @@ void App::keep_stream_report()
 	}
 	remember_stream(report, summary);
 	if(summary.trouble)
-		toast("This stream had hiccups. Settings > General > Last stream says where.");
+		toast("This stream had hiccups. Settings > Help and reports > Last stream says where.");
 }
 
 void App::open_stream_report()
@@ -1501,6 +1802,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	bool was_connected = session_connected_once_;
 	bool psn = flow_.psn;
 	bool controller_only = flow_.controller_only;
+	const StreamSession::Stage stage = session_ ? session_->stage() : StreamSession::Stage::Stream;
 	if(was_connected && !controller_only)
 		settle_auto_quality();
 	// The session logs the reason itself; this adds which attempt it was
@@ -1516,6 +1818,7 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 			pending_session_delete_ = true;
 			flow_.phase = ConnectPhase::Retrying;
 			flow_.phase_started_ms = now;
+			flow_.retry_wait_ms = kRetryDelayMs;
 			flow_.started_ms = now;
 			flow_.attempts = 0;
 			flow_.status = "Starting the stream...";
@@ -1524,19 +1827,25 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		}
 		if(!error)
 		{
-			end_session();
-			show_message("Couldn't connect", describe_quit_reason(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED, std::string(), true));
+			fail_connect(describe_quit_reason(CHIAKI_QUIT_REASON_PSN_REGIST_FAILED, std::string(), true));
 			return;
 		}
 	}
-	// Connections through PSN are not retried blindly: each attempt wakes the console and
-	// negotiates a route again, and a failure there rarely goes away by itself
-	if(error && !was_connected && !flow_cancelled_ && !psn && quit_reason_is_retryable(reason)
+	// A stream that ran a moment ago is wanted back, and the network may need some time for
+	// that. The console may also not have noticed yet that the last one is over.
+	if(error && !was_connected && !flow_cancelled_ && flow_.patient
+		&& (quit_reason_is_retryable(reason) || reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE || (psn && reason == CHIAKI_QUIT_REASON_NONE))
+		&& try_again_later(stage != StreamSession::Stage::Account))
+		return;
+	// Other connections through PSN are not retried blindly: each attempt wakes the console
+	// and negotiates a route again, and a failure there rarely goes away by itself
+	if(error && !flow_.patient && !was_connected && !flow_cancelled_ && !psn && quit_reason_is_retryable(reason)
 		&& flow_.attempts < kMaxAttempts && now - flow_.started_ms < kRetryWindowMs)
 	{
 		pending_session_delete_ = true;
 		flow_.phase = ConnectPhase::Retrying;
 		flow_.phase_started_ms = now;
+		flow_.retry_wait_ms = kRetryDelayMs;
 		flow_.status = "Trying again...";
 		request_redraw();
 		return;
@@ -1544,6 +1853,10 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 
 	ConsoleEntry console = flow_.console;
 	bool cancelled = flow_cancelled_;
+	// The core has one name for a console that wasn't there and for one that said no
+	const bool unreached = !psn && !was_connected && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN && session_ && !session_->reached_console();
+	const bool patient = flow_.patient && stream_connected_ms_;
+	const Screen seen = screen_;
 	end_session();
 	if(quit_after_stream_)
 	{
@@ -1553,7 +1866,10 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	if(pending_connect_.active)
 	{
 		// Ended on purpose to start again (another resolution): no detour over the home screen
+		flow_ = ConnectFlow();
 		flow_.console = console;
+		flow_.psn = psn;
+		flow_.controller_only = controller_only;
 		flow_.status = "Starting the stream again...";
 		screen_ = Screen::Connecting;
 		return;
@@ -1561,9 +1877,14 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 	if(!error || cancelled)
 	{
 		continue_recording_ = false;
+		try_harder_ = false;
+		if(screen_ == Screen::Home)
+			go_home();
 		return;
 	}
-	std::string text = describe_quit_reason(reason, message, psn);
+	std::string text = describe_quit_reason(unreached ? CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED : reason, unreached ? std::string() : message, psn);
+	if(unreached && !flow_.woken)
+		flow_.step = ConnectStep::Look;
 	// A stream that was running and then broke off (Wi-Fi hiccup, the device slept for a
 	// moment): get it back without asking, but not over and over
 	bool dropout = reason == CHIAKI_QUIT_REASON_CTRL_UNKNOWN || reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
@@ -1577,20 +1898,35 @@ void App::on_session_quit(ChiakiQuitReason reason, const std::string &message, b
 		pending_connect_.console = console;
 		pending_connect_.psn = psn;
 		pending_connect_.controller_only = controller_only;
+		pending_connect_.patient = true;
+		flow_ = ConnectFlow();
 		flow_.console = console;
+		flow_.psn = psn;
+		flow_.controller_only = controller_only;
 		flow_.status = "Reconnecting...";
 		screen_ = Screen::Connecting;
 		toast("The connection was lost. Reconnecting...");
 		return;
 	}
 	continue_recording_ = false;
-	if(was_connected)
-		show_confirm("Connection lost", text, "Reconnect", [this, console, psn, controller_only] {
-			ConsoleEntry *current = find_console(console.key());
-			connect_to(current && (psn || !current->address.empty()) ? *current : console, psn, controller_only);
-		});
+	// What went wrong on the way through PlayStation Network is said in full already
+	if(psn && !message.empty() && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN && !was_connected)
+		text = message;
+	ConnectHelp help = ConnectHelp::None;
+	if(psn && !was_connected && !settings.port_guessing && !try_harder_
+		&& (reason == CHIAKI_QUIT_REASON_NONE || (stage == StreamSession::Stage::Path && quit_reason_is_retryable(reason))))
+		help = ConnectHelp::TryHarder;
+	else if(!psn && !was_connected && !unreached && (reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN || reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH))
+		help = ConnectHelp::PairAgain;
+	const char *title = was_connected ? "Connection lost" : patient ? "The stream couldn't be brought back" : "Couldn't connect";
+	if(seen == Screen::Stream || seen == Screen::Connecting)
+		show_connect_failure(title, text, help);
 	else
-		show_message("Couldn't connect", text);
+		// Not in the middle of changing a setting
+		show_confirm(title, text, "Reconnect", [this, console, psn, controller_only] {
+			ConsoleEntry *current = find_console(console.key());
+			connect_to(current && (psn || !current->address.empty()) ? ConsoleEntry(*current) : console, psn, controller_only);
+		});
 }
 
 void App::cancel_connect()
@@ -1619,6 +1955,7 @@ void App::cancel_connect()
 		return;
 	}
 	end_session();
+	go_home();
 }
 
 void App::request_disconnect()
@@ -1628,9 +1965,8 @@ void App::request_disconnect()
 	switch(settings.disconnect_action)
 	{
 		case DisconnectAction::Sleep:
-			session_->sleep_console();
 			flow_cancelled_ = true;
-			session_->stop();
+			session_->sleep_and_stop();
 			break;
 		case DisconnectAction::StayOn:
 			flow_cancelled_ = true;
@@ -1652,10 +1988,25 @@ void App::update_connect_flow()
 	{
 		flow_ = ConnectFlow();
 		end_session();
+		go_home();
 		return;
 	}
+	note_connect_step();
 	switch(flow_.phase)
 	{
+		case ConnectPhase::Looking:
+		{
+			const ConsoleEntry *current = find_console(flow_.console.key());
+			const bool found = current && current->discovered;
+			if(!found && now - discovery_started_ms_ < kLookFirstMs)
+				break;
+			const ConsoleEntry console = current ? *current : flow_.console;
+			const bool controller_only = flow_.controller_only, patient = flow_.patient;
+			flow_.phase = ConnectPhase::Idle;
+			screen_ = Screen::Home; // connect_to may have something to ask
+			connect_to(console, false, controller_only, patient);
+			break;
+		}
 		case ConnectPhase::WaitingAfterWake:
 		{
 			ConsoleEntry *current = find_console(flow_.console.key());
@@ -1686,13 +2037,23 @@ void App::update_connect_flow()
 			break;
 		}
 		case ConnectPhase::Retrying:
-			if(!session_ && !session_ending() && now - flow_.phase_started_ms >= kRetryDelayMs)
+			if(!session_ && !session_ending() && now - flow_.phase_started_ms >= flow_.retry_wait_ms)
 			{
-				if(ConsoleEntry *current = find_console(flow_.console.key()))
-					if(!current->address.empty())
-						flow_.console.address = current->address;
+				const ConsoleEntry *current = find_console(flow_.console.key());
+				if(flow_.psn && !flow_.psn_forced && current && current->discovered && current->registered)
+				{
+					// It is in the same house after all: the network was only slower than this app
+					const ConsoleEntry console = *current;
+					const bool controller_only = flow_.controller_only, patient = flow_.patient;
+					flow_.phase = ConnectPhase::Idle;
+					screen_ = Screen::Home;
+					connect_to(console, false, controller_only, patient);
+					break;
+				}
+				if(current && !current->address.empty())
+					flow_.console.address = current->address;
 				if(flow_.psn)
-					begin_psn_session();
+					begin_psn_connection();
 				else
 					begin_local_session();
 			}
@@ -1777,6 +2138,10 @@ std::vector<std::function<void(bool ok)>> App::psn_account_changed()
 {
 	psn_generation_++;
 	psn_devices_loading_ = false;
+	psn_listed_ = false;
+	psn_failed_checks_ = 0;
+	psn_renewed_after_refusal_ = false;
+	psn_devices_error_.clear();
 	std::vector<std::function<void(bool ok)>> waiters;
 	waiters.swap(psn_token_waiters_);
 	return waiters;
@@ -1795,6 +2160,8 @@ void App::psn_sign_out()
 	psn_devices_error_.clear();
 	consoles_dirty_ = true;
 	save_settings();
+	if(settings_on_disk_ == settings.to_json() && demo_mode_.empty())
+		Settings::forget_copies(settings_path_);
 	toast("Signed out");
 	for(const auto &waiter : waiters)
 		waiter(false);
@@ -1858,10 +2225,13 @@ void App::psn_refresh_devices()
 	if(psn_devices_loading_ || !settings.psn_signed_in() || settings.psn_refresh_token.empty())
 		return;
 	psn_devices_loading_ = true;
+	psn_next_check_ms_ = SDL_GetTicks() + 5 * 60 * 1000;
 	psn_with_token([this](bool ok) {
 		if(!ok)
 		{
 			psn_devices_loading_ = false;
+			if(!settings.psn_refresh_token.empty())
+				psn_check_failed("The sign-in couldn't be renewed");
 			request_redraw();
 			return;
 		}
@@ -1871,26 +2241,44 @@ void App::psn_refresh_devices()
 		std::thread([this, alive, token, generation] {
 			std::vector<psn::Device> devices;
 			std::string error;
-			bool ok = psn::list_devices(token, devices, error);
-			post_to_main([this, alive, ok, devices, error, generation] {
+			bool refused = false;
+			bool ok = psn::list_devices(token, devices, error, refused);
+			post_to_main([this, alive, ok, devices, error, refused, generation] {
 				if(alive.expired() || generation != psn_generation_)
 					return;
 				psn_devices_loading_ = false;
-				psn_devices_loaded_ms_ = SDL_GetTicks();
 				if(ok)
 				{
 					psn_devices_ = devices;
+					psn_listed_ = true;
 					psn_devices_error_.clear();
+					psn_failed_checks_ = 0;
+					psn_renewed_after_refusal_ = false;
+				}
+				else if(refused && !psn_renewed_after_refusal_)
+				{
+					// The sign-in may have ended before its time. A fresh one is only a question away.
+					LOGW("PlayStation Network refused to list the consoles: renewing the sign-in");
+					psn_renewed_after_refusal_ = true;
+					settings.psn_token_expiry = 0;
+					psn_refresh_devices();
 				}
 				else
-				{
-					psn_devices_error_ = error;
-					LOGW("Getting the consoles of the account failed: %s", error.c_str());
-				}
+					psn_check_failed(error);
 				consoles_dirty_ = true;
 			});
 		}).detach();
 	});
+}
+
+void App::psn_check_failed(const std::string &error)
+{
+	psn_devices_error_ = error;
+	psn_failed_checks_++;
+	// Soon again at first: the network may only just be coming up
+	const uint64_t wait = psn_retry_ms(psn_failed_checks_);
+	psn_next_check_ms_ = SDL_GetTicks() + wait;
+	LOGW("Getting the consoles of the account failed: %s. Next try in %d s", error.c_str(), (int)(wait / 1000));
 }
 
 // ---------------------------------------------------------------------------
@@ -1998,6 +2386,20 @@ void App::start_pairing()
 // ---------------------------------------------------------------------------
 // Events and the main loop
 // ---------------------------------------------------------------------------
+
+bool App::axis_matters(const SDL_GamepadAxisEvent &axis)
+{
+	// A stick that rests between two positions reports a change many times a second. The
+	// interface only looks at a stick once it is a good way out, and the settings show a
+	// trigger as pressed from an eighth on.
+	const bool trigger = axis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+	const int limit = trigger ? 3500 : 8000;
+	const uint32_t bit = 1u << (axis.axis & 31);
+	uint32_t &moved = pad_axes_moved_[axis.which];
+	const bool before = (moved & bit) != 0, now = axis.value > limit || axis.value < -limit;
+	moved = now ? moved | bit : moved & ~bit;
+	return before || now;
+}
 
 void App::handle_event(const SDL_Event &event)
 {
@@ -2112,6 +2514,15 @@ void App::handle_event(const SDL_Event &event)
 			break;
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 			ui::g_prefer_onscreen_keys = true;
+			{
+				SDL_Gamepad *pad = SDL_GetGamepadFromID(event.gbutton.which);
+				const SDL_GamepadButton at[3] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_NORTH};
+				for(int i = 0; i < 3; i++)
+				{
+					const SDL_GamepadButtonLabel l = pad ? SDL_GetGamepadButtonLabel(pad, at[i]) : SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+					ui::g_pad_letters[i] = l == SDL_GAMEPAD_BUTTON_LABEL_A ? "A" : l == SDL_GAMEPAD_BUTTON_LABEL_B ? "B" : l == SDL_GAMEPAD_BUTTON_LABEL_X ? "X" : l == SDL_GAMEPAD_BUTTON_LABEL_Y ? "Y" : nullptr;
+				}
+			}
 			pad_navigation_ = true;
 			key_navigation_ = false;
 			break;
@@ -2222,7 +2633,7 @@ void App::handle_event(const SDL_Event &event)
 				{
 					// The dialog sees to it, or it only closes an open list. That one doesn't
 					// know the back button of a phone.
-					if(dialog_ == Dialog::None && sc == SDL_SCANCODE_AC_BACK)
+					if((dialog_ == Dialog::None || ui::list_open()) && sc == SDL_SCANCODE_AC_BACK)
 					{
 						ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
 						ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
@@ -2231,15 +2642,15 @@ void App::handle_event(const SDL_Event &event)
 				else if(screen_ == Screen::Stream && stream_menu_open_)
 					stream_menu_open_ = false;
 				else if(screen_ == Screen::Settings && !ImGui::GetIO().WantTextInput)
-				{
-					if(settings_dirty_)
-						save_settings();
-					screen_ = settings_return_;
-				}
+					leave_settings();
 				else if(screen_ == Screen::TouchEditor)
 					close_touch_editor();
+				else if(screen_ == Screen::Connecting && failure_.active)
+					dismiss_connect_failure();
 				else if(screen_ == Screen::Connecting)
 					cancel_connect();
+				else if(screen_ == Screen::History)
+					close_history();
 #if defined(SDL_PLATFORM_ANDROID)
 				else if(screen_ == Screen::Home && sc == SDL_SCANCODE_AC_BACK)
 					SDL_SendAndroidBackButton(); // nothing left to go back to: let the system leave the app
@@ -2252,6 +2663,14 @@ void App::handle_event(const SDL_Event &event)
 			wants_redraw = false;
 		if(event.type == SDL_EVENT_SENSOR_UPDATE)
 			wants_redraw = false;
+		// The same again, as the plain joystick that every controller also is
+		if(event.type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event.type <= SDL_EVENT_JOYSTICK_UPDATE_COMPLETE
+			&& event.type != SDL_EVENT_JOYSTICK_ADDED && event.type != SDL_EVENT_JOYSTICK_REMOVED)
+			wants_redraw = false;
+		if(event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !axis_matters(event.gaxis))
+			wants_redraw = false;
+		if(event.type == SDL_EVENT_GAMEPAD_REMOVED)
+			pad_axes_moved_.erase(event.gdevice.which);
 	}
 	if(wants_redraw)
 		request_redraw();
@@ -2282,7 +2701,7 @@ bool App::iterate()
 		show_confirm("The stream has ended", "Apps in the background can't keep a stream open, so it was ended when Farplay was left.", "Reconnect",
 			[this, console = resume_console_, psn = resume_psn_, controller_only = resume_controller_only_] {
 				ConsoleEntry *current = find_console(console.key());
-				connect_to(current && !current->address.empty() ? *current : console, psn, controller_only);
+				connect_to(current && !current->address.empty() ? ConsoleEntry(*current) : console, psn, controller_only, true);
 			});
 	}
 	if(pending_connect_.active && !session_ && !session_ending() && flow_.phase == ConnectPhase::Idle)
@@ -2293,7 +2712,7 @@ bool App::iterate()
 		screen_ = Screen::Home;
 		ConsoleEntry *current = find_console(pending.console.key());
 		// The search for consoles rests during a stream, so the list may have lost the address
-		connect_to(current && (pending.psn || !current->address.empty()) ? *current : pending.console, pending.psn, pending.controller_only);
+		connect_to(current && (pending.psn || !current->address.empty()) ? ConsoleEntry(*current) : pending.console, pending.psn, pending.controller_only, pending.patient);
 		if(flow_.phase == ConnectPhase::Idle)
 			continue_recording_ = false;
 		request_redraw();
@@ -2302,7 +2721,7 @@ bool App::iterate()
 		live_step_ = 0; // the next stream gets another chance
 	maybe_check_for_update(SDL_GetTicks());
 	// Everything but the game itself needs the room of the normal window
-	if(mini_ && (stream_menu_open_ || dialog_ != Dialog::None
+	if(mini_ && (stream_menu_open_ || dialog_ != Dialog::None || failure_.active
 		|| !(screen_ == Screen::Stream || screen_ == Screen::Connecting || pending_connect_.active)))
 		set_mini(false);
 	update_connect_flow();
@@ -2377,11 +2796,13 @@ bool App::iterate()
 			}
 		}
 		Uint64 waited = now - discovery_started_ms_;
-		if(match && (match->discovered || waited > 4000))
+		const bool way = match && (!match->address.empty() || (match->psn && settings.psn_signed_in() && !settings.psn_refresh_token.empty()));
+		if(match && (match->discovered || waited > (way ? 4000 : kPatienceHomeMs)))
 		{
+			// The network may still be coming up after the start of the computer
 			ConsoleEntry target = *match;
 			auto_connect_.clear();
-			connect_to(target, false);
+			connect_to(target, false, false, true);
 		}
 		else if(!match && waited > 10000)
 		{
@@ -2409,11 +2830,8 @@ bool App::iterate()
 
 	// Periodically look for changes in the account's consoles while the home screen is up
 	if(screen_ == Screen::Home && !session_ && demo_mode_.empty() && settings.psn_signed_in()
-		&& !settings.psn_refresh_token.empty() && now - psn_devices_loaded_ms_ > 5 * 60 * 1000 && !psn_devices_loading_)
-	{
-		psn_devices_loaded_ms_ = now;
+		&& !settings.psn_refresh_token.empty() && now >= psn_next_check_ms_ && !psn_devices_loading_)
 		psn_refresh_devices();
-	}
 
 	if(quit_)
 		return false;
@@ -2432,6 +2850,11 @@ bool App::iterate()
 	{
 		watch_stream_health(now);
 		apply_title_profile();
+		if(session_->stands_still() != stood_still_)
+		{
+			stood_still_ = !stood_still_;
+			request_redraw();
+		}
 	}
 
 	while(!toasts_.empty() && toasts_.front().until_ms <= now)
@@ -2447,8 +2870,8 @@ bool App::iterate()
 		ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow};
 	bool direction_held = !streaming_input()
 		&& std::any_of(std::begin(repeating), std::end(repeating), [](ImGuiKey key) { return ImGui::IsKeyDown(key); });
-	bool animating = screen_ == Screen::Connecting || !toasts_.empty() || psn_login_.busy || pair_.busy || direction_held
-		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || quality_offer_until_ms_ > now || volume_shown_until_ms_ > now || settings.show_stats
+	bool animating = (screen_ == Screen::Connecting && !failure_.active) || !toasts_.empty() || psn_login_.busy || pair_.busy || direction_held
+		|| (screen_ == Screen::Stream && (stream_hint_until_ms_ > now || unstable_until_ms_ > now || quality_offer_until_ms_ > now || volume_shown_until_ms_ > now || settings.stats != StatsView::Off
 			|| (session_ && session_->recording())))
 		|| (dialog_ == Dialog::ConnectionTest && test_.probe)
 		|| (screen_ == Screen::Home && consoles_.empty());
@@ -2462,7 +2885,12 @@ bool App::iterate()
 	// of its own in between would take that picture's turn on the display and make it late.
 	bool with_next_picture = !new_picture && screen_ == Screen::Stream && session_ && last_picture_ms_
 		&& now - last_picture_ms_ < kPictureFlowMs;
-	if(!background_ && (new_picture || (!with_next_picture && (redraw_frames_ > 0 || animation_due))))
+	// Nobody sees a minimised window. The pictures are taken all the same, so that the one
+	// that is shown first afterwards is a new one.
+	const bool unseen = window_ && screenshot_path_.empty() && (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED);
+	if(unseen && new_picture && session_)
+		session_->picture_presented(0);
+	if(!background_ && !unseen && (new_picture || (!with_next_picture && (redraw_frames_ > 0 || animation_due))))
 	{
 		if(redraw_frames_ > 0)
 			redraw_frames_--;
@@ -2478,7 +2906,12 @@ bool App::iterate()
 	else
 	{
 #if !defined(SDL_PLATFORM_IOS)
-		int timeout = background_ ? 250 : session_ ? 4 : animating ? 8 : 100;
+		// While Windows moves the window it calls this from a loop of its own, again and again.
+		// Waiting here would hold that loop up: the window would not follow the mouse, and
+		// would stick to it after the button is let go.
+		if(system_moves_window())
+			return !quit_;
+		int timeout = background_ ? 250 : session_ ? 4 : animating && !unseen ? 8 : 100;
 		const double turn = picture_wait_ms();
 		if(turn > 0 && turn < 2.0)
 #if defined(_WIN32)
@@ -2501,11 +2934,17 @@ void App::render()
 	else
 		io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard;
 
+	pad_navigation_ = pad_navigation_ || demo_pad_;
 	// With a controller in hand the selection has to be visible: without it the first
 	// presses would do nothing. The same goes for the stream menu opened with a key.
 	if((pad_navigation_ || (key_navigation_ && stream_menu_open_)) && !streaming_input())
 		ImGui::SetNavCursorVisible(true);
 
+	if(ui_size_changed_)
+	{
+		ui_size_changed_ = false;
+		apply_ui_scale();
+	}
 	ImGui_ImplSDLRenderer3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
 	if(demo_mode_ == "console-keyboard" && dialog_ == Dialog::ConsoleKeyboard)
@@ -2546,6 +2985,7 @@ void App::render()
 				LOGI("Demo: %s moved by %.3f, %.3f", group.c_str(), placement.dx, placement.dy);
 	}
 	ImGui::NewFrame();
+	ui::keep_selection();
 
 	safe_min_ = ImVec2(0, 0);
 	safe_max_ = io.DisplaySize;
@@ -2556,6 +2996,12 @@ void App::render()
 		safe_max_ = ImVec2((float)(safe.x + safe.w), (float)(safe.y + safe.h));
 	}
 
+	if(screen_ != Screen::Settings)
+	{
+		// They can be left in other ways than by going back, such as a stream that drops
+		ui::g_help_column = false;
+		rebinding_input_ = -1;
+	}
 	switch(screen_)
 	{
 		case Screen::Home:
@@ -2573,9 +3019,13 @@ void App::render()
 		case Screen::TouchEditor:
 			draw_touch_editor();
 			break;
+		case Screen::History:
+			draw_history();
+			break;
 	}
 	draw_dialogs();
 	draw_toasts();
+	input_was_taken_ = ui::input_taken();
 	ImGui::Render();
 
 	// The picture also lies behind the on-screen controls while they are being arranged
@@ -2705,7 +3155,11 @@ void App::watch_stream_health(Uint64 now)
 	int newly_lost = s.frames_lost - health_frames_lost_;
 	health_frames_lost_ = s.frames_lost;
 	health_seconds_++;
-	const bool trouble = !first && (newly_lost >= 3 || s.packet_loss > 0.05);
+	// Nothing at all for most of a second is the worst there is, and leaves no trace in the
+	// other two. Not a picture alone: the console leaves some out when nothing moves.
+	const Uint64 silence_ms = session_->take_silence_ms();
+	const bool silent = silence_ms > 700 && !session_->controller_only() && !session_->cant_display() && now - stream_connected_ms_ > 5000;
+	const bool trouble = !first && (newly_lost >= 3 || s.packet_loss > 0.05 || silent);
 	if(link_probe_ && !first)
 	{
 		const LinkSecond answers = link_probe_->take();
@@ -2887,6 +3341,7 @@ void App::reconnect_stream()
 	pending_connect_.console = flow_.console;
 	pending_connect_.psn = flow_.psn;
 	pending_connect_.controller_only = flow_.controller_only;
+	pending_connect_.patient = true;
 	flow_cancelled_ = true;
 	quit_after_stream_ = false;
 	stream_menu_open_ = false;
@@ -3161,7 +3616,7 @@ void App::toggle_microphone(bool announce)
 	if(!session_)
 		return;
 	if(!session_->toggle_mic())
-		toast("The microphone couldn't be opened. Check that Farplay may use it, and which one is chosen under Settings > Audio.");
+		toast("The microphone couldn't be opened. Check that Farplay may use it, and which one is chosen under Settings > Sound.");
 	else if(announce)
 		toast(session_->mic_muted() ? "Microphone muted" : "Microphone on");
 }
@@ -3280,10 +3735,11 @@ void App::setup_demo()
 	cabin.duid = "0000000700410080aabbccddeeff00112233445566778899aabbccddeeff0011";
 	cabin.remoteplay_enabled = true;
 	psn_devices_.push_back(cabin);
-	psn_devices_loaded_ms_ = SDL_GetTicks();
+	psn_listed_ = true;
 	consoles_dirty_ = true;
 	refresh_consoles();
 
+	settings_focus_pending_ = true;
 	if(demo_mode_ == "settings" || demo_mode_ == "settings-direct")
 		screen_ = Screen::Settings;
 	else if(demo_mode_ == "settings-controller")
@@ -3296,10 +3752,10 @@ void App::setup_demo()
 		screen_ = Screen::Settings;
 		settings_tab_ = 3;
 	}
-	else if(demo_mode_ == "settings-general")
+	else if(demo_mode_ == "settings-sound" || demo_mode_ == "settings-general" || demo_mode_ == "settings-help")
 	{
 		screen_ = Screen::Settings;
-		settings_tab_ = 5;
+		settings_tab_ = demo_mode_ == "settings-sound" ? 1 : demo_mode_ == "settings-general" ? 5 : 6;
 	}
 	else if(demo_mode_ == "crash-report")
 	{
@@ -3406,7 +3862,7 @@ void App::setup_demo()
 		report_text_ = report.text();
 		open_stream_report();
 	}
-	else if(demo_mode_ == "history")
+	else if(demo_mode_ == "history" || demo_mode_ == "home")
 	{
 		history_loaded_ = true;
 		const struct { const char *when; bool home; const char *link; int minutes; double mbit, smooth, lost, delay, ping; } streams[] = {
@@ -3429,7 +3885,8 @@ void App::setup_demo()
 			r.ping_ms = s.ping;
 			history_.add(r);
 		}
-		open_history();
+		if(demo_mode_ == "history")
+			open_history();
 	}
 	else if(demo_mode_ == "controller-only" || demo_mode_ == "controller-only-touch")
 	{
@@ -3498,15 +3955,33 @@ void App::setup_demo()
 		menu_console_ = consoles_.front();
 		open_dialog(Dialog::ConsoleMenu);
 	}
-	else if(demo_mode_ == "connecting")
+	else if(demo_mode_ == "connecting" || demo_mode_ == "connecting-mini" || demo_mode_ == "connecting-wake" || demo_mode_ == "connect-failed" || demo_mode_ == "connect-failed-home")
 	{
+		const bool away = demo_mode_ == "connecting" || demo_mode_ == "connecting-mini" || demo_mode_ == "connect-failed";
+		const Uint64 now = SDL_GetTicks();
 		flow_.console = consoles_.front();
-		flow_.phase = ConnectPhase::WaitingAfterWake;
-		flow_.phase_started_ms = flow_.last_wake_ms = SDL_GetTicks();
-		flow_.status = "Waking up " + flow_.console.name + "...";
+		flow_.psn = away;
+		flow_.woken = demo_mode_ == "connecting-wake";
+		flow_.step = away ? ConnectStep::Path : flow_.woken ? ConnectStep::Wake : ConnectStep::Stream;
+		flow_.step_began_ms[(int)flow_.step] = now - std::min<Uint64>(now, 4000);
+		flow_.step_took_ms[(int)ConnectStep::Account] = 1000;
+		flow_.step_took_ms[(int)ConnectStep::Console] = 6200;
+		flow_.status = away ? "Opening a path to the console..." : "Waking up " + flow_.console.name + "...";
 		screen_ = Screen::Connecting;
+		if(demo_mode_ == "connecting-mini")
+		{
+			SDL_SetWindowMinimumSize(window_, 100, 60);
+			SDL_SetWindowSize(window_, 400, 225);
+		}
+		if(demo_mode_ == "connect-failed")
+		{
+			flow_.step_took_ms[(int)ConnectStep::Path] = 24000;
+			show_connect_failure("Couldn't connect", "The console answered, but the two networks found no direct way to each other. This is common on phone hotspots and some mobile networks.", ConnectHelp::TryHarder);
+		}
+		else if(demo_mode_ == "connect-failed-home")
+			show_connect_failure("Couldn't connect", describe_quit_reason(CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE, "", false), ConnectHelp::None);
 	}
-	else if(demo_mode_ == "stream" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable" || demo_mode_ == "stream-offer"
+	else if(demo_mode_ == "stream" || demo_mode_ == "stream-figures" || demo_mode_ == "stream-menu" || demo_mode_ == "stream-touch" || demo_mode_ == "stream-unstable" || demo_mode_ == "stream-offer"
 		|| demo_mode_ == "stream-recording" || demo_mode_ == "stream-sharp" || demo_mode_ == "stream-menu-full")
 	{
 		if(demo_mode_ == "stream-sharp")
@@ -3533,7 +4008,7 @@ void App::setup_demo()
 		}
 		av_frame_free(&frame);
 		screen_ = Screen::Stream;
-		settings.show_stats = demo_mode_ == "stream" || demo_mode_ == "stream-touch";
+		settings.stats = demo_mode_ == "stream" ? StatsView::Full : demo_mode_ == "stream-touch" || demo_mode_ == "stream-figures" ? StatsView::Figures : StatsView::Off;
 		stream_menu_open_ = demo_mode_ == "stream-menu" || demo_mode_ == "stream-menu-full";
 		demo_recording_ = demo_mode_ == "stream-recording";
 		if(demo_mode_ == "stream-offer" || demo_mode_ == "stream-menu-full")
@@ -3544,6 +4019,8 @@ void App::setup_demo()
 		if(demo_mode_ == "stream-menu-full")
 		{
 			settings.replay_seconds = 30;
+			stream_is_local_ = false;
+			demo_recording_ = true;
 			settings.add_profile("Elden Ring", "PPSA04609", "ELDEN RING");
 		}
 		if(demo_mode_ == "stream-touch")

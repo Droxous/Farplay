@@ -162,6 +162,17 @@ Gamepads::Pad *Gamepads::find(SDL_JoystickID id)
 	return nullptr;
 }
 
+const Gamepads::Pad *Gamepads::find(SDL_JoystickID id) const
+{
+	return const_cast<Gamepads *>(this)->find(id);
+}
+
+void Gamepads::note_used(const Pad &pad)
+{
+	used_last_ = pad.id;
+	plays_without_haptics_ = !pad.feels_haptics;
+}
+
 void Gamepads::enable_sensors(Pad &pad, bool enabled)
 {
 	for(SDL_SensorType type : {SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO})
@@ -189,10 +200,11 @@ void Gamepads::add(SDL_JoystickID id)
 	uint16_t product = SDL_GetGamepadProduct(gamepad);
 	pad->dualsense = vendor == kUsbVendorSony && product == kUsbProductDualSense;
 	pad->dualsense_edge = vendor == kUsbVendorSony && product == kUsbProductDualSenseEdge;
+	pad->feels_haptics = pad->is_dualsense() && SDL_GetGamepadConnectionState(gamepad) != SDL_JOYSTICK_CONNECTION_WIRELESS;
 	pad->firmware = SDL_GetGamepadFirmwareVersion(gamepad);
 	const char *name = SDL_GetGamepadName(gamepad);
 	LOGI("Controller connected: %s (%04x:%04x)%s", name ? name : "unknown", vendor, product,
-		(pad->dualsense || pad->dualsense_edge) ? " [DualSense features available]" : "");
+		pad->is_dualsense() ? " [DualSense features available]" : "");
 	if(streaming_)
 	{
 		// It may be one that ran empty or was out of reach for a moment
@@ -219,6 +231,11 @@ void Gamepads::remove(SDL_JoystickID id)
 			LOGI("Controller disconnected: %s", name ? name : "unknown");
 			SDL_CloseGamepad((*it)->gamepad);
 			pads_.erase(it);
+			if(used_last_ == id)
+			{
+				used_last_ = 0;
+				plays_without_haptics_ = false;
+			}
 			return;
 		}
 	}
@@ -309,7 +326,10 @@ bool Gamepads::apply_event(const SDL_Event &event)
 			if(source < 0)
 				return false;
 			if(event.gbutton.down)
+			{
 				pad->held |= 1u << source;
+				note_used(*pad);
+			}
 			else
 				pad->held &= ~(1u << source);
 			rebuild_buttons(*pad);
@@ -320,6 +340,9 @@ bool Gamepads::apply_event(const SDL_Event &event)
 			Pad *pad = find(event.gaxis.which);
 			if(!pad)
 				return false;
+			// Far enough that it isn't a stick that rests a little off its centre
+			if(event.gaxis.value > 8192 || event.gaxis.value < -8192)
+				note_used(*pad);
 			switch(event.gaxis.axis)
 			{
 				case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
@@ -359,6 +382,7 @@ bool Gamepads::apply_event(const SDL_Event &event)
 				if(id < 0)
 					return false;
 				pad->touches[key] = (uint8_t)id;
+				note_used(*pad);
 			}
 			else if(it == pad->touches.end())
 				return false;
@@ -412,6 +436,33 @@ ChiakiControllerState Gamepads::state() const
 		chiaki_controller_state_or(&merged, &out, &s);
 		out = merged;
 	}
+	// Two movements can't be added up like buttons: it is the one of the controller in
+	// somebody's hands, not of another that lies on the table
+	const Pad *moved = find(used_last_);
+	if(!moved || !moved->motion.active())
+	{
+		moved = nullptr;
+		for(const auto &pad : pads_)
+			if(pad->motion.active())
+			{
+				moved = pad.get();
+				break;
+			}
+	}
+	if(moved)
+	{
+		const ChiakiControllerState &m = moved->state;
+		out.gyro_x = m.gyro_x;
+		out.gyro_y = m.gyro_y;
+		out.gyro_z = m.gyro_z;
+		out.accel_x = m.accel_x;
+		out.accel_y = m.accel_y;
+		out.accel_z = m.accel_z;
+		out.orient_x = m.orient_x;
+		out.orient_y = m.orient_y;
+		out.orient_z = m.orient_z;
+		out.orient_w = m.orient_w;
+	}
 	return out;
 }
 
@@ -440,7 +491,7 @@ bool Gamepads::has_dualsense() const
 {
 	InputLock lock;
 	for(const auto &pad : pads_)
-		if(pad->dualsense || pad->dualsense_edge)
+		if(pad->is_dualsense())
 			return true;
 	return false;
 }
@@ -505,13 +556,15 @@ void Gamepads::resume_rumble(Pad &pad)
 		dualsense_rumble(pad, pad.rumble[0], pad.rumble[1]);
 }
 
-void Gamepads::rumble(uint8_t left, uint8_t right)
+void Gamepads::rumble(uint8_t left, uint8_t right, bool plain_only)
 {
 	InputLock lock;
 	float user_scale = (float)options_.rumble_strength / 100.0f;
 	for(auto &pad : pads_)
 	{
-		if(pad->dualsense || pad->dualsense_edge)
+		if(plain_only && pad->feels_haptics)
+			continue;
+		if(pad->is_dualsense())
 		{
 			// The pad applies the console's intensity itself
 			dualsense_rumble(*pad, (uint8_t)((float)left * user_scale), (uint8_t)((float)right * user_scale));
@@ -575,7 +628,7 @@ void Gamepads::set_console_triggers(bool on)
 
 void Gamepads::apply_triggers(Pad &pad)
 {
-	if(!pad.dualsense && !pad.dualsense_edge)
+	if(!pad.is_dualsense())
 		return;
 	const TriggerEffect none;
 	const TriggerEffect &left = triggers_on() ? trigger_left_ : none;
@@ -601,7 +654,7 @@ void Gamepads::set_mic_led(bool muted)
 
 void Gamepads::apply_mic_led(Pad &pad)
 {
-	if(!pad.dualsense && !pad.dualsense_edge)
+	if(!pad.is_dualsense())
 		return;
 	const bool muted = mic_muted_ == 1;
 	DualSenseEffects effects = dualsense_effects(pad);
@@ -626,12 +679,18 @@ void Gamepads::clear_effects()
 	console_triggers_ = true;
 	led_known_ = false;
 	player_index_ = -1;
+	const bool mic_told = mic_muted_ >= 0;
 	mic_muted_ = -1;
+	// The console only mentions these when they aren't at their usual values
+	console_rumble_scale_ = 1.0f;
+	dualsense_intensity_ = 0;
 	const uint8_t none[10] = {0};
 	for(auto &pad : pads_)
 	{
+		// Or the next report, for the lights of the next stream, would start it again
+		pad->rumble[0] = pad->rumble[1] = 0;
 		SDL_RumbleGamepad(pad->gamepad, 0, 0, 0);
-		if(pad->dualsense || pad->dualsense_edge)
+		if(pad->is_dualsense())
 		{
 			DualSenseEffects effects;
 			memset(&effects, 0, sizeof(effects));
@@ -640,6 +699,10 @@ void Gamepads::clear_effects()
 			memcpy(effects.left_trigger_effect + 1, none, 10);
 			effects.right_trigger_effect[0] = 0x05;
 			memcpy(effects.right_trigger_effect + 1, none, 10);
+			effects.enable_bits2 |= 0x40; // the controller keeps the intensity it was told last
+			effects.unknown1[4] = 0;
+			if(mic_told)
+				effects.enable_bits2 |= 0x01 | 0x02; // its light, and its own microphone's mute: both off
 			SDL_SendGamepadEffect(pad->gamepad, &effects, sizeof(effects));
 		}
 	}

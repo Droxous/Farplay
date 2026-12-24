@@ -29,22 +29,22 @@ void apply_style(float scale)
 	ImGui::StyleColorsDark(&style);
 
 	style.WindowPadding = ImVec2(20, 20);
-	style.FramePadding = ImVec2(14, 9);
+	style.FramePadding = ImVec2(13, 9);
 	style.ItemSpacing = ImVec2(10, 10);
 	style.ItemInnerSpacing = ImVec2(8, 6);
 	style.CellPadding = ImVec2(8, 8);
 	style.ScrollbarSize = 10;
 	style.GrabMinSize = 18;
 	style.WindowRounding = 0;
-	style.ChildRounding = 14;
-	style.FrameRounding = 9;
-	style.PopupRounding = 12;
+	style.ChildRounding = 16;
+	style.FrameRounding = 11;
+	style.PopupRounding = 14;
 	style.GrabRounding = 9;
 	style.ScrollbarRounding = 6;
 	style.TabRounding = 8;
 	style.WindowBorderSize = 0;
 	style.ChildBorderSize = 1;
-	style.FrameBorderSize = 0;
+	style.FrameBorderSize = 1;
 	style.PopupBorderSize = 1;
 	style.SeparatorTextBorderSize = 1;
 	style.WindowTitleAlign = ImVec2(0.5f, 0.5f);
@@ -68,14 +68,14 @@ void apply_style(float scale)
 	c[ImGuiCol_MenuBarBg] = col::surface;
 	c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
 	c[ImGuiCol_ScrollbarGrab] = col::surface_top;
-	c[ImGuiCol_ScrollbarGrabHovered] = col::border;
+	c[ImGuiCol_ScrollbarGrabHovered] = col::off;
 	c[ImGuiCol_ScrollbarGrabActive] = col::text_dim;
-	c[ImGuiCol_CheckMark] = col::accent_hi;
-	c[ImGuiCol_SliderGrab] = col::accent;
-	c[ImGuiCol_SliderGrabActive] = col::accent_hi;
+	c[ImGuiCol_CheckMark] = col::link;
+	c[ImGuiCol_SliderGrab] = col::link;
+	c[ImGuiCol_SliderGrabActive] = col::white;
 	c[ImGuiCol_Button] = col::surface_hi;
 	c[ImGuiCol_ButtonHovered] = col::surface_top;
-	c[ImGuiCol_ButtonActive] = col::border;
+	c[ImGuiCol_ButtonActive] = col::surface;
 	c[ImGuiCol_Header] = col::surface_hi;
 	c[ImGuiCol_HeaderHovered] = col::surface_top;
 	c[ImGuiCol_HeaderActive] = col::surface_top;
@@ -91,7 +91,7 @@ void apply_style(float scale)
 	c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
 	c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.02f);
 	c[ImGuiCol_TextSelectedBg] = ImVec4(col::accent.x, col::accent.y, col::accent.z, 0.45f);
-	c[ImGuiCol_NavCursor] = col::accent_hi;
+	c[ImGuiCol_NavCursor] = col::white; // to be seen on the blue button as well, and from the sofa
 	c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.62f);
 
 	style.ScaleAllSizes(scale);

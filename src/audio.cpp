@@ -319,25 +319,28 @@ bool HapticsOutput::open()
 	close();
 	int count = 0;
 	SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&count);
-	SDL_AudioDeviceID found = 0;
-	std::string found_name;
+	// "DualSense Wireless Controller" on Linux and macOS, "Wireless Controller" on Windows.
+	// That is also what a DualShock 4 calls itself, so all of them are tried.
+	std::vector<std::pair<SDL_AudioDeviceID, std::string>> candidates;
 	for(int i = 0; ids && i < count; i++)
 	{
 		const char *name = SDL_GetAudioDeviceName(ids[i]);
 		if(!name)
 			continue;
-		// "DualSense Wireless Controller" on Linux and macOS, "Wireless Controller" on Windows
-		if(contains_ci(name, "DualSense") || contains_ci(name, "Wireless Controller"))
-		{
-			found = ids[i];
-			found_name = name;
-			break;
-		}
+		if(contains_ci(name, "DualSense"))
+			candidates.insert(candidates.begin(), {ids[i], name});
+		else if(contains_ci(name, "Wireless Controller"))
+			candidates.push_back({ids[i], name});
 	}
 	SDL_free(ids);
-	if(!found)
-		return false;
+	for(const auto &candidate : candidates)
+		if(open_device(candidate.first, candidate.second))
+			return true;
+	return false;
+}
 
+bool HapticsOutput::open_device(SDL_AudioDeviceID found, const std::string &found_name)
+{
 	SDL_AudioSpec spec;
 	spec.format = SDL_AUDIO_S16;
 	spec.channels = 4;

@@ -26,6 +26,7 @@ class MotionTracker
 
 		void accel(float x, float y, float z, uint32_t timestamp_us, ChiakiControllerState &state)
 		{
+			start_over_after_gap(timestamp_us);
 			chiaki_accel_new_zero_set_active(&real_accel_, x, y, z, true);
 			chiaki_orientation_tracker_update(&tracker_, state.gyro_x, state.gyro_y, state.gyro_z,
 				x, y, z, &accel_zero_, false, timestamp_us);
@@ -34,6 +35,7 @@ class MotionTracker
 
 		void gyro(float x, float y, float z, uint32_t timestamp_us, ChiakiControllerState &state)
 		{
+			start_over_after_gap(timestamp_us);
 			chiaki_orientation_tracker_update(&tracker_, x, y, z,
 				state.accel_x, state.accel_y, state.accel_z, &accel_zero_, true, timestamp_us);
 			finish(timestamp_us, state);
@@ -52,6 +54,14 @@ class MotionTracker
 		bool active() const { return active_; }
 
 	private:
+		// While another window is in front nothing is reported. Taking the last movement to have
+		// gone on for all that time would leave the controller pointing anywhere.
+		void start_over_after_gap(uint32_t timestamp_us)
+		{
+			if(last_timestamp_us_ && timestamp_us - last_timestamp_us_ > 1000u * 1000u)
+				tracker_.sample_index = 0;
+		}
+
 		void finish(uint32_t timestamp_us, ChiakiControllerState &state)
 		{
 			last_timestamp_us_ = timestamp_us;

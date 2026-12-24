@@ -1,6 +1,6 @@
 # Third-party software and assets
 
-Farplay itself is licensed under the GNU Affero General Public License, version 3, with an OpenSSL linking exception (see [LICENSE](LICENSE)). It is built from, and distributed together with, the following works. Each remains under its own licence; the full licence texts are in the source distributions linked below. The ones that require it are reproduced at the end of this file; those of the LGPL and the Apache License are in the `licenses` folder. The app shows all of them under Settings > General > About Farplay > Licences.
+Farplay itself is licensed under the GNU Affero General Public License, version 3, with an OpenSSL linking exception (see [LICENSE](LICENSE)). It is built from, and distributed together with, the following works. Each remains under its own licence; the full licence texts are in the source distributions linked below. The ones that require it are reproduced at the end of this file; those of the LGPL and the Apache License are in the `licenses` folder. The app shows all of them under Settings > Help and reports > About Farplay > Licences.
 
 | Component | Used for | Licence | Source |
 | --- | --- | --- | --- |

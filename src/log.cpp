@@ -4,9 +4,12 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -87,12 +90,58 @@ void log_cb(ChiakiLogLevel level, const char *msg, void *)
 	}
 }
 
+// Lines that repeat, and since when
+struct QuietState
+{
+	ChiakiLog log{};
+	std::mutex mutex;
+	struct Seen
+	{
+		Uint64 told_ms = 0;
+		int left_out = 0;
+	};
+	std::map<std::string, Seen> seen;
+};
+
+QuietState &quiet_state()
+{
+	// Never destroyed either: a search that is still looking up a name ends by itself
+	static QuietState *s = new QuietState;
+	return *s;
+}
+
+void quiet_cb(ChiakiLogLevel level, const char *msg, void *user)
+{
+	int left_out = 0;
+	{
+		QuietState &q = quiet_state();
+		const Uint64 now = SDL_GetTicks();
+		std::lock_guard<std::mutex> lock(q.mutex);
+		if(q.seen.size() > 200)
+			q.seen.clear();
+		QuietState::Seen &seen = q.seen[msg];
+		if(seen.told_ms && now - seen.told_ms < 60 * 1000)
+		{
+			seen.left_out++;
+			return;
+		}
+		left_out = seen.left_out;
+		seen.told_ms = std::max<Uint64>(now, 1);
+		seen.left_out = 0;
+	}
+	if(!left_out)
+		log_cb(level, msg, user);
+	else
+		log_cb(level, (std::string(msg) + " (and " + std::to_string(left_out) + " times before that)").c_str(), user);
+}
+
 void ensure_init()
 {
 	LogState &s = state();
 	if(s.initialized)
 		return;
 	chiaki_log_init(&s.log, CHIAKI_LOG_ALL & ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG), log_cb, nullptr);
+	chiaki_log_init(&quiet_state().log, CHIAKI_LOG_ALL & ~(CHIAKI_LOG_VERBOSE | CHIAKI_LOG_DEBUG), quiet_cb, nullptr);
 	s.initialized = true;
 }
 
@@ -102,6 +151,12 @@ ChiakiLog *app_log()
 {
 	ensure_init();
 	return &state().log;
+}
+
+ChiakiLog *quiet_log()
+{
+	ensure_init();
+	return &quiet_state().log;
 }
 
 void log_init(const std::string &file_path)

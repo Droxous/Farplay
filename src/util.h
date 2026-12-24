@@ -41,5 +41,10 @@ uint64_t now_ms();
 int64_t unix_time();
 
 bool is_mobile_platform();
+// Now, as "2026-12-22 22:20"
+std::string local_time_text();
+// The system is moving or resizing one of the app's windows, or has its menu open (Windows
+// runs a loop of its own for that and calls the app's from inside of it)
+bool system_moves_window();
 
 } // namespace fp

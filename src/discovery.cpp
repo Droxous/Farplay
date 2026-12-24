@@ -409,7 +409,7 @@ void Discovery::scan_network(int sweeps)
 	}
 	auto scan = std::make_unique<Scan>();
 	scan->owner = this;
-	if(chiaki_discovery_init(&scan->discovery, app_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
+	if(chiaki_discovery_init(&scan->discovery, quiet_log(), AF_INET) != CHIAKI_ERR_SUCCESS)
 		return;
 	scan->discovery_ok = true;
 	ignore_unreachable_answers(scan->discovery.socket);
@@ -486,7 +486,7 @@ std::unique_ptr<Discovery::Service> Discovery::make_broadcast_service()
 	}
 	options.send_addr = &addr;
 
-	ChiakiErrorCode err = chiaki_discovery_service_init(&service->service, &options, app_log());
+	ChiakiErrorCode err = chiaki_discovery_service_init(&service->service, &options, quiet_log());
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		LOGE("Could not start console discovery: %s", chiaki_error_string(err));
@@ -526,7 +526,7 @@ std::unique_ptr<Discovery::Service> Discovery::make_manual_service(const std::st
 	}
 	options.send_addr = &addr;
 
-	ChiakiErrorCode err = chiaki_discovery_service_init(&service->service, &options, app_log());
+	ChiakiErrorCode err = chiaki_discovery_service_init(&service->service, &options, quiet_log());
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		LOGW("Could not start discovery for %s: %s", host.c_str(), chiaki_error_string(err));

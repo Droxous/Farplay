@@ -27,43 +27,37 @@ void meter(ImDrawList *dl, ImVec2 pos, float width, float height, double share)
 	const float round = height * 0.5f;
 	dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), u32(col::surface_top), round);
 	const float filled = std::max(height, width * (float)std::clamp(share, 0.0, 1.0));
-	dl->AddRectFilled(pos, ImVec2(pos.x + filled, pos.y + height), u32(col::accent), round);
+	dl->AddRectFilled(pos, ImVec2(pos.x + filled, pos.y + height), u32(smooth_color(share)), round);
 }
 
-void tile(const char *name, const StreamAverage &a, ImVec2 size)
+std::string ping_text(double ms)
+{
+	char text[32] = "ping not known";
+	if(ms > 0)
+		SDL_snprintf(text, sizeof(text), "ping %.0f ms", ms);
+	return text;
+}
+
+// One place, all its streams together
+void place_card(Icon icon, const char *name, const StreamAverage &a, ImVec2 at, ImVec2 size)
 {
 	ImDrawList *dl = ImGui::GetWindowDrawList();
-	const ImVec2 at = ImGui::GetCursorScreenPos(), end(at.x + size.x, at.y + size.y);
-	dl->AddRectFilled(at, end, u32(col::surface_hi), dp(12));
-	dl->PushClipRect(at, end, true);
-	const float x = at.x + dp(16), room = size.x - dp(32);
-	float y = at.y + dp(12);
-	auto line = [&](const std::string &text, float scale, const ImVec4 &color, bool bold) {
-		ImGui::PushFont(bold ? g_font_bold : nullptr, ImGui::GetStyle().FontSizeBase * scale);
-		dl->AddText(ImVec2(x, y), u32(color), text.c_str());
-		y += ImGui::GetTextLineHeight();
-		ImGui::PopFont();
-	};
-	line(name, 0.9f, col::text_dim, false);
+	draw_card(dl, at, ImVec2(at.x + size.x, at.y + size.y));
+	const float x = at.x + dp(18), room = size.x - dp(36);
+	draw_icon(dl, icon, ImVec2(x + dp(8), at.y + dp(24)), dp(16), u32(col::link));
+	draw_text(dl, ImVec2(x + dp(25), at.y + dp(15)), name, 14, u32(col::text_dim));
 	if(!a.streams)
 	{
-		y += dp(6);
-		line("No streams yet", 1.0f, col::text_dim, false);
+		draw_text(dl, ImVec2(x, at.y + dp(44)), "No streams yet", 16, u32(col::text_dim));
+		return;
 	}
-	else
-	{
-		line(percent(a.smooth) + " smooth", 1.5f, col::text, true);
-		y += dp(6);
-		meter(dl, ImVec2(x, y), room, dp(6), a.smooth);
-		y += dp(14);
-		char text[128];
-		SDL_snprintf(text, sizeof(text), "%d %s, %s", (int)a.streams, a.streams == 1 ? "stream" : "streams", duration_text(a.seconds).c_str());
-		line(text, 0.82f, col::text_dim, false);
-		SDL_snprintf(text, sizeof(text), "%.0f ms in the app, ping %.0f ms", a.delay_ms, a.ping_ms);
-		line(text, 0.82f, col::text_dim, false);
-	}
-	dl->PopClipRect();
-	ImGui::Dummy(size);
+	draw_text(dl, ImVec2(x, at.y + dp(38)), (percent(a.smooth) + " smooth").c_str(), 24, u32(col::text), true);
+	meter(dl, ImVec2(x, at.y + dp(75)), room, dp(6), a.smooth);
+	char text[128];
+	SDL_snprintf(text, sizeof(text), "%d %s, %s", (int)a.streams, a.streams == 1 ? "stream" : "streams", duration_text(a.seconds).c_str());
+	draw_text_cut(dl, ImVec2(x, at.y + dp(90)), room, text, 13.5f, u32(col::text_dim));
+	SDL_snprintf(text, sizeof(text), "%.0f ms in the app, %s", a.delay_ms, ping_text(a.ping_ms).c_str());
+	draw_text_cut(dl, ImVec2(x, at.y + dp(108)), room, text, 13.5f, u32(col::text_dim));
 }
 
 } // namespace
@@ -83,7 +77,13 @@ void App::open_history()
 {
 	history();
 	history_clear_asked_ = false;
-	open_dialog(Dialog::History);
+	history_focus_pending_ = true;
+	if(screen_ != Screen::History)
+		history_return_ = screen_;
+	if(dialog_ != Dialog::None)
+		close_dialog();
+	screen_ = Screen::History;
+	request_redraw();
 }
 
 void App::remember_stream(const StreamReport &report, const StreamReport::Summary &summary)
@@ -104,7 +104,15 @@ void App::remember_stream(const StreamReport &report, const StreamReport::Summar
 	r.lost = summary.arrived ? missing / ((double)summary.arrived + missing) : 0;
 	r.delay_ms = summary.in_app.typical;
 	r.ping_ms = summary.ping_avg;
-	if(!history().add(r))
+	history();
+	if(demo_mode_.empty())
+	{
+		// Another Farplay may have added one, or cleared the list, since it was read
+		StreamHistory now;
+		if(now.load(report_folder() + "history.json"))
+			history_ = std::move(now);
+	}
+	if(!history_.add(r))
 		return;
 	if(demo_mode_.empty())
 		history_.save(report_folder() + "history.json");
@@ -127,91 +135,113 @@ void App::open_past_report(const StreamRecord &record)
 	open_dialog(Dialog::PastReport);
 }
 
-void App::draw_history_dialog()
+void App::close_history()
 {
-	if(!begin_dialog("Past streams", 760))
-		return;
+	screen_ = history_return_;
+	home_focus_pending_ = true;
+	request_redraw();
+}
+
+void App::draw_history()
+{
+	draw_root_begin("history");
+	draw_backdrop(ImGui::GetWindowDrawList());
 	const std::vector<StreamRecord> &records = history_.records();
+	const PageShape shape = page_shape();
+	const float left = safe_min_.x, width = safe_max_.x - left, bar = top_bar_height();
+	const float w = std::min(width - dp(shape == PageShape::Wide ? 80 : 36), dp(860)), x = left + (width - w) * 0.5f;
+	bool leave = draw_top_bar("Past streams", x, w - dp(140));
+	bool clear = false;
+	if(!records.empty())
+	{
+		const float bw = dp(history_clear_asked_ ? 150 : 130);
+		ImGui::SetCursorScreenPos(ImVec2(x + w - bw, safe_min_.y + (bar - dp(38)) * 0.5f));
+		clear = icon_text_button(history_clear_asked_ ? "Really clear it?###clear" : "Clear the list###clear", Icon::None, ImVec2(bw, dp(38)), history_clear_asked_ ? Look::Danger : Look::Ghost, 14.5f);
+	}
+	const float foot = pad_navigation_ && shape != PageShape::Low ? dp(48) : 0;
+	ImGui::SetCursorScreenPos(ImVec2(left, safe_min_.y + bar));
+	ImGui::BeginChild("body", ImVec2(width, safe_max_.y - safe_min_.y - bar - foot), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoSavedSettings);
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	float y = ImGui::GetCursorScreenPos().y + dp(2);
 	const StreamRecord *chosen = nullptr;
 	if(records.empty())
-		text_dim_wrapped("Nothing here yet. From now on every stream of more than a minute is listed, on this device only.");
+	{
+		const float cx = x + w * 0.5f, cy = y + (safe_max_.y - safe_min_.y - bar) * 0.3f;
+		draw_icon(dl, Icon::Clock, ImVec2(cx, cy), dp(44), u32(col::faint));
+		draw_text_centered(dl, ImVec2(cx, cy + dp(38)), "Nothing here yet", 20, u32(col::text), true);
+		const char *words = "From now on every stream of more than a minute is listed, on this device only.";
+		const float room = std::min(w, dp(420));
+		draw_text(dl, ImVec2(cx - std::min(measure(words, 15).x, room) * 0.5f, cy + dp(70)), words, 15, u32(col::text_dim), false, room);
+	}
 	else
 	{
-		text_dim_wrapped("Smooth is the share of seconds in which no picture was noticeably held up on its way.");
-		const float gap = ImGui::GetStyle().ItemSpacing.x;
-		const ImVec2 size((ImGui::GetContentRegionAvail().x - gap) * 0.5f, dp(118));
-		tile("At home", history_.average(true), size);
-		ImGui::SameLine();
-		tile("Away from home", history_.average(false), size);
-		const std::string verdict = history_.verdict();
-		if(!verdict.empty())
-			text_colored_wrapped(col::text, verdict.c_str());
+		const float gap = dp(12), each = (w - gap) * 0.5f, high = dp(136);
+		place_card(Icon::House, "At home", history_.average(true), ImVec2(x, y), ImVec2(each, high));
+		place_card(Icon::Globe, "Away from home", history_.average(false), ImVec2(x + each + gap, y), ImVec2(each, high));
+		y += high + dp(12);
+		std::string words = history_.verdict();
+		if(!words.empty())
+			words += " ";
+		words += "Smooth is the share of seconds in which no picture was noticeably held up on its way.";
+		draw_text(dl, ImVec2(x + dp(2), y), words.c_str(), 14, u32(col::text_dim), false, w - dp(4));
+		y += measure(words.c_str(), 14, false, w - dp(4)).y + dp(12);
 
-		const float height = std::min(dp(360), ImGui::GetMainViewport()->WorkSize.y - dp(390));
-		ImGui::BeginChild("streams", ImVec2(-FLT_MIN, std::max(height, dp(110))), ImGuiChildFlags_None);
-		ImDrawList *dl = ImGui::GetWindowDrawList();
-		const float width = ImGui::GetContentRegionAvail().x;
-		const bool wide = width >= dp(520);
-		const float small = ImGui::GetStyle().FontSizeBase * 0.82f;
-		const float meter_w = wide ? dp(150) : dp(70), row_h = dp(58);
+		const std::string now = local_time_text();
+		const float row_h = dp(66), step = row_h + dp(8);
+		const bool wide = w >= dp(560);
+		const float meter_w = wide ? dp(150) : dp(70);
+		ImGui::SetCursorScreenPos(ImVec2(x, y));
 		ImGuiListClipper clipper;
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-		clipper.Begin((int)records.size(), row_h);
+		clipper.Begin((int)records.size(), step);
 		while(clipper.Step())
 			for(int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
 			{
 				const StreamRecord &r = records[records.size() - 1 - (size_t)i];
 				ImGui::PushID(i);
-				const ImVec2 at = ImGui::GetCursorScreenPos();
-				if(ImGui::InvisibleButton("row", ImVec2(width, row_h)))
+				const ImVec2 at(x, ImGui::GetCursorScreenPos().y);
+				ImGui::SetCursorScreenPos(at);
+				bool lit = false;
+				if(card_button("row", ImVec2(w, row_h), &lit, col::surface, 14))
 					chosen = &r;
-				if(ImGui::IsItemHovered() || ImGui::IsItemFocused())
-					dl->AddRectFilled(at, ImVec2(at.x + width, at.y + row_h), u32(col::surface_hi), dp(8));
-				if(i > 0)
-					dl->AddLine(at, ImVec2(at.x + width, at.y), u32(col::border, 0.6f));
-				const float x = at.x + dp(10), right = at.x + width - dp(10);
-				const float first = at.y + dp(9), second = first + ImGui::GetTextLineHeight() + dp(4);
+				if(i == 0 && history_focus_pending_ && dialog_ == Dialog::None)
+				{
+					focus_last_item();
+					history_focus_pending_ = false;
+				}
+				const float m = at.y + row_h * 0.5f, right = at.x + w - dp(16);
+				draw_icon(dl, r.home ? Icon::House : Icon::Globe, ImVec2(at.x + dp(28), m), dp(19), u32(col::link));
+				draw_icon(dl, Icon::Next, ImVec2(right - dp(4), m), dp(12), u32(lit ? col::text : col::faint));
+				const float edge = right - dp(20), number_w = measure("100 %", 15.5f, true).x;
 				const std::string smooth = percent(r.smooth);
-				const float number_w = ImGui::CalcTextSize("100 %").x;
-				dl->AddText(ImVec2(right - ImGui::CalcTextSize(smooth.c_str()).x, first), u32(col::text), smooth.c_str());
-				meter(dl, ImVec2(right - number_w - dp(10) - meter_w, first + ImGui::GetTextLineHeight() * 0.5f - dp(3)), meter_w, dp(6), r.smooth);
-				const std::string name = r.when + (r.home ? "  At home" : "  Away");
-				dl->PushClipRect(at, ImVec2(right - number_w - dp(20) - meter_w, at.y + row_h), true);
-				dl->AddText(ImVec2(x, first), u32(col::text), name.c_str());
-				dl->PopClipRect();
-				ImGui::PushFont(nullptr, small);
+				draw_text(dl, ImVec2(edge - measure(smooth.c_str(), 15.5f, true).x, m - dp(21)), smooth.c_str(), 15.5f, u32(col::text), true);
+				meter(dl, ImVec2(edge - number_w - dp(12) - meter_w, m - dp(15)), meter_w, dp(6), r.smooth);
+				const float tx = at.x + dp(54);
+				draw_text_cut(dl, ImVec2(tx, m - dp(21)), edge - number_w - dp(24) - meter_w - tx, friendly_date(r.when, now).c_str(), 15.5f, u32(col::text), true);
 				char about[160], numbers[96];
-				SDL_snprintf(about, sizeof(about), "%s, %dp at %d, %.1f Mbit/s%s%s", duration_text(r.seconds).c_str(), r.height, r.fps, r.mbit,
-					r.link.empty() ? "" : ", ", r.link.c_str());
-				SDL_snprintf(numbers, sizeof(numbers), "%s lost, %.0f ms in the app, ping %.0f ms", percent(r.lost, true).c_str(), r.delay_ms, r.ping_ms);
-				const float numbers_w = wide ? ImGui::CalcTextSize(numbers).x : 0;
-				dl->PushClipRect(at, ImVec2(right - numbers_w - (wide ? dp(12) : 0), at.y + row_h), true);
-				dl->AddText(ImVec2(x, second), u32(col::text_dim), about);
-				dl->PopClipRect();
+				SDL_snprintf(about, sizeof(about), "%s, %dp at %d fps, %.1f Mbit/s%s%s", duration_text(r.seconds).c_str(), r.height, r.fps, r.mbit,
+					r.link.empty() ? "" : r.link == "cable" ? ", by " : ", ", r.link.c_str());
+				SDL_snprintf(numbers, sizeof(numbers), "%s lost, %.0f ms in the app, %s", percent(r.lost, true).c_str(), r.delay_ms, ping_text(r.ping_ms).c_str());
+				const float numbers_w = wide ? measure(numbers, 13.5f).x : 0;
+				draw_text_cut(dl, ImVec2(tx, m + dp(4)), edge - numbers_w - (wide ? dp(16) : 0) - tx, about, 13.5f, u32(col::text_dim));
 				if(wide)
-					dl->AddText(ImVec2(right - numbers_w, second), u32(col::text_dim), numbers);
-				ImGui::PopFont();
+					draw_text(dl, ImVec2(edge - numbers_w, m + dp(4)), numbers, 13.5f, u32(col::text_dim));
+				ImGui::SetCursorScreenPos(ImVec2(x, at.y));
+				ImGui::Dummy(ImVec2(w, step));
 				ImGui::PopID();
 			}
 		ImGui::PopStyleVar();
-		touch_scroll();
-		ImGui::EndChild();
-		ImGui::PushFont(nullptr, small);
-		text_dim_wrapped("Choose a stream to see its report. This list stays on this device.");
-		ImGui::PopFont();
+		const float end = ImGui::GetCursorScreenPos().y;
+		draw_text(dl, ImVec2(x + dp(2), end + dp(4)), "Choose a stream to see its report. This list stays on this device.", 13.5f, u32(col::faint));
+		ImGui::SetCursorScreenPos(ImVec2(x, end + dp(36)));
+		ImGui::Dummy(ImVec2(0, 0));
 	}
-	ImGui::Dummy(ImVec2(0, dp(6)));
-	const float gap = ImGui::GetStyle().ItemSpacing.x, all = ImGui::GetContentRegionAvail().x;
-	const float w = records.empty() ? all : (all - gap) * 0.5f;
-	const bool close = ui::button("Close", ImVec2(w, dp(44)));
-	if(dialog_just_opened_)
-		ImGui::SetItemDefaultFocus();
-	bool clear = false;
-	if(!records.empty())
-	{
-		ImGui::SameLine();
-		clear = history_clear_asked_ ? danger_button("Really clear it?###clear", ImVec2(w, dp(44))) : ui::button("Clear the list###clear", ImVec2(w, dp(44)));
-	}
+	touch_scroll();
+	ImGui::EndChild();
+	draw_pad_hints(x, {{PadButton::Confirm, "Report"}, {PadButton::Cancel, "Back"}});
+	draw_root_end();
+	if(back_pressed())
+		leave = true;
 	if(chosen)
 		open_past_report(StreamRecord(*chosen));
 	else if(clear && !history_clear_asked_)
@@ -223,13 +253,12 @@ void App::draw_history_dialog()
 		if(demo_mode_.empty())
 			history_.save(report_folder() + "history.json");
 	}
-	else if(close || dialog_cancel_pressed())
-		close_dialog();
-	end_dialog(Dialog::History);
+	else if(leave)
+		close_history();
 }
 
 // How evenly the last minute arrived: the longest wait for a picture in every quarter of a second
-void App::draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height)
+std::string App::draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height)
 {
 	constexpr float kTop = 120, kHeldUp = 60; // ms
 	constexpr size_t kMinute = 240;
@@ -280,7 +309,7 @@ void App::draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height)
 		if(missing)
 			words += (times ? ", " : "") + std::to_string(missing) + (missing == 1 ? " picture lost" : " pictures lost");
 	}
-	dl->AddText(ImVec2(pos.x, bottom + dp(3)), IM_COL32(235, 238, 242, 255), words.c_str());
+	return words;
 }
 
 } // namespace fp

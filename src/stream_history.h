@@ -40,7 +40,8 @@ class StreamHistory
 		// A stream shorter than this says nothing
 		static constexpr int kLeastSeconds = 60;
 
-		// False if there is no such file or it can't be read; the list is empty then
+		// False if there is no such file or it can't be read; the list is empty then. A damaged
+		// file is kept under another name, and one that can't be opened is not written to.
 		bool load(const std::string &path);
 		bool save(const std::string &path) const;
 		// The newest goes last. False if the stream was too short to be kept.
@@ -58,7 +59,12 @@ class StreamHistory
 
 	private:
 		std::vector<StreamRecord> records_;
+		bool locked_ = false;
 };
+
+// "2026-12-22 22:20" as "Today 22:20", "Yesterday 22:20" or "Tue 22 Dec, 22:20". now has the
+// same form. Anything else comes back as it is.
+std::string friendly_date(const std::string &when, const std::string &now);
 
 // "4 min", "1 h 12 min"
 std::string duration_text(int seconds);

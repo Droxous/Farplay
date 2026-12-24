@@ -12,6 +12,7 @@
 #include "settings.h"
 #include "stream_history.h"
 #include "stream_session.h"
+#include "ui.h"
 #include "video_renderer.h"
 
 #include <SDL3/SDL.h>
@@ -19,6 +20,8 @@
 
 #include <atomic>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -65,6 +68,12 @@ std::vector<ConsoleEntry> merge_consoles(const std::vector<DiscoveredHost> &disc
 std::string describe_quit_reason(ChiakiQuitReason reason, const std::string &detail, bool psn);
 // Whether trying again right away has a chance of working
 bool quit_reason_is_retryable(ChiakiQuitReason reason);
+// Getting back a stream that broke off, while the network may still be coming back: how
+// long to wait before the next try in ms, or -1 when it has been tried for long enough.
+// tries: the ones that failed. reached: of these, how many got as far as the console.
+int next_try_ms(bool psn, int tries, int reached, uint64_t since_start_ms);
+// How long until the account's consoles are asked for again when that failed this many times
+uint64_t psn_retry_ms(int failures);
 
 class App
 {
@@ -84,8 +93,8 @@ class App
 		bool finished() const { return finished_; }
 
 		// --- used by the screens ---
-		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor };
-		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport, PastReport, History, CrashReport };
+		enum class Screen { Home, Settings, Connecting, Stream, TouchEditor, History };
+		enum class Dialog { None, PsnLogin, Pair, ManualHost, ConsoleMenu, LoginPin, ConsoleKeyboard, ConnectionTest, Message, Confirm, Log, About, Licences, StreamReport, PastReport, CrashReport };
 
 		Settings settings;
 		void save_settings();
@@ -104,7 +113,8 @@ class App
 		void mark_settings_dirty();
 		bool streaming_input() const;
 		void go_home();
-		void fail_connect(const std::string &text);
+		enum class ConnectHelp { None, TryHarder, PairAgain, SignIn };
+		void fail_connect(const std::string &text, ConnectHelp help = ConnectHelp::None);
 		void take_screenshot();
 		void save_stream_screenshot();
 		void toggle_microphone(bool announce);
@@ -163,7 +173,7 @@ class App
 		float window_scale() const; // window units for one unit at 100 %
 		void toast(const std::string &text);
 		void show_message(const std::string &title, const std::string &text);
-		void show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok);
+		void show_confirm(const std::string &title, const std::string &text, const std::string &ok_label, std::function<void()> on_ok, bool danger = false);
 		void close_dialog();
 		// Keeps and saves the report of the stream that is ending
 		void keep_stream_report();
@@ -174,8 +184,10 @@ class App
 		void open_history();
 		void remember_stream(const StreamReport &report, const StreamReport::Summary &summary);
 		void open_past_report(const StreamRecord &record);
-		void draw_history_dialog();
-		void draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height);
+		void draw_history();
+		void close_history();
+		// How evenly the last minute arrived. Returns that in words.
+		std::string draw_arrivals(ImDrawList *dl, ImVec2 pos, float width, float height);
 		// fresh: the app has just been started again after a crash
 		void open_crash_report(bool fresh);
 		// Tells the session what its pictures are shown with
@@ -183,9 +195,26 @@ class App
 		void open_dialog(Dialog dialog);
 
 		// Connection flow
-		void connect_to(const ConsoleEntry &console, bool force_psn = false, bool controller_only = false);
+		// patient: keep trying for a while instead of giving up at the first failure
+		void connect_to(const ConsoleEntry &console, bool force_psn = false, bool controller_only = false, bool patient = false);
+		// The console can't be reached from here: says why, and what helps
+		void explain_unreachable(const ConsoleEntry &console, bool controller_only);
 		void begin_local_session();
+		// Over the internet: a fresh sign-in first if the last one has run out
+		void begin_psn_connection();
 		void begin_psn_session();
+		// After a failure, when the attempt is a patient one. False if that was the last try.
+		bool try_again_later(bool reached_console);
+		// Leaves what went wrong on the connecting screen, with a way to try again
+		void show_connect_failure(const std::string &title, const std::string &text, ConnectHelp help);
+		void dismiss_connect_failure();
+		// harder: with many more ports, for this visit to the console
+		void retry_after_failure(bool harder = false);
+		// The steps of the attempt that is going on (or failed), and which of them it is at
+		enum class ConnectStep { Look, Wake, Account, Console, Path, Stream, Count };
+		std::vector<ConnectStep> connect_steps() const;
+		ConnectStep connect_step() const;
+		void note_connect_step();
 		void start_session(const StreamSession::Params &params);
 		void end_session();
 		void on_session_quit(ChiakiQuitReason reason, const std::string &message, bool error);
@@ -203,6 +232,9 @@ class App
 		// Runs then() with a usable access token, refreshing it first when needed
 		void psn_with_token(std::function<void(bool ok)> then);
 		void psn_refresh_devices();
+		void psn_check_failed(const std::string &error);
+		// Takes over what another running Farplay put into the settings file
+		void take_over_outside_changes();
 
 		// Pairing
 		void begin_pairing(const ConsoleEntry &console);
@@ -213,8 +245,24 @@ class App
 		void setup_style(float scale);
 
 		// ui_home.cpp
+		// How much room there is: a phone lying on its side is low, a slim window is narrow
+		enum class PageShape { Wide, Low, Narrow };
+		PageShape page_shape() const;
 		void draw_home();
-		void draw_console_card(const ConsoleEntry &console, float width);
+		void draw_first_start();
+		void draw_home_bar(float x, float right, bool plain);
+		size_t main_console();
+		void draw_main_card(const ConsoleEntry &console, ImVec2 a, ImVec2 b, bool column);
+		void draw_console_row(const ConsoleEntry &console, ImVec2 a, ImVec2 size);
+		void draw_next_card(ImVec2 a, ImVec2 size, bool home);
+		void draw_past_card(ImVec2 a, ImVec2 size);
+		void play_console(const ConsoleEntry &console);
+		void open_console_details(const ConsoleEntry &console);
+		// tab: the page of the settings, -1 for the last one
+		void open_settings(int tab = -1);
+		// The button of a controller that means "back", on screens and not in dialogs
+		bool back_pressed() const;
+		bool draw_pad_hints(float x, std::initializer_list<std::pair<ui::PadButton, const char *>> hints);
 
 		// ui_dialogs.cpp
 		void draw_dialogs();
@@ -238,7 +286,13 @@ class App
 
 		// ui_settings.cpp
 		void draw_settings();
-		void draw_video_settings(const char *id, VideoSettings &video, bool &changed);
+		void draw_video_settings(bool &changed);
+		void draw_sound_settings(bool &changed);
+		void draw_controller_settings(bool &changed);
+		void draw_touch_settings(bool &changed);
+		void draw_connection_settings(bool &changed);
+		void draw_help_settings(bool &changed);
+		void leave_settings();
 		void draw_profile_settings();
 
 		// ui_touch_editor.cpp
@@ -249,15 +303,19 @@ class App
 
 		// ui_stream.cpp
 		void draw_connecting();
+		void draw_connect_steps(ImVec2 at, float width, float each);
 		void draw_stream();
 		void draw_stream_menu();
 		void draw_controller_only();
 		void draw_stats_overlay();
+		StreamSession::Stats stream_stats() const;
+		Uint64 stream_seconds() const;
+		float draw_stream_numbers(ImDrawList *dl, ImVec2 pos, const StreamSession::Stats &s, int count) const;
 		bool stream_handle_hotkey(const SDL_Event &event);
 		void draw_root_begin(const char *id, bool background = true);
 		void draw_root_end();
 		// Returns true when the back button was pressed
-		bool draw_top_bar(const char *title_text, bool back);
+		bool draw_top_bar(const char *title_text, float x, float width);
 		float top_bar_height() const;
 
 		// --- state ---
@@ -291,6 +349,10 @@ class App
 		Uint64 settings_dirty_ms_ = 0;
 		Uint64 last_mouse_activity_ms_ = 0;
 		bool menu_chord_down_ = false;
+		// Per controller: which of its sticks and triggers are moved far enough to matter here
+		std::map<SDL_JoystickID, uint32_t> pad_axes_moved_;
+		// Whether this movement can change anything on the screen
+		bool axis_matters(const SDL_GamepadAxisEvent &axis);
 		Uint64 discovery_started_ms_ = 0;
 		bool auto_scanned_ = false;
 		std::vector<DiscoveredHost> demo_hosts_;
@@ -302,6 +364,8 @@ class App
 		bool editor_moved_ = false;
 		ImVec2 editor_last_{0, 0};
 		ImVec2 editor_bar_min_{0, 0}, editor_bar_max_{0, 0};
+		ImVec2 editor_bar_at_{0.5f, 0.5f}; // where the bar stands, as a share of the free room
+		std::string editor_bar_for_;       // the group it was placed for
 		int frame_count_ = 0;
 		float ui_scale_ = 1.0f;
 		float applied_scale_ = 0.0f;
@@ -365,6 +429,9 @@ class App
 
 		std::vector<ConsoleEntry> consoles_;
 		std::vector<psn::Device> psn_devices_;
+		// The account's consoles are known (the list may be empty). Until then a paired one
+		// counts as reachable over the internet.
+		bool psn_listed_ = false;
 		bool consoles_dirty_ = true;
 
 		// Toasts
@@ -388,6 +455,7 @@ class App
 		StreamHistory history_;
 		bool history_loaded_ = false;
 		bool history_clear_asked_ = false;
+		bool history_focus_pending_ = false;
 		std::string past_report_when_, past_report_text_, past_report_path_;
 		std::vector<std::string> past_report_lines_;
 
@@ -395,14 +463,16 @@ class App
 		std::string message_title_, message_text_;
 		std::string confirm_ok_label_;
 		std::function<void()> confirm_action_;
+		bool confirm_danger_ = false; // it can't be undone
 
 		// Connection flow
-		enum class ConnectPhase { Idle, RefreshingToken, Waking, WaitingAfterWake, Starting, Retrying };
+		enum class ConnectPhase { Idle, Looking, RefreshingToken, Waking, WaitingAfterWake, Starting, Retrying };
 		struct ConnectFlow
 		{
 			ConnectPhase phase = ConnectPhase::Idle;
 			ConsoleEntry console;
 			bool psn = false;
+			bool psn_forced = false; // asked for, although it may be right here
 			Uint64 started_ms = 0;
 			Uint64 phase_started_ms = 0;
 			Uint64 last_wake_ms = 0;
@@ -415,9 +485,27 @@ class App
 			bool linked = false;
 			// No picture and no sound: this device is a controller for the console
 			bool controller_only = false;
+			// The stream was there a moment ago, or nobody is waiting at the screen: keep trying
+			bool patient = false;
+			int tries = 0;         // that failed, for a patient one
+			int reached = 0;       // of these, the ones the console had a part in
+			Uint64 retry_wait_ms = 0;
+			bool woken = false;    // it was in rest mode
 			std::string status;
+			// For the list of steps on the connecting screen
+			ConnectStep step = ConnectStep::Count;
+			Uint64 step_began_ms[(int)ConnectStep::Count] = {};
+			Uint64 step_took_ms[(int)ConnectStep::Count] = {};
 		};
 		ConnectFlow flow_;
+		// What went wrong last, for as long as the connecting screen shows it
+		struct ConnectFailure
+		{
+			bool active = false;
+			std::string title, text;
+			ConnectHelp help = ConnectHelp::None;
+		};
+		ConnectFailure failure_;
 		// A connection to make as soon as the session before it is gone
 		struct PendingConnect
 		{
@@ -425,14 +513,22 @@ class App
 			ConsoleEntry console;
 			bool psn = false;
 			bool controller_only = false;
+			bool patient = false;
 		};
 		PendingConnect pending_connect_;
 		bool session_connected_once_ = false;
 		bool flow_cancelled_ = false;
 		unsigned flow_generation_ = 0;
+		bool try_harder_ = false;
+		int connecting_focus_ = 0; // which state of the page has had its button focused
 		std::function<void()> after_psn_login_;
 		bool pending_session_delete_ = false;
 		bool stream_menu_open_ = false;
+		Uint64 stream_menu_since_ms_ = 0;
+		bool stream_menu_focus_ = false;
+		// A resolution picked in the menu that has yet to be confirmed, 0 for none
+		int menu_resolution_ = 0;
+		bool menu_resolution_focus_ = false;
 		bool was_fullscreen_before_stream_ = false;
 		bool mini_ = false;
 		bool update_busy_ = false;
@@ -452,6 +548,7 @@ class App
 		Uint64 health_checked_ms_ = 0;
 		int health_frames_lost_ = 0;
 		Uint64 unstable_until_ms_ = 0;
+		bool stood_still_ = false;
 		// For automatic quality: how much of the stream was unstable
 		int health_seconds_ = 0;
 		int health_unstable_seconds_ = 0;
@@ -477,6 +574,7 @@ class App
 		bool new_profile_for_game_ = true;
 		bool demo_controller_only_ = false;
 		bool demo_recording_ = false;
+		bool demo_pad_ = false;
 		bool low_battery_warned_ = false;
 		Uint64 menu_chord_since_ms_ = 0;
 
@@ -496,7 +594,10 @@ class App
 		unsigned psn_generation_ = 0;
 		// Everyone waiting for the sign-in to be renewed, which is only asked for once
 		std::vector<std::function<void(bool ok)>> psn_token_waiters_;
-		Uint64 psn_devices_loaded_ms_ = 0;
+		Uint64 psn_next_check_ms_ = 0;
+		int psn_failed_checks_ = 0;
+		// A sign-in that was refused before its time has been renewed; once is enough
+		bool psn_renewed_after_refusal_ = false;
 		std::string psn_devices_error_;
 
 		// Pair dialog
@@ -560,6 +661,17 @@ class App
 		Screen settings_return_ = Screen::Home;
 		Dialog drawn_dialog_ = Dialog::None;
 		bool home_focus_pending_ = true;
+		bool home_was_empty_ = true;
+		std::string main_key_; // the console on the big card
+		bool settings_focus_pending_ = false;
+		bool settings_scroll_up_ = false;
+		bool ui_size_changed_ = false; // takes effect before the next frame
+		std::string home_focused_key_; // the console the controller is on
+		bool first_start_ps4_ = false;
+		// A list, a text field or a slider had the input when the last frame ended
+		bool input_was_taken_ = false;
+		Screen history_return_ = Screen::Home;
+		Screen editor_return_ = Screen::Settings;
 };
 
 } // namespace fp

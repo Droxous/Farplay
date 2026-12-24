@@ -17,6 +17,7 @@ namespace {
 StreamAverage average_of(const std::vector<StreamRecord> &records, size_t end, bool home, size_t most)
 {
 	StreamAverage a;
+	int with_ping = 0;
 	for(size_t i = end; i > 0 && a.streams < most; i--)
 	{
 		const StreamRecord &r = records[i - 1];
@@ -27,11 +28,17 @@ StreamAverage average_of(const std::vector<StreamRecord> &records, size_t end, b
 		a.smooth += r.smooth * r.seconds;
 		a.lost += r.lost * r.seconds;
 		a.delay_ms += r.delay_ms * r.seconds;
-		a.ping_ms += r.ping_ms * r.seconds;
+		if(r.ping_ms > 0) // 0: it wasn't known
+		{
+			a.ping_ms += r.ping_ms * r.seconds;
+			with_ping += r.seconds;
+		}
 	}
 	if(a.seconds > 0)
-		for(double *value : {&a.smooth, &a.lost, &a.delay_ms, &a.ping_ms})
+		for(double *value : {&a.smooth, &a.lost, &a.delay_ms})
 			*value /= a.seconds;
+	if(with_ping > 0)
+		a.ping_ms /= with_ping;
 	return a;
 }
 
@@ -50,6 +57,35 @@ std::string words(const json &from, const char *key)
 }
 
 } // namespace
+
+std::string friendly_date(const std::string &when, const std::string &now)
+{
+	struct Date { int year = 0, month = 0, day = 0, hour = 0, minute = 0; long days = 0; };
+	auto read = [](const std::string &text, Date &d) {
+		if(std::sscanf(text.c_str(), "%4d-%2d-%2d %2d:%2d", &d.year, &d.month, &d.day, &d.hour, &d.minute) != 5
+			|| d.month < 1 || d.month > 12 || d.day < 1 || d.day > 31)
+			return false;
+		// Days since 1970, counting years from March so that the leap day comes last
+		const long y = d.month <= 2 ? d.year - 1 : d.year, era = y / 400, yoe = y - era * 400;
+		const long doy = (153 * (d.month + (d.month > 2 ? -3 : 9)) + 2) / 5 + d.day - 1;
+		d.days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+		return true;
+	};
+	Date at, today;
+	if(!read(when, at) || !read(now, today))
+		return when;
+	static const char *const weekdays[] = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
+	static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+	const std::string time = when.substr(when.size() - 5);
+	if(at.days == today.days)
+		return "Today " + time;
+	if(at.days == today.days - 1)
+		return "Yesterday " + time;
+	std::string text = std::string(weekdays[((at.days % 7) + 7) % 7]) + " " + std::to_string(at.day) + " " + months[at.month - 1];
+	if(at.year != today.year)
+		text += " " + std::to_string(at.year);
+	return text + ", " + time;
+}
 
 std::string duration_text(int seconds)
 {
@@ -145,19 +181,39 @@ bool StreamHistory::from_json(const std::string &text)
 bool StreamHistory::load(const std::string &path)
 {
 	records_.clear();
+	locked_ = false;
 	size_t size = 0;
-	void *data = SDL_LoadFile(path.c_str(), &size);
+	void *data = nullptr;
+	SDL_PathInfo info;
+	if(!SDL_GetPathInfo(path.c_str(), &info))
+		return false; // the first start
+	// A virus scanner or a backup may be holding it for a moment
+	for(int attempt = 0; attempt < 5 && !data; attempt++)
+	{
+		if(attempt > 0)
+			SDL_Delay(20);
+		data = SDL_LoadFile(path.c_str(), &size);
+	}
 	if(!data)
+	{
+		LOGW("The list of past streams can't be opened, so it is left alone this time: %s", SDL_GetError());
+		locked_ = true;
 		return false;
+	}
 	const bool ok = from_json(std::string((const char *)data, size));
 	SDL_free(data);
 	if(!ok)
-		LOGW("The list of past streams can't be read and starts anew");
+	{
+		LOGW("The list of past streams is damaged and starts anew. The old one is kept as %s.damaged", path.c_str());
+		SDL_RenamePath(path.c_str(), (path + ".damaged").c_str());
+	}
 	return ok;
 }
 
 bool StreamHistory::save(const std::string &path) const
 {
+	if(locked_)
+		return false;
 	// Written next to it first, so that a crash or a full disk can't cost the list
 	const std::string text = to_json(), fresh = path + ".tmp";
 	if(!SDL_SaveFile(fresh.c_str(), text.data(), text.size()) || !SDL_RenamePath(fresh.c_str(), path.c_str()))

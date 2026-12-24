@@ -105,6 +105,7 @@ class HapticsOutput
 		void push(const uint8_t *buf, size_t size, float gain);
 
 	private:
+		bool open_device(SDL_AudioDeviceID device, const std::string &name);
 		SDL_AudioStream *stream_ = nullptr;
 		std::atomic<bool> open_{false};
 		std::vector<int16_t> scratch_;

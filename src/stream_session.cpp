@@ -29,18 +29,13 @@ constexpr double kLossToldMaxHome = 0.05;
 constexpr double kLossToldMaxInternet = 0.15;
 // Room in the system for stream data that arrives while it isn't being read
 constexpr int kReceiveBufferBytes = 2 * 1024 * 1024;
-
-
-std::string local_time_text()
-{
-	SDL_Time now = 0;
-	SDL_DateTime dt;
-	if(!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &dt, true))
-		return "unknown time";
-	char buf[64];
-	SDL_snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d", dt.year, dt.month, dt.day, dt.hour, dt.minute);
-	return buf;
-}
+// What the streaming core puts down as the ping when it couldn't measure any
+constexpr uint64_t kPingUnknownUs = 1000;
+// A request to rest that got lost is repeated after 400 ms: time for that to happen twice
+constexpr Uint64 kRestMs = 1000;
+// A microphone that stays muted this long is let go of. A headset that also plays the game's
+// sound otherwise stays in its telephone mode.
+constexpr Uint64 kMicMutedCloseMs = 15000;
 
 const char *codec_text(ChiakiCodec codec)
 {
@@ -139,6 +134,8 @@ void StreamSession::post(std::function<void()> fn)
 
 void StreamSession::apply_settings()
 {
+	if(session_initialized_)
+		chiaki_log_set_level(&core_log_, app_log()->level_mask | CHIAKI_LOG_ERROR);
 	audio_.set_device(settings_.audio_out_device);
 	audio_.set_volume((float)settings_.volume / 100.0f);
 	audio_.set_night(settings_.night_sound);
@@ -173,6 +170,7 @@ void StreamSession::apply_settings()
 		haptics_probes_ = kHapticsProbes;
 	haptics_mode_ = (int)settings_.haptics;
 	rumble_strength_ = settings_.rumble_strength;
+	follow_mic(); // another one may have been chosen
 	if(settings_.haptics != HapticsMode::Auto)
 		haptics_.close();
 	if(settings_.haptics == HapticsMode::Off)
@@ -319,11 +317,14 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 		memcpy(info.morning, params_.morning.data(), sizeof(info.morning));
 	}
 
-	ChiakiErrorCode err = chiaki_session_init(&session_, &info, app_log());
+	chiaki_log_init(&core_log_, app_log()->level_mask | CHIAKI_LOG_ERROR, core_log_cb, this);
+	ChiakiErrorCode err = chiaki_session_init(&session_, &info, &core_log_);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		// On failure the session has already released the holepunch session it was given
-		error = std::string("Could not set up the session: ") + chiaki_error_string(err);
+		error = err == CHIAKI_ERR_PARSE_ADDR
+			? "The address " + params_.address + " couldn't be looked up. Check this device's network connection, and the address."
+			: std::string("Could not set up the session: ") + chiaki_error_string(err);
 		return false;
 	}
 	session_initialized_ = true;
@@ -367,11 +368,13 @@ bool StreamSession::start(const Params &params, Callbacks callbacks, std::string
 	if(params_.psn)
 	{
 		status_ = "Contacting PlayStation Network...";
+		stage_ = Stage::Account;
 		psn_thread_ = std::thread(&StreamSession::psn_connect_thread, this, params_.duid, ps5);
 	}
 	else
 	{
 		status_ = "Connecting to " + (params_.nickname.empty() ? params_.address : params_.nickname) + "...";
+		stage_ = Stage::Stream;
 		err = chiaki_session_start(&session_);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
@@ -411,14 +414,20 @@ void StreamSession::psn_connect_thread(std::string duid, bool ps5)
 	}
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
-		post([this] { status_ = "Waiting for the console to answer..."; });
+		post([this] {
+			status_ = "Waiting for the console to answer...";
+			stage_ = Stage::Console;
+		});
 		step = "starting the session on the console";
 		err = chiaki_holepunch_session_start(holepunch, duid_bytes.data(),
 			ps5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4);
 	}
 	if(err == CHIAKI_ERR_SUCCESS)
 	{
-		post([this] { status_ = "Opening a path through your router..."; });
+		post([this] {
+			status_ = "Opening a path through your router...";
+			stage_ = Stage::Path;
+		});
 		step = "opening a path to the console";
 		err = chiaki_holepunch_session_punch_hole(holepunch, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL);
 	}
@@ -510,6 +519,22 @@ void StreamSession::sleep_console()
 		chiaki_session_goto_bed(&session_);
 }
 
+void StreamSession::sleep_and_stop()
+{
+	const bool can_ask = session_started_ && connected_ && !quit_received_ && !stop_requested_;
+	// At home the request goes over a connection that sees to it itself that it arrives
+	if(!can_ask || !params_.psn || rest_until_ms_)
+	{
+		if(can_ask && !rest_until_ms_)
+			sleep_console();
+		stop();
+		return;
+	}
+	sleep_console();
+	rest_until_ms_ = SDL_GetTicks() + kRestMs;
+	input_dirty_ = true; // nothing is held any more
+}
+
 void StreamSession::go_home()
 {
 	if(session_started_ && connected_)
@@ -572,10 +597,23 @@ bool StreamSession::toggle_mic()
 	}
 	chiaki_session_toggle_microphone(&session_, mic_muted_);
 	mic_muted_ = !mic_muted_;
+	mic_muted_since_ms_ = SDL_GetTicks();
 	mic_live_ = !mic_muted_;
 	mic_.set_paused(mic_muted_);
 	gamepads_.set_mic_led(mic_muted_);
 	return true;
+}
+
+void StreamSession::follow_mic()
+{
+	// Muted, there is nothing to do: turning it on looks for the right one itself.
+	// The system may go on with a dead one as if nothing had happened, so it is asked
+	// whether there is any at all.
+	if(mic_muted_ || quit_received_ || (MicInput::any() && (mic_.usable(settings_.audio_in_device) || open_mic())))
+		return;
+	LOGW("The microphone is gone, so it is muted now");
+	toggle_mic();
+	mic_.close(); // to be opened anew when it is turned on again
 }
 
 void StreamSession::set_input_blocked(bool blocked)
@@ -608,7 +646,9 @@ bool StreamSession::handle_event(const SDL_Event &event)
 	switch(event.type)
 	{
 		case SDL_EVENT_AUDIO_DEVICE_ADDED:
-			if(!event.adevice.recording)
+			if(event.adevice.recording)
+				follow_mic(); // the chosen one may be back
+			else
 			{
 				audio_.devices_changed();
 				haptics_probes_ = kHapticsProbes;
@@ -617,15 +657,7 @@ bool StreamSession::handle_event(const SDL_Event &event)
 		case SDL_EVENT_AUDIO_DEVICE_REMOVED:
 			if(event.adevice.recording)
 			{
-				// The microphone in use is gone: go on with what there is now, or say it is off
-				// The system may go on with a dead one as if nothing had happened, so it is asked
-				// whether there is any at all
-				if(!mic_muted_ && (!MicInput::any() || (!mic_.usable(settings_.audio_in_device) && !open_mic())))
-				{
-					LOGW("The microphone is gone, so it is muted now");
-					toggle_mic();
-					mic_.close(); // to be opened anew when it is turned on again
-				}
+				follow_mic();
 				return false;
 			}
 			audio_.devices_changed();
@@ -717,7 +749,7 @@ void StreamSession::send_input(bool force)
 	pad_changes_seen_ = gamepads_.changes();
 	ChiakiControllerState state;
 	chiaki_controller_state_set_idle(&state);
-	if(!input_blocked_)
+	if(!input_blocked_ && !rest_until_ms_)
 	{
 		ChiakiControllerState pads = gamepads_.state();
 		held_over_buttons_ &= pads.buttons;
@@ -756,6 +788,10 @@ bool StreamSession::update(bool take_picture)
 {
 	Uint64 now = SDL_GetTicks();
 
+	if(rest_until_ms_ && now >= rest_until_ms_)
+		stop();
+	watch_silence(now);
+
 	// Before anything that takes time, such as the picture
 	if(!input_blocked_ && keyboard_.tick(now))
 		input_dirty_ = true;
@@ -772,6 +808,9 @@ bool StreamSession::update(bool take_picture)
 		if(connected_ && now >= last_send_ms_ + kInputKeepaliveMs)
 			send_input(true);
 	}
+
+	if(mic_muted_ && mic_.is_open() && now - mic_muted_since_ms_ > kMicMutedCloseMs && !is_mobile_platform())
+		mic_.close();
 
 	if(settings_.haptics == HapticsMode::Auto && !haptics_.is_open() && gamepads_.has_dualsense()
 		&& haptics_probes_ > 0 && now - last_haptics_probe_ms_ > kHapticsProbeIntervalMs)
@@ -852,6 +891,59 @@ bool StreamSession::update(bool take_picture)
 	}
 
 	return new_picture;
+}
+
+void StreamSession::core_log_cb(ChiakiLogLevel level, const char *text, void *user)
+{
+	if(level == CHIAKI_LOG_ERROR && SDL_strstr(text, "failed to send heartbeat"))
+		((StreamSession *)user)->failed_heartbeats_.failed(SDL_GetTicks());
+	chiaki_log(app_log(), level, "%s", text);
+}
+
+bool StreamSession::reached_console() const
+{
+	// Only compared: what it points to may be gone
+	return session_.connect_info.host_addrinfo_selected != nullptr;
+}
+
+void StreamSession::note_arrival()
+{
+	const Uint64 now = SDL_GetTicks(), before = last_arrival_ms_.exchange(now);
+	if(before && now > before && now - before > longest_gap_ms_)
+		longest_gap_ms_ = now - before;
+}
+
+Uint64 StreamSession::take_silence_ms()
+{
+	const Uint64 now = SDL_GetTicks(), last = last_arrival_ms_, gap = longest_gap_ms_.exchange(0);
+	return std::max(gap, last && now > last ? now - last : 0);
+}
+
+void StreamSession::watch_silence(Uint64 now)
+{
+	if(!connected_ || quit_received_ || stop_requested_)
+	{
+		silence_ = SilenceWatch::State::Fine;
+		return;
+	}
+	SilenceWatch::Look look;
+	look.now_ms = now;
+	look.last_arrival_ms = last_arrival_ms_;
+	// Only a number to look at, and its lock belongs to a part of the core that comes and goes
+	look.unanswered = std::max(session_.stream_connection.takion.send_buffer.packets_count, failed_heartbeats_.count(now));
+	look.nothing_expected = params_.controller_only;
+	silence_ = silence_watch_.look(look);
+	if(silence_ != SilenceWatch::State::Lost)
+		return;
+	LOGW("Nothing arrives from the console any more: the connection is lost");
+	report_.note("nothing arrived any more: the connection counted as lost", SDL_GetTicksNS());
+	lost_ = true;
+	stop();
+}
+
+double StreamSession::ping_ms() const
+{
+	return session_.rtt_us == kPingUnknownUs ? 0 : (double)session_.rtt_us / 1000.0;
 }
 
 void StreamSession::stop_direct_video(const char *why)
@@ -1002,7 +1094,7 @@ void StreamSession::report_reading(Uint64 now)
 	}
 	VideoDecoder::Stats d = decoder_.stats();
 	StreamReport::Reading r;
-	r.ping_ms = (double)session_.rtt_us / 1000.0;
+	r.ping_ms = ping_ms();
 	r.loss = session_.stream_connection.congestion_control.packet_loss;
 	r.lost_total = d.frames_lost;
 	r.replaced_total = d.frames_dropped;
@@ -1030,11 +1122,12 @@ StreamSession::Stats StreamSession::stats()
 	{
 		s.bitrate_mbps = session_.stream_connection.measured_bitrate;
 		s.packet_loss = session_.stream_connection.congestion_control.packet_loss;
-		s.rtt_ms = (double)session_.rtt_us / 1000.0;
+		s.rtt_ms = ping_ms();
 	}
 	// Counted by the decoder as frames come in: the receiver itself is freed by the
 	// streaming thread when the stream ends
 	s.frames_lost = (int)s.decoder.frames_lost;
+	s.pictures_missed = pictures_missed_;
 	s.frames_skipped = frames_skipped_;
 	return s;
 }
@@ -1126,6 +1219,9 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 	{
 		case CHIAKI_EVENT_CONNECTED:
 			connected_ = true;
+			last_arrival_ms_ = 0;
+			longest_gap_ms_ = 0;
+			silence_watch_.start(SDL_GetTicks(), params_.psn || !params_.local ? SilenceWatch::kPatienceInternetMs : SilenceWatch::kPatienceHomeMs);
 			status_.clear();
 			input_dirty_ = true;
 			LOGI("Stream connected");
@@ -1164,13 +1260,16 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			mic_live_ = false;
 			mic_.set_paused(true);
 			gamepads_.clear_effects();
-			bool error = chiaki_quit_reason_is_error(event.quit.reason) && !stop_requested_;
-			std::string message = chiaki_quit_reason_string(event.quit.reason);
-			if(!quit_message.empty())
+			rest_until_ms_ = 0;
+			// The core only knows that it was told to stop, not why
+			const ChiakiQuitReason reason = lost_ ? CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN : event.quit.reason;
+			bool error = lost_ || (chiaki_quit_reason_is_error(reason) && !stop_requested_);
+			std::string message = chiaki_quit_reason_string(reason);
+			if(!quit_message.empty() && !lost_)
 				message += " (" + quit_message + ")";
 			LOGI("Session ended: %s", message.c_str());
 			if(callbacks_.quit)
-				callbacks_.quit(event.quit.reason, message, error);
+				callbacks_.quit(reason, message, error);
 			break;
 		}
 		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
@@ -1188,6 +1287,7 @@ void StreamSession::handle_event_main(const ChiakiEvent &event, const std::strin
 			break;
 		case CHIAKI_EVENT_HOLEPUNCH:
 			status_ = event.data_holepunch.finished ? "Path open, starting the stream..." : "Opening a path for video and audio...";
+			stage_ = event.data_holepunch.finished ? Stage::Stream : Stage::Path;
 			break;
 		case CHIAKI_EVENT_REGIST:
 			if(callbacks_.auto_registered)
@@ -1296,10 +1396,21 @@ bool StreamSession::video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frame
 	StreamSession *self = (StreamSession *)user;
 	// The thread the stream arrives on shouldn't have to wait behind background work
 	stream_thread_raise_priority();
+	self->note_arrival();
+	self->sound_count_.correct(self->session_.stream_connection.packet_stats);
 	if(self->params_.controller_only)
 		return true;
 	if(!VideoDecoder::is_header(buf, buf_size, self->profile_.codec != CHIAKI_CODEC_H264))
-		self->report_.arrived(SDL_GetTicksNS(), buf_size, self->pictures_missing());
+	{
+		const int missing = self->pictures_missing();
+		self->report_.arrived(SDL_GetTicksNS(), buf_size, missing);
+		if(missing > 0)
+		{
+			self->pictures_missed_ += missing;
+			// When several in a row fail, the receiver counts the first ones again with each
+			frames_lost = std::min(frames_lost, (int32_t)missing);
+		}
+	}
 	self->recorder_.on_video(buf, buf_size, frames_lost);
 	bool ok = VideoDecoder::sample_cb(buf, buf_size, frames_lost, frame_recovered, &self->decoder_);
 	if(self->decoder_.take_keyframe_request())
@@ -1324,6 +1435,8 @@ void StreamSession::opus_header_cb(ChiakiAudioHeader *header, void *user)
 void StreamSession::opus_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 {
 	StreamSession *self = (StreamSession *)user;
+	self->note_arrival();
+	self->sound_count_.correct(self->session_.stream_connection.packet_stats);
 	self->recorder_.on_audio(buf, buf_size);
 	if(self->opus_sink_.frame_cb)
 		self->opus_sink_.frame_cb(buf, buf_size, self->opus_sink_.user);
@@ -1344,9 +1457,14 @@ void StreamSession::haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 	if(mode == (int)HapticsMode::Off || self->rumble_intensity_ < 0)
 		return;
 	float strength = (float)self->rumble_strength_.load() / 100.0f;
-	if(self->haptics_.is_open())
-	{
+	const bool felt = self->haptics_.is_open();
+	if(felt)
 		self->haptics_.push(buf, buf_size, strength);
+	// A DualSense can be connected, for charging say, while another controller is played with
+	if(felt && !self->gamepads_.plays_without_haptics())
+	{
+		if(self->rumble_active_.exchange(false))
+			self->post([self] { self->gamepads_.rumble(0, 0, true); });
 		return;
 	}
 
@@ -1373,7 +1491,7 @@ void StreamSession::haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 	// Mean amplitude is well below peak, so double it; Gamepads applies the user's strength
 	uint8_t l = (uint8_t)SDL_clamp(left * 2.0f * 255.0f, 0.0f, 255.0f);
 	uint8_t r = (uint8_t)SDL_clamp(right * 2.0f * 255.0f, 0.0f, 255.0f);
-	self->post([self, l, r] { self->gamepads_.rumble(l, r); });
+	self->post([self, l, r, felt] { self->gamepads_.rumble(l, r, felt); });
 }
 
 void StreamSession::cant_display_cb(void *user, bool cant_display)
