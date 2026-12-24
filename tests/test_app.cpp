@@ -220,6 +220,13 @@ struct AppTestAccess
 	}
 	static void through_psn(App &app) { app.flow_.psn = true; }
 	static bool forced(App &app) { return app.flow_.psn_forced; }
+	static bool asks_for_a_token(App &app) { return app.flow_.phase == App::ConnectPhase::RefreshingToken; }
+	// As if the stream had run for a while, over the internet or not
+	static void has_streamed(App &app, bool local = true)
+	{
+		app.stream_connected_ms_ = SDL_GetTicks();
+		app.stream_is_local_ = local;
+	}
 	static void ask_for_the_internet(App &app, const ConsoleEntry &console) { app.connect_to(ConsoleEntry(console), true); }
 	// The time for trying again is over, and the last try failed for want of a token
 	static void fail_over_the_internet(App &app)
@@ -2569,16 +2576,11 @@ TEST(app_stays_at_home_when_the_console_misses_a_moment)
 	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
 }
 
-TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
+TEST(app_turns_back_when_the_console_answers_at_home_after_all)
 {
 	AppRun run([](Settings &s) {
 		s.auto_reconnect = true;
-		RegisteredHost host = s.registered_hosts[0];
-		host.nickname = "Away PS5";
-		host.mac[5] = 0x66;
-		host.last_address = "127.0.0.9";
-		host.duid = std::string(64, 'a');
-		s.registered_hosts.push_back(host);
+		s.registered_hosts[0].duid = std::string(64, 'a');
 	});
 	CHECK(run.ok);
 	if(!run.ok)
@@ -2586,30 +2588,138 @@ TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
 	App &app = *run.app;
 	sign_in(app);
 	run.step(300);
-	// As it was found at home when the stream started
-	ConsoleEntry home;
-	home.name = "Away PS5";
-	home.ps5 = home.has_mac = home.registered = home.psn = home.discovered = true;
-	home.mac = {0x00, 0x1f, 0xa7, 0x01, 0x02, 0x66};
-	home.duid = std::string(64, 'a');
-	home.address = "127.0.0.9";
-	// The list knows better by now, but where it was last is kept
-	AppTestAccess::find_as_known(app, home);
-	CHECK(!AppTestAccess::tried(app).discovered);
-	CHECK_EQ(AppTestAccess::tried(app).address, home.address);
-
-	AppTestAccess::connect(app, home);
+	AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
 	CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
 	if(!AppTestAccess::session(app))
 		return;
-	CHECK(!AppTestAccess::psn(app));
+	run.stub.mute(true); // it only starts again
 	AppTestAccess::drop_stream(app);
-	CHECK(!AppTestAccess::failed(app));
-	CHECK(run_until(app, 40000, [&] { return AppTestAccess::psn(app) || AppTestAccess::failed(app); }));
-	CHECK(AppTestAccess::psn(app));
-	CHECK(AppTestAccess::patient(app)); // and goes on trying there
+	CHECK(run_until(app, 40000, [&] { return AppTestAccess::psn(app); }));
+	CHECK(AppTestAccess::asks_for_a_token(app)); // which nobody gives here
+	run.stub.mute(false);
+	CHECK(run_until(app, 15000, [&] { return !AppTestAccess::psn(app) && AppTestAccess::session(app) && !AppTestAccess::session_going(app); }));
+	CHECK(AppTestAccess::patient(app));
 	AppTestAccess::cancel(app);
 	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
+}
+
+TEST(app_asks_after_a_sleep_while_reconnecting)
+{
+	// Asleep before the next session is started, and between two tries
+	for(bool waiting : {true, false})
+	{
+		AppRun run([](Settings &s) { s.auto_reconnect = true; });
+		CHECK(run.ok);
+		if(!run.ok)
+			return;
+		App &app = *run.app;
+		AppTestAccess::connect(app, *AppTestAccess::console(app, "Test PS5"));
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+		if(!AppTestAccess::session(app))
+			return;
+		AppTestAccess::has_streamed(app);
+		AppTestAccess::drop_stream(app);
+		CHECK(AppTestAccess::pending(app));
+		if(!waiting)
+			CHECK(run_until(app, 40000, [&] { return AppTestAccess::retrying(app); }));
+		CHECK(!AppTestAccess::failed(app));
+		AppTestAccess::sleep_for(app, 9 * 3600);
+		run.step(1500);
+		CHECK(AppTestAccess::failed(app));
+		CHECK(AppTestAccess::failure(app).find("was asleep") != std::string::npos);
+		CHECK(!AppTestAccess::pending(app));
+		CHECK(run_until(app, 15000, [&] { return AppTestAccess::session(app) == nullptr; }));
+		run.step(3500); // and nothing goes on underneath
+		CHECK(AppTestAccess::failed(app));
+		CHECK(AppTestAccess::session(app) == nullptr);
+		AppTestAccess::dismiss(app);
+		CHECK(AppTestAccess::screen(app) == App::Screen::Home);
+	}
+}
+
+TEST(app_another_resolution_stays_on_the_way_of_the_stream)
+{
+	AppRun run([](Settings &s) {
+		s.auto_reconnect = true;
+		s.registered_hosts[0].duid = std::string(64, 'a');
+		s.video_local.resolution = 1080;
+		s.video_remote.resolution = 720;
+	});
+	CHECK(run.ok);
+	if(!run.ok)
+		return;
+	App &app = *run.app;
+	sign_in(app);
+	run.step(300);
+	StreamSession *session = run.stream();
+	CHECK(session != nullptr);
+	if(!session)
+		return;
+	// It went over the internet by itself, although the console is right here
+	AppTestAccess::through_psn(app);
+	AppTestAccess::has_streamed(app, false);
+	AppTestAccess::set_resolution(app, 540);
+	StreamSessionTestAccess::quit(*session, CHIAKI_QUIT_REASON_STOPPED);
+	CHECK(run_until(app, 15000, [&] { return !AppTestAccess::pending(app); }));
+	CHECK(AppTestAccess::psn(app));
+	CHECK(!AppTestAccess::forced(app)); // it may still come home later
+	CHECK_EQ(app.settings.video_remote.resolution, 540);
+	CHECK_EQ(app.settings.video_local.resolution, 1080);
+	AppTestAccess::cancel(app);
+	CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
+}
+
+TEST(app_goes_over_the_internet_when_home_is_out_of_reach)
+{
+	for(bool added_by_hand : {false, true})
+	{
+		AppRun run([&](Settings &s) {
+			s.auto_reconnect = true;
+			RegisteredHost host = s.registered_hosts[0];
+			host.nickname = "Away PS5";
+			host.mac[5] = 0x66;
+			host.last_address = "127.0.0.9";
+			host.duid = std::string(64, 'a');
+			s.registered_hosts.push_back(host);
+			if(added_by_hand)
+			{
+				ManualHost manual;
+				manual.address = "127.0.0.9";
+				manual.mac_hex = "001fa7010266";
+				s.manual_hosts.push_back(manual);
+			}
+		});
+		CHECK(run.ok);
+		if(!run.ok)
+			return;
+		App &app = *run.app;
+		sign_in(app);
+		run.step(300);
+		// As it was found at home when the stream started
+		ConsoleEntry home;
+		home.name = "Away PS5";
+		home.ps5 = home.has_mac = home.registered = home.psn = home.discovered = true;
+		home.mac = {0x00, 0x1f, 0xa7, 0x01, 0x02, 0x66};
+		home.duid = std::string(64, 'a');
+		home.address = "127.0.0.9";
+		// The list knows better by now, but where it was last is kept
+		AppTestAccess::find_as_known(app, home);
+		CHECK(!AppTestAccess::tried(app).discovered);
+		CHECK_EQ(AppTestAccess::tried(app).address, home.address);
+
+		AppTestAccess::connect(app, home);
+		CHECK(run_until(app, 5000, [&] { return AppTestAccess::session(app) != nullptr; }));
+		if(!AppTestAccess::session(app))
+			return;
+		CHECK(!AppTestAccess::psn(app));
+		AppTestAccess::drop_stream(app);
+		CHECK(!AppTestAccess::failed(app));
+		CHECK(run_until(app, 40000, [&] { return AppTestAccess::psn(app) || AppTestAccess::failed(app); }));
+		CHECK(AppTestAccess::psn(app));
+		CHECK(AppTestAccess::patient(app)); // and goes on trying there
+		AppTestAccess::cancel(app);
+		CHECK(run_until(app, 15000, [&] { return AppTestAccess::screen(app) == App::Screen::Home; }));
+	}
 }
 
 TEST(app_puts_the_console_played_last_first)

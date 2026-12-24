@@ -524,6 +524,7 @@ class App
 			bool psn = false, psn_forced = false;
 			bool controller_only = false;
 			bool patient = false;
+			bool stay = false; // on the way the stream was on: another resolution was picked for that one
 		};
 		PendingConnect pending_connect_;
 		bool session_connected_once_ = false;

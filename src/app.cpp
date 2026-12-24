@@ -2066,6 +2066,16 @@ void App::update_connect_flow()
 	const ConsoleEntry *at_home = find_console(flow_.console.key());
 	if(at_home && at_home->discovered)
 		flow_.seen_ms = now;
+	// It answers at home again before the way over the internet is ready: Retrying goes back there
+	if(flow_.psn && flow_.went_over && !flow_cancelled_ && at_home && at_home->discovered && at_home->registered
+		&& (flow_.phase == ConnectPhase::RefreshingToken || flow_.phase == ConnectPhase::Starting))
+	{
+		LOGI("%s answers at home again", flow_.console.name.c_str());
+		dispose_session();
+		flow_.phase = ConnectPhase::Retrying;
+		flow_.phase_started_ms = now;
+		flow_.retry_wait_ms = 0;
+	}
 	switch(flow_.phase)
 	{
 		case ConnectPhase::Looking:
@@ -2117,7 +2127,7 @@ void App::update_connect_flow()
 				// It is in the same house after all: the network was only slower than this app
 				const bool home = flow_.psn && !flow_.psn_forced && current && current->discovered && current->registered;
 				// Or the other way round: this device is on another network now
-				const bool away = !flow_.psn && !flow_.went_over && current && current->remote_only() && current->address.empty() && !current->duid.empty()
+				const bool away = !flow_.psn && !flow_.went_over && current && current->remote_only() && !current->duid.empty()
 					&& (current->ps5 || current->registered) && settings.psn_signed_in() && !settings.psn_refresh_token.empty()
 					&& now - std::max(discovery_started_ms_, flow_.seen_ms) > kGoneFromHomeMs;
 				if(home || away)
@@ -2781,10 +2791,21 @@ bool App::iterate()
 	if(!initialized_)
 		return false;
 	const int64_t time_s = unix_time();
-	if(last_turn_s_ && time_s - last_turn_s_ > kSleptS)
+	const bool woke = last_turn_s_ && time_s - last_turn_s_ > kSleptS;
+	if(woke)
 		slept_until_ms_ = SDL_GetTicks();
 	last_turn_s_ = time_s;
 	run_main_queue();
+	// A stream that was just being brought back isn't expected any more either
+	const bool pending_back = pending_connect_.active && pending_connect_.patient;
+	if(woke && stream_connected_ms_ && !flow_cancelled_ && (pending_back || (flow_.patient && flow_.phase != ConnectPhase::Idle)))
+	{
+		if(pending_back)
+			flow_.psn_forced = pending_connect_.psn_forced;
+		flow_.patient = true;
+		pending_connect_ = PendingConnect();
+		fail_connect("This device was asleep, and the stream ended meanwhile.");
+	}
 
 	if(pending_session_delete_)
 	{
@@ -2815,7 +2836,9 @@ bool App::iterate()
 		screen_ = Screen::Home;
 		ConsoleEntry *current = find_console(pending.console.key());
 		// The search for consoles rests during a stream, so the list may have lost the address
-		connect_to(current && (pending.psn || !current->address.empty()) ? ConsoleEntry(*current) : pending.console, pending.psn_forced, pending.controller_only, pending.patient, pending.psn);
+		connect_to(current && (pending.psn || !current->address.empty()) ? ConsoleEntry(*current) : pending.console, pending.psn_forced || (pending.stay && pending.psn), pending.controller_only, pending.patient, pending.psn);
+		if(pending.stay)
+			flow_.psn_forced = pending.psn_forced; // that was for this one start
 		if(flow_.phase == ConnectPhase::Idle)
 			continue_recording_ = false;
 		request_redraw();
@@ -3435,6 +3458,8 @@ void App::settle_auto_quality()
 					unstable, seconds, report.held_up_share * 100.0, used.bitrate, learned);
 				char text[128];
 				SDL_snprintf(text, sizeof(text), learned < used.bitrate ? "The connection struggled, so the next stream starts at %.0f Mbit/s"
+					// What began with an earlier version: nothing was measured at the usual yet
+					: share > 0.05 && !fall.unstable ? "There were still dropouts, so the next stream tries %.0f Mbit/s once more"
 					: share > 0.05 ? "Less data didn't help against the dropouts, so the next stream uses %.0f Mbit/s again"
 					: "The connection was steady, so the next stream may use %.0f Mbit/s", learned / 1000.0);
 				toast(text);
@@ -3465,6 +3490,7 @@ void App::reconnect_stream()
 	pending_connect_.console = flow_.console;
 	pending_connect_.psn = flow_.psn;
 	pending_connect_.psn_forced = flow_.psn_forced;
+	pending_connect_.stay = true;
 	pending_connect_.controller_only = flow_.controller_only;
 	pending_connect_.patient = true;
 	flow_cancelled_ = true;
